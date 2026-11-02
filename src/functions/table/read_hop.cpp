@@ -283,6 +283,7 @@ void ReadHop::Execute(ClientContext& context, TableFunctionInput& input, DataChu
 
     output.SetChildCardinality(num_rows);
     gstate.total_rows += num_rows;
+    gstate.execute_count.fetch_add(1, std::memory_order_relaxed);
     gstate.chunk_count++;
 }
 

@@ -227,6 +227,7 @@ unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext&
     auto& lstate = *lstate_ptr;
     auto& gstate = gstate_ptr->Cast<ReadHopFilteredGlobalTableFunctionState>();
     GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::InitLocal);
+    gstate.init_local_count.fetch_add(1, std::memory_order_relaxed);
 
     const auto prop_types_size = gstate.prop_types.size();
     lstate.cur_chunks.resize(prop_types_size);
@@ -398,6 +399,7 @@ void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input,
 
     output.SetChildCardinality(num_rows);
     gstate.total_rows += num_rows;
+    gstate.execute_count.fetch_add(1, std::memory_order_relaxed);
     gstate.chunk_count++;
 }
 

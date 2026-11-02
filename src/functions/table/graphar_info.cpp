@@ -37,6 +37,7 @@ void GraphArInfo::Execute(ClientContext& context, TableFunctionInput& data_p, Da
 
     auto& data = data_p.global_state->Cast<GraphArVersionData>();
     GraphArTimingScope timer(data.timings, GraphArMetrics::Phase::Execute);
+    data.execute_count.fetch_add(1, std::memory_order_relaxed);
     if (data.finished.exchange(true, std::memory_order_relaxed)) {
         return;
     }

@@ -330,6 +330,7 @@ void Degree::Execute(ClientContext& context, TableFunctionInput& input, DataChun
     }
 
     output.SetChildCardinality(written);
+    state.execute_count.fetch_add(1, std::memory_order_relaxed);
     gstate.chunk_count++;
 
     DUCKDB_GRAPHAR_LOG_DEBUG("Degree::Execute wrote " + std::to_string(written) + " rows");

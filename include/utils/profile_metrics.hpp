@@ -25,6 +25,13 @@ inline std::string PhaseToString(Phase phase) {
             return "stage.unknown";
     }
 }
+
+// Extra-info key under which the total number of Execute invocations is
+// reported by GraphArGetMetrics.
+inline constexpr const char *EXECUTE_COUNT_METRIC = "execute_count";
+// Extra-info key under which the total number of InitLocal invocations is
+// reported by GraphArGetMetrics.
+inline constexpr const char *INIT_LOCAL_COUNT_METRIC = "init_local_count";
 }  // namespace GraphArMetrics
 
 namespace duckdb {

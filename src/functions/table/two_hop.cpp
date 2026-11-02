@@ -95,6 +95,7 @@ unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext& context,
     auto lstate_ptr = make_uniq<TwoHopLocalTableFunctionState>(gstate.edge_info, gstate.edge_info_prefix, context);
     auto& lstate = *lstate_ptr;
     GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::InitLocal);
+    gstate.init_local_count.fetch_add(1, std::memory_order_relaxed);
 
     lstate.MoveReader(gstate);
 
@@ -109,6 +110,7 @@ void TwoHop::Execute(ClientContext& context, TableFunctionInput& input, DataChun
     auto& gstate = input.global_state->Cast<TwoHopGlobalTableFunctionState>();
     auto& lstate = input.local_state->Cast<TwoHopLocalTableFunctionState>();
     GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::Execute);
+    gstate.execute_count.fetch_add(1, std::memory_order_relaxed);
 
     while (lstate.in_progress) {
         std::unique_ptr<DataChunk> data = std::move(lstate.reader->read());

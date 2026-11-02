@@ -308,6 +308,7 @@ void ShortestPath::Function(ClientContext& context, TableFunctionInput& data_p, 
     auto& bind_data = data_p.bind_data->Cast<ShortestPathBindData>();
     auto& global_state = data_p.global_state->Cast<ShortestPathGlobalState>();
     GraphArTimingScope timer(global_state.timings, GraphArMetrics::Phase::Execute);
+    global_state.execute_count.fetch_add(1, std::memory_order_relaxed);
 
     if (!global_state.path_found || global_state.current_step >= global_state.path.size()) {
         output.SetChildCardinality(0);

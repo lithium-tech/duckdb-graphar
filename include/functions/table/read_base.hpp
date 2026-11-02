@@ -808,6 +808,7 @@ public:
         auto& lstate = *lstate_ptr;
         auto& gstate = gstate_ptr->Cast<ReadBaseGlobalTableFunctionState>();
         GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::InitLocal);
+        gstate.init_local_count.fetch_add(1, std::memory_order_relaxed);
 
         lstate.file_reader = std::make_shared<DuckParquetFileReader>(std::make_shared<Connection>(*context.client.db));
         const auto prop_types_size = gstate.prop_types.size();
@@ -881,6 +882,7 @@ public:
 
         output.SetChildCardinality(num_rows);
         gstate.total_rows += num_rows;
+        gstate.execute_count.fetch_add(1, std::memory_order_relaxed);
         DUCKDB_GRAPHAR_LOG_DEBUG("Size of chunk: " + std::to_string(num_rows) +
                                  " Total size: " + std::to_string(gstate.total_rows))
         gstate.chunk_count++;
