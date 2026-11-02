@@ -29,9 +29,8 @@ namespace duckdb {
 unique_ptr<FunctionData> ReadHop::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                 vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::BindGraphPath");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
-
     auto bind_data = make_uniq<ReadHopBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
 
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -40,9 +39,9 @@ unique_ptr<FunctionData> ReadHop::BindGraphPath(ClientContext& context, TableFun
 unique_ptr<FunctionData> ReadHop::BindEdgePath(ClientContext& context, TableFunctionBindInput& input,
                                                vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::BindEdgePath");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
-
     auto bind_data = make_uniq<ReadHopBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
+
     HopBase::SetBindDataByEdgePath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -50,9 +49,8 @@ unique_ptr<FunctionData> ReadHop::BindEdgePath(ClientContext& context, TableFunc
 unique_ptr<FunctionData> ReadHop::BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                   vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::BindEdgeCatalog");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
-
     auto bind_data = make_uniq<ReadHopBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
 
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -62,8 +60,6 @@ unique_ptr<FunctionData> ReadHop::FinishBind(ClientContext& context, TableFuncti
                                              unique_ptr<ReadHopBindData> bind_data, vector<LogicalType>& return_types,
                                              vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::FinishBind");
-
-    GraphArQueryTimer timer(context, GraphArMetricName(ReadHop::GetFunctionName(), "bind"));
 
     HopBase::SetBindDataVids(input, *bind_data);
     HopBase::SetBindDataFilter(*bind_data);
@@ -137,7 +133,6 @@ TableFunctionSet ReadHop::GetFunctions() {
 //-------------------------------------------------------------------
 unique_ptr<GlobalTableFunctionState> ReadHop::InitWrapper(ClientContext& context, TableFunctionInitInput& input) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::InitWrapper");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Init));
 
     auto bind_data = input.bind_data->Cast<ReadHopBindData>();
     bool dst_column_found = true;
@@ -167,7 +162,6 @@ unique_ptr<GlobalTableFunctionState> ReadHop::InitWrapper(ClientContext& context
 unique_ptr<LocalTableFunctionState> ReadHop::InitLocalWrapper(ExecutionContext& context, TableFunctionInitInput& input,
                                                               GlobalTableFunctionState* gstate_ptr) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::InitLocalWrapper");
-    GraphArQueryTimer timer(context.client, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::InitLocal));
 
     auto& gstate = gstate_ptr->Cast<ReadHopGlobalTableFunctionState>();
 
@@ -221,10 +215,10 @@ idx_t ReadHop::FetchRowsNum(ReadHopGlobalTableFunctionState& gstate, ReadHopLoca
 
 void ReadHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::Execute");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Execute));
 
     ReadHopGlobalTableFunctionState& gstate = input.global_state->Cast<ReadHopGlobalTableFunctionState>();
     ReadHopLocalTableFunctionState& lstate = input.local_state->Cast<ReadHopLocalTableFunctionState>();
+    GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::Execute);
 
     std::string chunk_name = "RH Chunk " + std::to_string(gstate.chunk_count);
     DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + ": Begin iteration");

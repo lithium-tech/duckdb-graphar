@@ -39,7 +39,6 @@ void ReadVertices::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
 unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctionBindInput& input,
                                             vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadVertices::Bind");
-    GraphArQueryTimer timer(context, GraphArMetricName(ReadVertices::GetFunctionName(), GraphArMetrics::State::Bind));
 
     DUCKDB_GRAPHAR_LOG_DEBUG("ReadVertices::Bind Parse parameters");
 
@@ -49,6 +48,7 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
     DUCKDB_GRAPHAR_LOG_DEBUG("Get type " + v_type + '\n' + "Load Graph Info and Vertex Info");
 
     auto bind_data = make_uniq<ReadBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
     auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
     if (maybe_graph_info.has_error()) {
         throw IOException("Failed to load graph info from path: %s", file_path);
@@ -197,6 +197,7 @@ void ReadVertices::PushdownComplexFilter(ClientContext& context, LogicalGet& get
 static void InitFunction(TableFunction& read_vertices) {
     read_vertices.init_global = ReadVertices::Init;
     read_vertices.init_local = ReadVertices::InitLocal;
+    read_vertices.get_metrics = GraphArReadGetMetrics;
 
     read_vertices.filter_pushdown = false;
     read_vertices.projection_pushdown = true;

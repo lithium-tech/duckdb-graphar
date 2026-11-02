@@ -81,6 +81,7 @@ public:
     static void SetTableFunctionParamsCommon(TableFunction& fun) {
         fun.init_global = Init;
         fun.init_local = InitLocal;
+        fun.get_metrics = GraphArReadGetMetrics;
     }
     static void SetGraphPathTableFunctionParams(TableFunction& fun) {
         SetTableFunctionParamsCommon(fun);

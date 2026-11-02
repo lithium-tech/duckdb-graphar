@@ -145,6 +145,7 @@ public:
     static void SetTableFunctionParamsCommon(TableFunction& fun) {
         fun.init_global = InitWrapper;
         fun.init_local = InitLocalWrapper;
+        fun.get_metrics = GraphArReadGetMetrics;
         fun.filter_pushdown = false;
         fun.projection_pushdown = true;
     }

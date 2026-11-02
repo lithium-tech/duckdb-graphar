@@ -5,6 +5,8 @@
 #include <duckdb/function/table_function.hpp>
 #include <duckdb/main/extension/extension_loader.hpp>
 
+#include "utils/profile_metrics.hpp"
+
 #include <graphar/api/high_level_reader.h>
 #include <graphar/graph_info.h>
 
@@ -17,6 +19,8 @@ struct Degree;
 
 class DegreeBindData final : public TableFunctionData {
 public:
+    GraphArTimings timings;
+
     std::string file_path;
     std::shared_ptr<graphar::GraphInfo> graph_info;
     std::shared_ptr<graphar::EdgeInfo> edge_info;
@@ -53,6 +57,9 @@ struct DegreeGlobalState {
 
 struct DegreeGlobalTableFunctionState : public GlobalTableFunctionState {
     static unique_ptr<GlobalTableFunctionState> Init(ClientContext& context, TableFunctionInitInput& input);
+
+    // Per-operator timing of init/execute phases, flushed by get_metrics.
+    GraphArTimings timings;
 
     DegreeGlobalState& GetState() { return state; }
 

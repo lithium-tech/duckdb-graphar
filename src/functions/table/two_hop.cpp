@@ -26,9 +26,8 @@ namespace duckdb {
 unique_ptr<FunctionData> TwoHop::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::BindGraphPath");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
-
     auto bind_data = make_uniq<TwoHopBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -36,9 +35,8 @@ unique_ptr<FunctionData> TwoHop::BindGraphPath(ClientContext& context, TableFunc
 unique_ptr<FunctionData> TwoHop::BindEdgePath(ClientContext& context, TableFunctionBindInput& input,
                                               vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::BindEdgePath");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
-
     auto bind_data = make_uniq<TwoHopBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
     HopBase::SetBindDataByEdgePath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -46,9 +44,8 @@ unique_ptr<FunctionData> TwoHop::BindEdgePath(ClientContext& context, TableFunct
 unique_ptr<FunctionData> TwoHop::BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                  vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::BindEdgeCatalog");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
-
     auto bind_data = make_uniq<TwoHopBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -57,8 +54,6 @@ unique_ptr<FunctionData> TwoHop::FinishBind(ClientContext& context, TableFunctio
                                             unique_ptr<TwoHopBindData> bind_data, vector<LogicalType>& return_types,
                                             vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::FinishBind");
-
-    GraphArQueryTimer timer(context, GraphArMetricName(TwoHop::GetFunctionName(), "bind"));
 
     HopBase::SetBindDataVids(input, *bind_data);
 
@@ -75,13 +70,13 @@ unique_ptr<FunctionData> TwoHop::FinishBind(ClientContext& context, TableFunctio
 //-------------------------------------------------------------------
 unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableFunctionInitInput& input) {
     DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::Init");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Init));
 
     auto bind_data = input.bind_data->Cast<TwoHopBindData>();
     usage_analytics::EmitGraphOperationEvent(context, "two_hop", bind_data.GetTableName());
 
     auto gstate_ptr = make_uniq<TwoHopGlobalTableFunctionState>();
     auto& gstate = *gstate_ptr;
+    GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::Init);
 
     HopBase::SetGlobalState(bind_data, gstate);
 
@@ -95,9 +90,9 @@ unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableF
 unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext& context, TableFunctionInitInput& input,
                                                       GlobalTableFunctionState* gstate_ptr) {
     DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::LocalStateInit");
-    GraphArQueryTimer timer(context.client, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::InitLocal));
 
     TwoHopGlobalTableFunctionState& gstate = gstate_ptr->Cast<TwoHopGlobalTableFunctionState>();
+    GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::InitLocal);
 
     auto lstate_ptr = make_uniq<TwoHopLocalTableFunctionState>(gstate.edge_info, gstate.edge_info_prefix, context);
     auto& lstate = *lstate_ptr;
@@ -111,10 +106,10 @@ unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext& context,
 //-------------------------------------------------------------------
 void TwoHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
     DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::Execute");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Execute));
 
     auto& gstate = input.global_state->Cast<TwoHopGlobalTableFunctionState>();
     auto& lstate = input.local_state->Cast<TwoHopLocalTableFunctionState>();
+    GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::Execute);
 
     while (lstate.in_progress) {
         std::unique_ptr<DataChunk> data = std::move(lstate.reader->read());

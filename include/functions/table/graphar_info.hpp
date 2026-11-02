@@ -2,14 +2,23 @@
 
 #include <duckdb/function/table_function.hpp>
 
+#include "utils/profile_metrics.hpp"
+
 #include <atomic>
 #include <duckdb.hpp>
 
 namespace duckdb {
 
+class GraphArInfoBindData : public TableFunctionData {
+public:
+    GraphArTimings timings;
+};
+
 class GraphArVersionData : public GlobalTableFunctionState {
 public:
     GraphArVersionData() = default;
+
+    GraphArTimings timings;
 
     std::atomic<bool> finished{false};
 };

@@ -29,6 +29,8 @@ struct ShortestPathBindData : public ReadBindData {
 struct ShortestPathGlobalState : public GlobalTableFunctionState {
     ShortestPathGlobalState() : GlobalTableFunctionState() {}
 
+    GraphArTimings timings;
+
     std::shared_ptr<graphar::EdgesCollection> forward_edges;
     std::shared_ptr<graphar::EdgesCollection> backward_edges;
     graphar::IdType start_id;

@@ -38,7 +38,6 @@ void ReadEdges::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
 unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBindInput& input,
                                          vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::Bind");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
 
     const auto file_path = StringValue::Get(input.inputs[0]);
     const std::string src_type = StringValue::Get(input.named_parameters.at("src"));
@@ -48,6 +47,7 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
     DUCKDB_GRAPHAR_LOG_DEBUG(src_type + "--" + e_type + "->" + dst_type + "\nLoad Graph Info and Edge Info");
 
     auto bind_data = make_uniq<ReadBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
     DUCKDB_GRAPHAR_LOG_DEBUG("file path " + file_path);
     auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
     if (maybe_graph_info.has_error()) {
@@ -262,6 +262,7 @@ void ReadEdges::PushdownComplexFilter(ClientContext& context, LogicalGet& get, F
 static void InitFunction(TableFunction& read_edges) {
     read_edges.init_global = ReadEdges::Init;
     read_edges.init_local = ReadEdges::InitLocal;
+    read_edges.get_metrics = GraphArReadGetMetrics;
 
     read_edges.filter_pushdown = false;
     read_edges.projection_pushdown = true;

@@ -32,8 +32,6 @@ namespace duckdb {
 unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindInput& input,
                                       vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("Degree::Bind");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
-
 
     const auto file_path = StringValue::Get(input.inputs[0]);
     const std::string src_type = StringValue::Get(input.named_parameters.at("src"));
@@ -41,6 +39,7 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
     const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
 
     auto bind_data = make_uniq<DegreeBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
     bind_data->file_path = file_path;
 
     auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
@@ -199,9 +198,10 @@ std::vector<int64_t> Degree::ReadDegrees(DegreeGlobalState& state, graphar::AdjL
 //-------------------------------------------------------------------
 unique_ptr<GlobalTableFunctionState> DegreeGlobalTableFunctionState::Init(ClientContext& context,
                                                                           TableFunctionInitInput& input) {
-    GraphArQueryTimer timer(context, GraphArMetricName(Degree::GetFunctionName(), GraphArMetrics::State::Init));
-
     auto& bind_data = input.bind_data->Cast<DegreeBindData>();
+
+    auto state = make_uniq<DegreeGlobalTableFunctionState>();
+    GraphArTimingScope timer(state->timings, GraphArMetrics::Phase::Init);
 
     auto gstate = DegreeGlobalState();
     gstate.edge_info = bind_data.edge_info;
@@ -245,7 +245,6 @@ unique_ptr<GlobalTableFunctionState> DegreeGlobalTableFunctionState::Init(Client
     }
     gstate.iter = gstate.ranges.front().first;
 
-    auto state = make_uniq<DegreeGlobalTableFunctionState>();
     state->state = std::move(gstate);
     return std::move(state);
 }
@@ -253,11 +252,11 @@ unique_ptr<GlobalTableFunctionState> DegreeGlobalTableFunctionState::Init(Client
 // Execute
 //-------------------------------------------------------------------
 void Degree::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Execute));
-
     DUCKDB_GRAPHAR_LOG_TRACE("Degree::Execute");
 
-    DegreeGlobalState& gstate = input.global_state->Cast<DegreeGlobalTableFunctionState>().GetState();
+    DegreeGlobalTableFunctionState& state = input.global_state->Cast<DegreeGlobalTableFunctionState>();
+    GraphArTimingScope timer(state.timings, GraphArMetrics::Phase::Execute);
+    DegreeGlobalState& gstate = state.GetState();
 
     // Projection indices within output (or -1 if a logical column is absent).
     int64_t proj_vid = -1, proj_out = -1, proj_in = -1;
@@ -367,9 +366,19 @@ void Degree::PushdownComplexFilter(ClientContext& context, LogicalGet& get, Func
 //-------------------------------------------------------------------
 // GetFunction
 //-------------------------------------------------------------------
+static void DegreeGetMetrics(TableFunctionGetMetricsInput &input) {
+    if (input.bind_data) {
+        input.bind_data->Cast<DegreeBindData>().timings.WriteTo(input.operator_metrics);
+    }
+    if (input.global_state) {
+        input.global_state->Cast<DegreeGlobalTableFunctionState>().timings.WriteTo(input.operator_metrics);
+    }
+}
+
 TableFunction Degree::GetFunction() {
     TableFunction degree(Identifier(GetFunctionName()), {LogicalType::VARCHAR}, Execute, Bind);
     degree.init_global = DegreeGlobalTableFunctionState::Init;
+    degree.get_metrics = DegreeGetMetrics;
 
     degree.filter_pushdown = false;
     degree.projection_pushdown = true;

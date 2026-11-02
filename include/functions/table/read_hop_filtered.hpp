@@ -88,6 +88,7 @@ public:
     static void SetTableFunctionParamsCommon(TableFunction& fun) {
         fun.init_global = InitWrapper;
         fun.init_local = InitLocal;
+        fun.get_metrics = GraphArReadGetMetrics;
         fun.filter_pushdown = false;
         fun.projection_pushdown = true;
         fun.pushdown_complex_filter = PushdownComplexFilter;

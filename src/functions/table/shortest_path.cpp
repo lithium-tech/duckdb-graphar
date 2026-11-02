@@ -20,9 +20,9 @@ namespace duckdb {
 unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                      vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::BindGraphPath");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
 
     auto bind_data = make_uniq<ShortestPathBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
     bind_data->start_id = input.inputs[0].GetValue<graphar::IdType>();
     bind_data->end_id = input.inputs[1].GetValue<graphar::IdType>();
 
@@ -79,9 +79,9 @@ unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, Tab
 unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                    vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::BindCatalog");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
 
     auto bind_data = make_uniq<ShortestPathBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
     bind_data->start_id = input.inputs[0].GetValue<graphar::IdType>();
     bind_data->end_id = input.inputs[1].GetValue<graphar::IdType>();
 
@@ -143,9 +143,9 @@ unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, Table
 
 unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& context, TableFunctionInitInput& input) {
     DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::InitGlobal");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Init));
 
     auto global_state = make_uniq<ShortestPathGlobalState>();
+    GraphArTimingScope timer(global_state->timings, GraphArMetrics::Phase::Init);
     const auto& bind_data = input.bind_data->Cast<ShortestPathBindData>();
     usage_analytics::EmitGraphOperationEvent(context, "shortest_path", bind_data.GetTableName());
 
@@ -304,10 +304,10 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
 
 void ShortestPath::Function(ClientContext& context, TableFunctionInput& data_p, DataChunk& output) {
     DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::Function");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Execute));
 
     auto& bind_data = data_p.bind_data->Cast<ShortestPathBindData>();
     auto& global_state = data_p.global_state->Cast<ShortestPathGlobalState>();
+    GraphArTimingScope timer(global_state.timings, GraphArMetrics::Phase::Execute);
 
     if (!global_state.path_found || global_state.current_step >= global_state.path.size()) {
         output.SetChildCardinality(0);
@@ -330,10 +330,20 @@ void ShortestPath::Function(ClientContext& context, TableFunctionInput& data_p, 
     global_state.current_step++;
 }
 
+static void ShortestPathGetMetrics(TableFunctionGetMetricsInput &input) {
+    if (input.bind_data) {
+        input.bind_data->Cast<ShortestPathBindData>().timings.WriteTo(input.operator_metrics);
+    }
+    if (input.global_state) {
+        input.global_state->Cast<ShortestPathGlobalState>().timings.WriteTo(input.operator_metrics);
+    }
+}
+
 TableFunction ShortestPath::GetFunction() {
     // Graph-path overload: shortest_path(start, end, graph_path, src=..., type=..., dst=...).
     TableFunction func(Identifier(GetFunctionName()), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR},
                        Function, BindGraphPath, InitGlobal);
+    func.get_metrics = ShortestPathGetMetrics;
     func.GetSignature().AddKeywordOnly("src", LogicalType::VARCHAR);
     func.GetSignature().AddKeywordOnly("type", LogicalType::VARCHAR);
     func.GetSignature().AddKeywordOnly("dst", LogicalType::VARCHAR);
@@ -350,6 +360,7 @@ TableFunctionSet ShortestPath::GetFunctions() {
     shortest_path_set.AddFunction(func_yaml);
     TableFunction func_catalog(Identifier(GetFunctionName()), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR}, Function,
                                BindCatalog, InitGlobal);
+    func_catalog.get_metrics = ShortestPathGetMetrics;
     shortest_path_set.AddFunction(func_catalog);
     return shortest_path_set;
 }

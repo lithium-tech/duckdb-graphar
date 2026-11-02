@@ -30,9 +30,8 @@ namespace duckdb {
 unique_ptr<FunctionData> ReadHopFiltered::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                         vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::BindGraphPath");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
-
     auto bind_data = make_uniq<ReadHopFilteredBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
 
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
     bind_data->graph_info_path = bind_data->graph_path;
@@ -43,9 +42,8 @@ unique_ptr<FunctionData> ReadHopFiltered::BindEdgeCatalog(ClientContext& context
                                                           vector<LogicalType>& return_types,
                                                           vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::BindEdgeCatalog");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Bind));
-
     auto bind_data = make_uniq<ReadHopFilteredBindData>();
+    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -141,7 +139,6 @@ TableFunctionSet ReadHopFiltered::GetFunctions() {
 unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext& context,
                                                                   TableFunctionInitInput& input) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::Init");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Init));
 
     auto bind_data = input.bind_data->Cast<ReadHopFilteredBindData>();
     bool dst_column_found = true;
@@ -223,13 +220,13 @@ unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext&
 unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext& context, TableFunctionInitInput& input,
                                                                GlobalTableFunctionState* gstate_ptr) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::InitLocal");
-    GraphArQueryTimer timer(context.client, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::InitLocal));
 
     auto bind_data = input.bind_data->Cast<ReadHopFilteredBindData>();
 
     auto lstate_ptr = make_uniq<ReadHopFilteredLocalTableFunctionState>();
     auto& lstate = *lstate_ptr;
     auto& gstate = gstate_ptr->Cast<ReadHopFilteredGlobalTableFunctionState>();
+    GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::InitLocal);
 
     const auto prop_types_size = gstate.prop_types.size();
     lstate.cur_chunks.resize(prop_types_size);
@@ -330,11 +327,11 @@ idx_t ReadHopFiltered::FetchRowsNum(ReadHopFilteredGlobalTableFunctionState& gst
 }
 void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::Execute");
-    GraphArQueryTimer timer(context, GraphArMetricName(GetFunctionName(), GraphArMetrics::State::Execute));
 
     ReadHopFilteredGlobalTableFunctionState& gstate =
         input.global_state->Cast<ReadHopFilteredGlobalTableFunctionState>();
     ReadHopFilteredLocalTableFunctionState& lstate = input.local_state->Cast<ReadHopFilteredLocalTableFunctionState>();
+    GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::Execute);
 
     std::string chunk_name = "Chunk RHF " + std::to_string(gstate.chunk_count);
     DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + ": Begin iteration");
