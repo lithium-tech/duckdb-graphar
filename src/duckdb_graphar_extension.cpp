@@ -58,10 +58,10 @@ static void LoadInternal(ExtensionLoader& loader) {
                               "Product usage analytics segment age in seconds.", LogicalType::UBIGINT,
                               Value::UBIGINT(24ULL * 60ULL * 60ULL));
 
-// Initialize GlobalLogManager before using any logging macros
+    // Initialize GlobalLogManager before using any logging macros
     GlobalLogManager::Initialize(loader.GetDatabaseInstance(), duckdb::LogLevel::LOG_WARNING);
 
-    auto duckdb_graphar_scalar_function =        
+    auto duckdb_graphar_scalar_function =
         ScalarFunction("duckdb_graphar", {LogicalType::VARCHAR}, LogicalType::VARCHAR, QuackScalarFun);
     loader.RegisterFunction(duckdb_graphar_scalar_function);
 

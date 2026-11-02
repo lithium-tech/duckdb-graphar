@@ -226,7 +226,7 @@ unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext&
     auto lstate_ptr = make_uniq<ReadHopFilteredLocalTableFunctionState>();
     auto& lstate = *lstate_ptr;
     auto& gstate = gstate_ptr->Cast<ReadHopFilteredGlobalTableFunctionState>();
-    GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::InitLocal);
+    GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::InitLocal);
 
     const auto prop_types_size = gstate.prop_types.size();
     lstate.cur_chunks.resize(prop_types_size);
@@ -331,7 +331,7 @@ void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input,
     ReadHopFilteredGlobalTableFunctionState& gstate =
         input.global_state->Cast<ReadHopFilteredGlobalTableFunctionState>();
     ReadHopFilteredLocalTableFunctionState& lstate = input.local_state->Cast<ReadHopFilteredLocalTableFunctionState>();
-    GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::Execute);
+    GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::Execute);
 
     std::string chunk_name = "Chunk RHF " + std::to_string(gstate.chunk_count);
     DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + ": Begin iteration");

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "functions/function_base.hpp"
 #include "readers/base_reader.hpp"
 #include "readers/duck_arrow_chunk_reader.hpp"
 #include "readers/duck_chunk_reader.hpp"
@@ -236,7 +237,7 @@ struct ColumnStats {
     bool is_nullable = true;
 };
 
-class ReadBindData : public TableFunctionData {
+class ReadBindData : public GraphArBindData {
 public:
     ReadBindData() = default;
     virtual ~ReadBindData() = default;
@@ -248,8 +249,6 @@ public:
 
     virtual std::string GetTableName() const { return table_name_; }
     void SetTableName(std::string table_name) { this->table_name_ = std::move(table_name); }
-
-    GraphArTimings timings;
 
 private:
     vector<vector<std::string>> prop_names;
@@ -280,7 +279,7 @@ private:
     friend class ReadHopFiltered;
 };
 
-class ReadBaseGlobalTableFunctionState : public GlobalTableFunctionState {
+class ReadBaseGlobalTableFunctionState : public GraphArGlobalState {
 public:
     ReadBaseGlobalTableFunctionState() = default;
     ReadBaseGlobalTableFunctionState(ReadBaseGlobalTableFunctionState& gstate) {
@@ -304,9 +303,6 @@ public:
 
     idx_t MaxThreads() const override { return MAX_THREADS; }
     std::mutex lock;
-
-    // Per-operator timing of init/execute phases, flushed by get_metrics.
-    GraphArTimings timings;
 
 protected:
     vector<std::string> params;
@@ -338,7 +334,7 @@ protected:
     friend class ReadHopFiltered;
 };
 
-class ReadBaseLocalTableFunctionState : public LocalTableFunctionState {
+class ReadBaseLocalTableFunctionState : public GraphArLocalState {
 public:
     ReadBaseLocalTableFunctionState() = default;
     ReadBaseLocalTableFunctionState(ReadBaseLocalTableFunctionState& lstate_ptr) {
@@ -346,6 +342,7 @@ public:
         file_reader = lstate_ptr.file_reader;
         cur_chunks = std::move(lstate_ptr.cur_chunks);
         cur_chunk_id = lstate_ptr.cur_chunk_id;
+        timings = lstate_ptr.timings;
     }
 
 private:
@@ -810,7 +807,7 @@ public:
         auto lstate_ptr = make_uniq<ReadBaseLocalTableFunctionState>();
         auto& lstate = *lstate_ptr;
         auto& gstate = gstate_ptr->Cast<ReadBaseGlobalTableFunctionState>();
-        GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::InitLocal);
+        GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::InitLocal);
 
         lstate.file_reader = std::make_shared<DuckParquetFileReader>(std::make_shared<Connection>(*context.client.db));
         const auto prop_types_size = gstate.prop_types.size();
@@ -833,7 +830,7 @@ public:
 
         ReadBaseGlobalTableFunctionState& gstate = input.global_state->Cast<ReadBaseGlobalTableFunctionState>();
         ReadBaseLocalTableFunctionState& lstate = input.local_state->Cast<ReadBaseLocalTableFunctionState>();
-        GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::Execute);
+        GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::Execute);
 
         DUCKDB_GRAPHAR_LOG_DEBUG("Chunk " + std::to_string(gstate.chunk_count) + ": Begin iteration");
 

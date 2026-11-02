@@ -330,20 +330,11 @@ void ShortestPath::Function(ClientContext& context, TableFunctionInput& data_p, 
     global_state.current_step++;
 }
 
-static void ShortestPathGetMetrics(TableFunctionGetMetricsInput &input) {
-    if (input.bind_data) {
-        input.bind_data->Cast<ShortestPathBindData>().timings.WriteTo(input.operator_metrics);
-    }
-    if (input.global_state) {
-        input.global_state->Cast<ShortestPathGlobalState>().timings.WriteTo(input.operator_metrics);
-    }
-}
-
 TableFunction ShortestPath::GetFunction() {
     // Graph-path overload: shortest_path(start, end, graph_path, src=..., type=..., dst=...).
     TableFunction func(Identifier(GetFunctionName()), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR},
                        Function, BindGraphPath, InitGlobal);
-    func.get_metrics = ShortestPathGetMetrics;
+    func.get_metrics = GraphArGetMetrics;
     func.GetSignature().AddKeywordOnly("src", LogicalType::VARCHAR);
     func.GetSignature().AddKeywordOnly("type", LogicalType::VARCHAR);
     func.GetSignature().AddKeywordOnly("dst", LogicalType::VARCHAR);
@@ -358,9 +349,10 @@ TableFunctionSet ShortestPath::GetFunctions() {
 
     TableFunction func_yaml = GetFunction();
     shortest_path_set.AddFunction(func_yaml);
-    TableFunction func_catalog(Identifier(GetFunctionName()), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR}, Function,
-                               BindCatalog, InitGlobal);
-    func_catalog.get_metrics = ShortestPathGetMetrics;
+    TableFunction func_catalog(Identifier(GetFunctionName()),
+                               {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR}, Function, BindCatalog,
+                               InitGlobal);
+    func_catalog.get_metrics = GraphArGetMetrics;
     shortest_path_set.AddFunction(func_catalog);
     return shortest_path_set;
 }

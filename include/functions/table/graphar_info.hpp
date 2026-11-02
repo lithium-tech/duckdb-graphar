@@ -1,24 +1,21 @@
 #pragma once
 
-#include <duckdb/function/table_function.hpp>
+#include "functions/function_base.hpp"
 
-#include "utils/profile_metrics.hpp"
+#include <duckdb/function/table_function.hpp>
 
 #include <atomic>
 #include <duckdb.hpp>
 
 namespace duckdb {
 
-class GraphArInfoBindData : public TableFunctionData {
+class GraphArInfoBindData : public GraphArBindData {
 public:
-    GraphArTimings timings;
 };
 
-class GraphArVersionData : public GlobalTableFunctionState {
+class GraphArVersionData : public GraphArGlobalState {
 public:
     GraphArVersionData() = default;
-
-    GraphArTimings timings;
 
     std::atomic<bool> finished{false};
 };

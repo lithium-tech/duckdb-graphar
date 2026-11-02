@@ -218,7 +218,7 @@ void ReadHop::Execute(ClientContext& context, TableFunctionInput& input, DataChu
 
     ReadHopGlobalTableFunctionState& gstate = input.global_state->Cast<ReadHopGlobalTableFunctionState>();
     ReadHopLocalTableFunctionState& lstate = input.local_state->Cast<ReadHopLocalTableFunctionState>();
-    GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::Execute);
+    GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::Execute);
 
     std::string chunk_name = "RH Chunk " + std::to_string(gstate.chunk_count);
     DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + ": Begin iteration");

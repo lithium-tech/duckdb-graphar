@@ -24,7 +24,7 @@ private:
     friend class TwoHop;
 };
 
-class TwoHopLocalTableFunctionState : public LocalTableFunctionState {
+class TwoHopLocalTableFunctionState : public GraphArLocalState {
 public:
     TwoHopLocalTableFunctionState(const std::shared_ptr<graphar::EdgeInfo> edge_info,
                                   const std::string& edge_info_prefix, ExecutionContext& context) {
@@ -81,7 +81,7 @@ public:
     static void SetTableFunctionParamsCommon(TableFunction& fun) {
         fun.init_global = Init;
         fun.init_local = InitLocal;
-        fun.get_metrics = GraphArReadGetMetrics;
+        fun.get_metrics = GraphArGetMetrics;
     }
     static void SetGraphPathTableFunctionParams(TableFunction& fun) {
         SetTableFunctionParamsCommon(fun);

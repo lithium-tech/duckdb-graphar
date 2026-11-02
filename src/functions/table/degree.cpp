@@ -366,19 +366,10 @@ void Degree::PushdownComplexFilter(ClientContext& context, LogicalGet& get, Func
 //-------------------------------------------------------------------
 // GetFunction
 //-------------------------------------------------------------------
-static void DegreeGetMetrics(TableFunctionGetMetricsInput &input) {
-    if (input.bind_data) {
-        input.bind_data->Cast<DegreeBindData>().timings.WriteTo(input.operator_metrics);
-    }
-    if (input.global_state) {
-        input.global_state->Cast<DegreeGlobalTableFunctionState>().timings.WriteTo(input.operator_metrics);
-    }
-}
-
 TableFunction Degree::GetFunction() {
     TableFunction degree(Identifier(GetFunctionName()), {LogicalType::VARCHAR}, Execute, Bind);
     degree.init_global = DegreeGlobalTableFunctionState::Init;
-    degree.get_metrics = DegreeGetMetrics;
+    degree.get_metrics = GraphArGetMetrics;
 
     degree.filter_pushdown = false;
     degree.projection_pushdown = true;

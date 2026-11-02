@@ -55,18 +55,9 @@ void GraphArInfo::Execute(ClientContext& context, TableFunctionInput& data_p, Da
 #endif
 }
 
-static void GraphArInfoGetMetrics(TableFunctionGetMetricsInput &input) {
-    if (input.bind_data) {
-        input.bind_data->Cast<GraphArInfoBindData>().timings.WriteTo(input.operator_metrics);
-    }
-    if (input.global_state) {
-        input.global_state->Cast<GraphArVersionData>().timings.WriteTo(input.operator_metrics);
-    }
-}
-
 TableFunctionSet GraphArInfo::GetFunctions() {
     TableFunction information_f(Identifier(GetFunctionName()), {}, Execute, Bind, Init);
-    information_f.get_metrics = GraphArInfoGetMetrics;
+    information_f.get_metrics = GraphArGetMetrics;
     return TableFunctionSet(information_f);
 }
 

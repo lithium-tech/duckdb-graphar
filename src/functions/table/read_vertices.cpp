@@ -197,7 +197,7 @@ void ReadVertices::PushdownComplexFilter(ClientContext& context, LogicalGet& get
 static void InitFunction(TableFunction& read_vertices) {
     read_vertices.init_global = ReadVertices::Init;
     read_vertices.init_local = ReadVertices::InitLocal;
-    read_vertices.get_metrics = GraphArReadGetMetrics;
+    read_vertices.get_metrics = GraphArGetMetrics;
 
     read_vertices.filter_pushdown = false;
     read_vertices.projection_pushdown = true;

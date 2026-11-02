@@ -262,7 +262,7 @@ void ReadEdges::PushdownComplexFilter(ClientContext& context, LogicalGet& get, F
 static void InitFunction(TableFunction& read_edges) {
     read_edges.init_global = ReadEdges::Init;
     read_edges.init_local = ReadEdges::InitLocal;
-    read_edges.get_metrics = GraphArReadGetMetrics;
+    read_edges.get_metrics = GraphArGetMetrics;
 
     read_edges.filter_pushdown = false;
     read_edges.projection_pushdown = true;

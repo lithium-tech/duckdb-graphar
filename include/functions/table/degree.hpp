@@ -1,11 +1,11 @@
 #pragma once
 
+#include "functions/function_base.hpp"
+
 #include <arrow/api.h>
 
 #include <duckdb/function/table_function.hpp>
 #include <duckdb/main/extension/extension_loader.hpp>
-
-#include "utils/profile_metrics.hpp"
 
 #include <graphar/api/high_level_reader.h>
 #include <graphar/graph_info.h>
@@ -17,10 +17,8 @@ namespace duckdb {
 
 struct Degree;
 
-class DegreeBindData final : public TableFunctionData {
+class DegreeBindData final : public GraphArBindData {
 public:
-    GraphArTimings timings;
-
     std::string file_path;
     std::shared_ptr<graphar::GraphInfo> graph_info;
     std::shared_ptr<graphar::EdgeInfo> edge_info;
@@ -55,11 +53,8 @@ struct DegreeGlobalState {
     DegreeOffsetCache dst_cache;
 };
 
-struct DegreeGlobalTableFunctionState : public GlobalTableFunctionState {
+struct DegreeGlobalTableFunctionState : public GraphArGlobalState {
     static unique_ptr<GlobalTableFunctionState> Init(ClientContext& context, TableFunctionInitInput& input);
-
-    // Per-operator timing of init/execute phases, flushed by get_metrics.
-    GraphArTimings timings;
 
     DegreeGlobalState& GetState() { return state; }
 
@@ -90,6 +85,6 @@ struct Degree {
 
     static void Register(ExtensionLoader& loader);
     static TableFunction GetFunction();
-    static inline std::string constexpr GetFunctionName() {return "degree";}
+    static inline std::string constexpr GetFunctionName() { return "degree"; }
 };
 }  // namespace duckdb
