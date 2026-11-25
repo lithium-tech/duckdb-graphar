@@ -43,6 +43,9 @@ static void LoadInternal(ExtensionLoader& loader) {
 
     config.AddExtensionOption("graphar_time_logging", "Enable time logging for GraphAr requests.", LogicalType::BOOLEAN,
                               Value::BOOLEAN(false));
+    config.AddExtensionOption("graphar_pushdown_filters",
+                              "Enable pushdown of filter predicates into read_vertices/read_edges index scans.",
+                              LogicalType::BOOLEAN, Value::BOOLEAN(true));
 
     config.AddExtensionOption("graphar_internal_reader_type",
                               "Internal reader to use for reading graph data files: 'auto' (default, DuckDB for "

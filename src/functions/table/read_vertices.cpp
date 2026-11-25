@@ -173,6 +173,12 @@ unique_ptr<NodeStatistics> ReadVertices::Cardinality(ClientContext& context, con
 void ReadVertices::PushdownComplexFilter(ClientContext& context, LogicalGet& get, FunctionData* bind_data,
                                          vector<unique_ptr<Expression>>& filters) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadVertices::PushdownComplexFilter");
+    // Value pushdown_enabled;
+    // if (context.TryGetCurrentSetting("graphar_pushdown_filters", pushdown_enabled) &&
+    //     !pushdown_enabled.GetValue<bool>()) {
+    //     DUCKDB_GRAPHAR_LOG_DEBUG("Pushdown filters disabled via graphar_pushdown_filters");
+    //     return;
+    // }
     if (!bind_data) {
         throw InternalException("Bind data is nullptr");
     }

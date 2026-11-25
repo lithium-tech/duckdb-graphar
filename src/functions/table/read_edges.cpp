@@ -227,6 +227,12 @@ unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const 
 void ReadEdges::PushdownComplexFilter(ClientContext& context, LogicalGet& get, FunctionData* bind_data,
                                       vector<unique_ptr<Expression>>& filters) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::PushdownComplexFilter");
+    // Value pushdown_enabled;
+    // if (context.TryGetCurrentSetting("graphar_pushdown_filters", pushdown_enabled) &&
+    //     !pushdown_enabled.GetValue<bool>()) {
+    //     DUCKDB_GRAPHAR_LOG_DEBUG("Pushdown filters disabled via graphar_pushdown_filters");
+    //     return;
+    // }
     if (!bind_data) {
         throw InternalException("Bind data is nullptr");
     }
