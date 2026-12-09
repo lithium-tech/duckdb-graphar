@@ -259,7 +259,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "ReadEdges scans each sin
                     INFO(result->GetError());
                     REQUIRE_FALSE(result->HasError());
                 }
-                REQUIRE(result->GetValue(0, 0).GetValue<int64_t>() == 0);
+                REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 0);
             }
         }
     }

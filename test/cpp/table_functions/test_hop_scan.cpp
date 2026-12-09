@@ -66,7 +66,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
             INFO(result->GetError());
             REQUIRE_FALSE(result->HasError());
         }
-        REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 0);
+        REQUIRE(result->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == 0);
     };
     const std::string arguments = "('" + path + "', src='Person', type='knows', dst='Person', vids=[0,4,0])";
     const std::string predicate = "(weight >= 2 AND rank_value <> 13) OR NULLIF(weight,2)=1";
@@ -88,7 +88,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
             INFO(result->GetError());
             REQUIRE_FALSE(result->HasError());
         }
-        REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 0);
+        REQUIRE(result->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == 0);
     };
     setup = this->conn.Query("SET GLOBAL preserve_insertion_order=false");
     REQUIRE_FALSE(setup->HasError());
@@ -151,7 +151,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
     auto result = this->conn.Query("SELECT count(*) FROM two_hop('" + path +
                                    "', src='Person', type='knows', dst='Person', vid=5)");
     REQUIRE_FALSE(result->HasError());
-    REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 0);
+    REQUIRE(result->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == 0);
     auto null_vid = this->conn.Query("SELECT * FROM two_hop('" + path +
                                      "', src='Person', type='knows', dst='Person', vids=[NULL::BIGINT])");
     REQUIRE(null_vid->HasError());
@@ -195,7 +195,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
             INFO(result->GetError());
             REQUIRE_FALSE(result->HasError());
         }
-        REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == expected);
+        REQUIRE(result->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == expected);
     };
     count("SELECT count(*) FROM (SELECT * FROM two_hop" + args + " LIMIT 1)", 1);
     count("SELECT count(*) FROM two_hop" + args, 27);
@@ -228,7 +228,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
         REQUIRE(before.HasExplicitFilter() == explicit_filter);
         auto copy = before.Copy();
         REQUIRE(before.Equals(*copy));
-        REQUIRE(copy->Cast<ReadHopFilteredBindData>().predicate.get() != before.predicate.get());
+        REQUIRE(copy->template Cast<ReadHopFilteredBindData>().predicate.get() != before.predicate.get());
         unique_ptr<LogicalOperator> restored;
         this->conn.context->RunFunctionInTransaction([&] { restored = plan->Copy(*this->conn.context); });
         const auto& after = get_bind(*restored);
@@ -237,7 +237,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
         REQUIRE(after.GetFlattenPropNames() == before.GetFlattenPropNames());
         REQUIRE(after.GetFlattenPropTypes() == before.GetFlattenPropTypes());
         REQUIRE(after.predicate_columns == before.predicate_columns);
-        REQUIRE(Expression::Equals(before.predicate, after.predicate));
+        REQUIRE(duckdb::Expression::Equals(before.predicate, after.predicate));
     };
     check_plan("SELECT _graphArDstIndex FROM read_hop_filtered" + args + " WHERE weight=1", false);
     check_plan("SELECT _graphArDstIndex FROM read_hop_filtered" + filtered_args + " WHERE _graphArSrcIndex<>0", true);
@@ -294,8 +294,8 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
                 "max(row_group_num_rows) FROM parquet_metadata('" +
                 graph->GetPrefix() + relative_path + "')");
             REQUIRE_FALSE(metadata->HasError());
-            REQUIRE(metadata->GetValue(0, 0).template GetValue<int64_t>() > 1);
-            REQUIRE(metadata->GetValue(1, 0).template GetValue<int64_t>() == row_group_size);
+            REQUIRE(metadata->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() > 1);
+            REQUIRE(metadata->template Collection<>().GetValue(1, 0).template GetValue<int64_t>() == row_group_size);
         };
         rewrite(edge->GetAdjListFilePath(0, 0, adjacency).value(), 1024);
         const auto& groups = edge->GetPropertyGroups();
@@ -314,7 +314,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
         REQUIRE_FALSE(setup->HasError());
         auto result = this->conn.Query("SELECT count(*) FROM two_hop" + args);
         REQUIRE_FALSE(result->HasError());
-        REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 2 * n + 1);
+        REQUIRE(result->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == 2 * n + 1);
 
         const auto expected = "SELECT 2::BIGINT s, 3::BIGINT d, " + std::to_string(n) + "+i w, 300000+i r FROM range(" +
                               std::to_string(n) +
@@ -332,7 +332,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
             INFO(result->GetError());
             REQUIRE_FALSE(result->HasError());
         }
-        REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 0);
+        REQUIRE(result->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == 0);
     }
     // Interrupt from the predicate to avoid timer-dependent cancellation tests.
     setup = this->conn.Query("SET threads=1");
@@ -343,7 +343,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
                                        [calls](DataChunk& input, ExpressionState& state, Vector& result) {
                                            ++*calls;
                                            state.GetContext().Interrupt();
-                                           result.Reference(Value::BOOLEAN(false), input.size());
+                                           result.Reference(Value::BOOLEAN(false), duckdb::count_t(input.size()));
                                        });
     interrupt_predicate.SetStability(FunctionStability::VOLATILE);
     CreateScalarFunctionInfo function_info(std::move(interrupt_predicate));
@@ -354,7 +354,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
     REQUIRE(*calls == 1);
     auto recovered = this->conn.Query("SELECT count(*) FROM two_hop" + args);
     REQUIRE_FALSE(recovered->HasError());
-    REQUIRE(recovered->GetValue(0, 0).template GetValue<int64_t>() == 2 * n + 1);
+    REQUIRE(recovered->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == 2 * n + 1);
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Two-hop binding rejects different endpoint types",
@@ -376,7 +376,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Two-hop binding rejects 
     auto ordinary =
         conn.Query("SELECT count(*) FROM read_edges('" + path + "', src='Person', type='worksAt', dst='Company')");
     REQUIRE_FALSE(ordinary->HasError());
-    REQUIRE(ordinary->GetValue(0, 0).GetValue<int64_t>() == 2);
+    REQUIRE(ordinary->Collection().GetValue(0, 0).GetValue<int64_t>() == 2);
     auto rejects = [&](const std::string& sql) {
         INFO(sql);
         auto result = conn.Query(sql);
@@ -407,7 +407,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Two-hop binding requires
     REQUIRE_FALSE(attached->HasError());
     auto ordinary = conn.Query("SELECT count(*) FROM hop_dest_only.main.Person_knows_Person");
     REQUIRE_FALSE(ordinary->HasError());
-    REQUIRE(ordinary->GetValue(0, 0).GetValue<int64_t>() == 1);
+    REQUIRE(ordinary->Collection().GetValue(0, 0).GetValue<int64_t>() == 1);
     for (const auto* function : {"two_hop", "read_hop_filtered"}) {
         for (const auto& args : {"('" + path + "', src='Person', type='knows', dst='Person', vid=0)",
                                  std::string("('Person_knows_Person', catalog='hop_dest_only', vid=0)")}) {
