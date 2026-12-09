@@ -156,7 +156,7 @@ unique_ptr<FunctionData> ReadHopFiltered::Deserialize(Deserializer& deserializer
     auto& context = deserializer.Get<ClientContext&>();
     function.GetSignature().FillNamedDefaults(context, named);
     auto rebind_named = named;
-    rebind_named.erase("edge_filter");
+    rebind_named["edge_filter"] = Value();
     vector<LogicalType> input_types, return_types;
     vector<Identifier> input_names, names;
     TableFunctionRef ref;
