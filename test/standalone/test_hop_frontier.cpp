@@ -1,12 +1,16 @@
 #include "readers/adjacency_frontier.hpp"
 #include "readers/adjacency_ranges.hpp"
-#include <stdexcept>
+
 #include <iostream>
 #include <random>
 #include <set>
+#include <stdexcept>
 #include <tuple>
 
-#define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (false)
+#define CHECK(condition)                                        \
+    do {                                                        \
+        if (!(condition)) throw std::runtime_error(#condition); \
+    } while (false)
 
 using namespace duckdb::graphar_scan;
 using Edge = std::tuple<int64_t, int64_t, int64_t>;
@@ -19,14 +23,17 @@ int main() {
         std::set<int64_t> expected;
         for (int i = 0; i < 1000; ++i) {
             int64_t v = rng() % (width * 10);
-            a.Insert(v); expected.insert(v);
+            a.Insert(v);
+            expected.insert(v);
             v = rng() % (width * 10);
-            b.Insert(v); expected.insert(v);
+            b.Insert(v);
+            expected.insert(v);
         }
         a.Merge(std::move(b));
         for (int i = 0; i < 100; ++i) {
             int64_t v = rng() % (width * 10);
-            excluded.Insert(v); expected.erase(v);
+            excluded.Insert(v);
+            expected.erase(v);
         }
         a.Exclude(excluded);
         std::vector<int64_t> actual;
@@ -46,7 +53,8 @@ int main() {
             const auto degree = rng() % 5 == 0 ? 0 : rng() % 60;
             for (size_t j = 0; j < degree; ++j) {
                 Edge e{v, rng() % n, rng() % 5};
-                file.push_back(e); all.push_back(e);
+                file.push_back(e);
+                all.push_back(e);
             }
             offsets[v] = {begin, file.size()};
         }
@@ -54,7 +62,8 @@ int main() {
         std::set<int64_t> root_set;
         for (size_t i = 0, k = rng() % 20; i < k; ++i) {
             const int64_t v = rng() % n;
-            roots.Insert(v); root_set.insert(v);
+            roots.Insert(v);
+            root_set.insert(v);
         }
         const auto threshold = static_cast<int64_t>(rng() % 6);
         auto passes = [&](const Edge& e) { return std::get<2>(e) >= threshold; };
@@ -91,8 +100,10 @@ int main() {
         next.Exclude(roots);
         expand(next, false);
         auto expanded = root_set;
-        for (const auto& e : all) if (root_set.contains(std::get<0>(e)) && passes(e)) expanded.insert(std::get<1>(e));
-        for (const auto& e : all) if (expanded.contains(std::get<0>(e)) && passes(e)) wanted.insert(e);
+        for (const auto& e : all)
+            if (root_set.contains(std::get<0>(e)) && passes(e)) expanded.insert(std::get<1>(e));
+        for (const auto& e : all)
+            if (expanded.contains(std::get<0>(e)) && passes(e)) wanted.insert(e);
         CHECK(got == wanted);
     }
     ChunkFrontier high(64);

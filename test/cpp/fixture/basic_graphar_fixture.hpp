@@ -1,31 +1,28 @@
 #pragma once
-#include <catch2/catch_test_macros.hpp>
-
 #include "duckdb.hpp"
 
-#include <string>
+#include <arrow/api.h>
+#include <arrow/compute/api.h>
+#include <arrow/table.h>
 
 #include <graphar/api/high_level_writer.h>
 #include <graphar/graph_info.h>
 #include <graphar/status.h>
 
-#include <arrow/api.h>
-#include <arrow/table.h>
-#include <arrow/compute/api.h>
-
-
+#include <atomic>
 #include <cassert>
+#include <catch2/catch_test_macros.hpp>
+#include <concepts>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <sstream>
+#include <string>
 #include <variant>
-#include <fstream>
-#include <filesystem>
-#include <atomic>
-#include <concepts>
 
 using PropertyValue = std::variant<int32_t, int64_t, float, double, std::string, bool>;
 
-struct PropertySchema{
+struct PropertySchema {
     std::string name;
     std::string data_type;
     bool is_nullable;
@@ -41,8 +38,7 @@ struct EdgeData {
 
     EdgeData(int64_t src, int64_t dst, std::unordered_map<std::string, PropertyValue> properties)
         : src(src), dst(dst), properties(properties) {}
-    EdgeData(int64_t src, int64_t dst)
-        : src(src), dst(dst) {}
+    EdgeData(int64_t src, int64_t dst) : src(src), dst(dst) {}
     EdgeData() = default;
 };
 struct EdgesSchema {
@@ -55,11 +51,19 @@ struct EdgesSchema {
     std::vector<EdgeData> edges;
     graphar::IdType num_vertices;
     bool split_property_groups = false;
-    std::vector<graphar::AdjListType> adjacency_types{
-        graphar::AdjListType::ordered_by_source, graphar::AdjListType::ordered_by_dest};
+    std::vector<graphar::AdjListType> adjacency_types{graphar::AdjListType::ordered_by_source,
+                                                      graphar::AdjListType::ordered_by_dest};
 
-    EdgesSchema(std::string src_type, std::string type, std::string dst_type, graphar::IdType chunk_size, bool directed, std::vector<PropertySchema> properties, std::vector<EdgeData> edges, graphar::IdType num_vertices)
-        : src_type(src_type), type(type), dst_type(dst_type), chunk_size(chunk_size), directed(directed), properties(properties), edges(edges), num_vertices(num_vertices) {}
+    EdgesSchema(std::string src_type, std::string type, std::string dst_type, graphar::IdType chunk_size, bool directed,
+                std::vector<PropertySchema> properties, std::vector<EdgeData> edges, graphar::IdType num_vertices)
+        : src_type(src_type),
+          type(type),
+          dst_type(dst_type),
+          chunk_size(chunk_size),
+          directed(directed),
+          properties(properties),
+          edges(edges),
+          num_vertices(num_vertices) {}
 };
 struct VertexData {
     int64_t ind;
@@ -67,8 +71,7 @@ struct VertexData {
 
     VertexData(int64_t ind, std::unordered_map<std::string, PropertyValue> properties)
         : ind(ind), properties(properties) {}
-    VertexData(int64_t ind)
-        : ind(ind) {}
+    VertexData(int64_t ind) : ind(ind) {}
     VertexData() = default;
 };
 struct VerticesSchema {
@@ -77,15 +80,16 @@ struct VerticesSchema {
     std::vector<PropertySchema> properties;
     std::vector<VertexData> vertices;
 
-    VerticesSchema(std::string type, graphar::IdType chunk_size, std::vector<PropertySchema> properties, std::vector<VertexData> vertices)
+    VerticesSchema(std::string type, graphar::IdType chunk_size, std::vector<PropertySchema> properties,
+                   std::vector<VertexData> vertices)
         : type(type), chunk_size(chunk_size), properties(properties), vertices(vertices) {}
 };
 
-
 template <typename T>
-requires (std::same_as<T, graphar::builder::Vertex> || std::same_as<T, graphar::builder::Edge>)
-static void FillProperties(T& obj, const std::vector<PropertySchema>& propeties_schema, const std::unordered_map<std::string, PropertyValue>& properties_data) {
-    for (auto ind_p = 0; ind_p < propeties_schema.size(); ++ind_p){
+requires(std::same_as<T, graphar::builder::Vertex> || std::same_as<T, graphar::builder::Edge>)
+static void FillProperties(T& obj, const std::vector<PropertySchema>& propeties_schema,
+                           const std::unordered_map<std::string, PropertyValue>& properties_data) {
+    for (auto ind_p = 0; ind_p < propeties_schema.size(); ++ind_p) {
         const auto& prop_schema = propeties_schema[ind_p];
         auto it = properties_data.find(prop_schema.name);
         if (it == properties_data.end()) {
@@ -99,86 +103,98 @@ static void FillProperties(T& obj, const std::vector<PropertySchema>& propeties_
             } else {
                 throw std::runtime_error("Type mismatch for property '" + prop_schema.name + "': expected int32");
             }
-        }
-        else if (prop_schema.data_type == "int64") {
+        } else if (prop_schema.data_type == "int64") {
             if (std::holds_alternative<int64_t>(prop_val)) {
                 obj.AddProperty(prop_schema.name, std::get<int64_t>(prop_val));
             } else {
                 throw std::runtime_error("Type mismatch for property '" + prop_schema.name + "': expected int64");
             }
-        }
-        else if (prop_schema.data_type == "float") {
+        } else if (prop_schema.data_type == "float") {
             if (std::holds_alternative<float>(prop_val)) {
                 obj.AddProperty(prop_schema.name, std::get<float>(prop_val));
             } else {
                 throw std::runtime_error("Type mismatch for property '" + prop_schema.name + "': expected float");
             }
-        }
-        else if (prop_schema.data_type == "double") {
+        } else if (prop_schema.data_type == "double") {
             if (std::holds_alternative<double>(prop_val)) {
                 obj.AddProperty(prop_schema.name, std::get<double>(prop_val));
             } else {
                 throw std::runtime_error("Type mismatch for property '" + prop_schema.name + "': expected double");
             }
-        }
-        else if (prop_schema.data_type == "string") {
+        } else if (prop_schema.data_type == "string") {
             if (std::holds_alternative<std::string>(prop_val)) {
                 obj.AddProperty(prop_schema.name, std::get<std::string>(prop_val));
             } else {
                 throw std::runtime_error("Type mismatch for property '" + prop_schema.name + "': expected string");
             }
-        }
-        else if (prop_schema.data_type == "bool") {
+        } else if (prop_schema.data_type == "bool") {
             if (std::holds_alternative<bool>(prop_val)) {
                 obj.AddProperty(prop_schema.name, std::get<bool>(prop_val));
             } else {
                 throw std::runtime_error("Type mismatch for property '" + prop_schema.name + "': expected bool");
             }
-        }
-        else {
+        } else {
             throw std::runtime_error("Unsupported data type: " + prop_schema.data_type);
         }
-    } 
+    }
 }
 
-struct FileTypeJson { FileTypeJson(){}; };
-struct FileTypeOrc { FileTypeOrc(){}; };
-struct FileTypeParquet { FileTypeParquet(){}; };
-struct FileTypeCsv { FileTypeCsv(){}; };
+struct FileTypeJson {
+    FileTypeJson() {};
+};
+struct FileTypeOrc {
+    FileTypeOrc() {};
+};
+struct FileTypeParquet {
+    FileTypeParquet() {};
+};
+struct FileTypeCsv {
+    FileTypeCsv() {};
+};
 
-#define FILE_TYPES_FOR_TEST FileTypeCsv,FileTypeParquet
+#define FILE_TYPES_FOR_TEST FileTypeCsv, FileTypeParquet
 
 namespace {
-    const std::string GraphVersion = "gar/v1";
-    const std::string VertexPathPrefix = "vertex/";
-    const std::string EdgePathPrefix = "edge/";
-    const std::string PrefixToRemove = "prefix:";
-    const std::string GraphFileExtension = ".graph.yaml";
-    const std::string VertexFileExtension = ".vertex.yaml";
-    const std::string EdgeFileExtension = ".edge.yaml";
-}
+const std::string GraphVersion = "gar/v1";
+const std::string VertexPathPrefix = "vertex/";
+const std::string EdgePathPrefix = "edge/";
+const std::string PrefixToRemove = "prefix:";
+const std::string GraphFileExtension = ".graph.yaml";
+const std::string VertexFileExtension = ".vertex.yaml";
+const std::string EdgeFileExtension = ".edge.yaml";
+}  // namespace
 
-template <typename FileTypeTag> 
-class BasicGrapharFixture { 
+template <typename FileTypeTag>
+class BasicGrapharFixture {
 private:
     inline static std::atomic<size_t> num_graph = 0;
     std::filesystem::path tmp_folder;
     std::vector<std::filesystem::path> graph_folders;
     static constexpr graphar::FileType GetFileType() {
-        if constexpr (std::is_same_v<FileTypeTag, FileTypeParquet>) return graphar::FileType::PARQUET;
-        else if constexpr (std::is_same_v<FileTypeTag, FileTypeCsv>) return graphar::FileType::CSV;
-        else if constexpr (std::is_same_v<FileTypeTag, FileTypeOrc>) return graphar::FileType::ORC;
-        else if constexpr (std::is_same_v<FileTypeTag, FileTypeJson>) return graphar::FileType::JSON;
-        else throw std::logic_error("Unsupported file type tag");
+        if constexpr (std::is_same_v<FileTypeTag, FileTypeParquet>)
+            return graphar::FileType::PARQUET;
+        else if constexpr (std::is_same_v<FileTypeTag, FileTypeCsv>)
+            return graphar::FileType::CSV;
+        else if constexpr (std::is_same_v<FileTypeTag, FileTypeOrc>)
+            return graphar::FileType::ORC;
+        else if constexpr (std::is_same_v<FileTypeTag, FileTypeJson>)
+            return graphar::FileType::JSON;
+        else
+            throw std::logic_error("Unsupported file type tag");
     };
     static constexpr std::string GetFileTypeName() {
-        if constexpr (std::is_same_v<FileTypeTag, FileTypeParquet>) return "parquet";
-        else if constexpr (std::is_same_v<FileTypeTag, FileTypeCsv>) return "csv";
-        else if constexpr (std::is_same_v<FileTypeTag, FileTypeOrc>) return "orc";
-        else if constexpr (std::is_same_v<FileTypeTag, FileTypeJson>) return "json";
-        else throw std::logic_error("Unsupported file type tag");
+        if constexpr (std::is_same_v<FileTypeTag, FileTypeParquet>)
+            return "parquet";
+        else if constexpr (std::is_same_v<FileTypeTag, FileTypeCsv>)
+            return "csv";
+        else if constexpr (std::is_same_v<FileTypeTag, FileTypeOrc>)
+            return "orc";
+        else if constexpr (std::is_same_v<FileTypeTag, FileTypeJson>)
+            return "json";
+        else
+            throw std::logic_error("Unsupported file type tag");
     };
-    bool RemovePrefix(const std::string& path) const noexcept{        
+    bool RemovePrefix(const std::string& path) const noexcept {
         struct Guard {
             std::string tmp_path;
             bool cleanup = false;
@@ -187,17 +203,17 @@ private:
             ~Guard() {
                 if (cleanup) std::filesystem::remove(tmp_path);
             }
-        } guard{path}; 
-        
-        bool removed = false;  
-        
+        } guard{path};
+
+        bool removed = false;
+
         {
             std::ifstream in(path);
             if (!in) return false;
 
             std::ofstream out(guard.tmp_path, std::ios::trunc);
             if (!out) return false;
-            
+
             guard.cleanup = true;
 
             std::string line;
@@ -211,29 +227,27 @@ private:
         }
 
         if (removed) {
-            std::error_code ec;  
-            std::filesystem::rename(guard.tmp_path, path, ec);  
-            if (!ec) {  
+            std::error_code ec;
+            std::filesystem::rename(guard.tmp_path, path, ec);
+            if (!ec) {
                 guard.cleanup = false;
-                return true;  
+                return true;
             }
-        } 
+        }
         return false;
     }
+
 protected:
     duckdb::DuckDB db;
     duckdb::Connection conn;
-    
-    std::string CreateTestGraph(
-            const std::string& graph_name, 
-            const std::vector<VerticesSchema>& vertices_list,
-            const std::vector<EdgesSchema>& edges_list 
-        ){
+
+    std::string CreateTestGraph(const std::string& graph_name, const std::vector<VerticesSchema>& vertices_list,
+                                const std::vector<EdgesSchema>& edges_list) {
         std::filesystem::path graph_folder;
         do {
             graph_folder = tmp_folder / GetFileTypeName() / (std::to_string(num_graph++) + "_" + graph_name);
-        } while(std::filesystem::exists(graph_folder));
-        
+        } while (std::filesystem::exists(graph_folder));
+
         graph_folders.push_back(graph_folder);
         const std::string output_path = graph_folder.string() + "/";
         const std::string graph_path = output_path + graph_name + GraphFileExtension;
@@ -248,21 +262,17 @@ protected:
         // Vertex Info
         std::unordered_map<std::string, const VerticesSchema*> type_schema;
         graphar::VertexInfoVector vertex_infos = {};
-        for (const auto& vertices_schema: vertices_list){
+        for (const auto& vertices_schema : vertices_list) {
             std::vector<graphar::Property> properties;
-            for (const auto& prop_schema: vertices_schema.properties){
-                properties.push_back(graphar::Property(
-                    prop_schema.name, graphar::DataType::TypeNameToDataType(prop_schema.data_type),
-                    prop_schema.is_primary, prop_schema.is_nullable)
-                );
+            for (const auto& prop_schema : vertices_schema.properties) {
+                properties.push_back(graphar::Property(prop_schema.name,
+                                                       graphar::DataType::TypeNameToDataType(prop_schema.data_type),
+                                                       prop_schema.is_primary, prop_schema.is_nullable));
             }
             const graphar::PropertyGroupVector pgs = {
-                std::make_shared<graphar::PropertyGroup>(properties, GetFileType(), "")
-            };
-            vertex_infos.push_back(graphar::CreateVertexInfo(
-                vertices_schema.type, vertices_schema.chunk_size,
-                pgs, {}, 
-                VertexPathPrefix + vertices_schema.type + "/", version));
+                std::make_shared<graphar::PropertyGroup>(properties, GetFileType(), "")};
+            vertex_infos.push_back(graphar::CreateVertexInfo(vertices_schema.type, vertices_schema.chunk_size, pgs, {},
+                                                             VertexPathPrefix + vertices_schema.type + "/", version));
             REQUIRE(!vertex_infos.back()->Dump().has_error());
             REQUIRE(vertex_infos.back()->Save(output_path + vertices_schema.type + VertexFileExtension).ok());
             type_schema[vertices_schema.type] = &vertices_schema;
@@ -271,18 +281,17 @@ protected:
         // Edge Info
         graphar::EdgeInfoVector edges_infos = {};
 
-        for (const auto& edges_schema: edges_list){
+        for (const auto& edges_schema : edges_list) {
             graphar::AdjacentListVector adjacent_lists;
             for (const auto& adjacent_type : edges_schema.adjacency_types) {
                 adjacent_lists.push_back(graphar::CreateAdjacentList(adjacent_type, GetFileType()));
             }
 
             std::vector<graphar::Property> properties;
-            for (const auto& prop_schema: edges_schema.properties){
-                properties.push_back(graphar::Property(
-                    prop_schema.name, graphar::DataType::TypeNameToDataType(prop_schema.data_type),
-                    prop_schema.is_primary, prop_schema.is_nullable)
-                );
+            for (const auto& prop_schema : edges_schema.properties) {
+                properties.push_back(graphar::Property(prop_schema.name,
+                                                       graphar::DataType::TypeNameToDataType(prop_schema.data_type),
+                                                       prop_schema.is_primary, prop_schema.is_nullable));
             }
             graphar::PropertyGroupVector pgs = {};
             if (edges_schema.split_property_groups) {
@@ -296,14 +305,18 @@ protected:
 
             graphar::IdType src_chunk_size = type_schema[edges_schema.src_type]->chunk_size;
             graphar::IdType dst_chunk_size = type_schema[edges_schema.dst_type]->chunk_size;
-            auto edge_chunk_size = (edges_schema.chunk_size > 0) ? edges_schema.chunk_size : src_chunk_size * dst_chunk_size;
+            auto edge_chunk_size =
+                (edges_schema.chunk_size > 0) ? edges_schema.chunk_size : src_chunk_size * dst_chunk_size;
             edges_infos.push_back(graphar::CreateEdgeInfo(
-                edges_schema.src_type, edges_schema.type, edges_schema.dst_type, 
-                edge_chunk_size, src_chunk_size, dst_chunk_size, edges_schema.directed,
-                adjacent_lists,
-                pgs, EdgePathPrefix + edges_schema.src_type + "_" + edges_schema.type + "_" + edges_schema.dst_type + "/", version));
+                edges_schema.src_type, edges_schema.type, edges_schema.dst_type, edge_chunk_size, src_chunk_size,
+                dst_chunk_size, edges_schema.directed, adjacent_lists, pgs,
+                EdgePathPrefix + edges_schema.src_type + "_" + edges_schema.type + "_" + edges_schema.dst_type + "/",
+                version));
             REQUIRE(!edges_infos.back()->Dump().has_error());
-            REQUIRE(edges_infos.back()->Save(output_path + edges_schema.src_type + "_" + edges_schema.type + "_" + edges_schema.dst_type + EdgeFileExtension).ok());
+            REQUIRE(edges_infos.back()
+                        ->Save(output_path + edges_schema.src_type + "_" + edges_schema.type + "_" +
+                               edges_schema.dst_type + EdgeFileExtension)
+                        .ok());
         }
 
         // Graph Info
@@ -314,7 +327,7 @@ protected:
         REQUIRE(RemovePrefix(graph_path));
 
         // vertices_list
-        for (auto ind_v = 0; ind_v < vertices_list.size(); ++ind_v){
+        for (auto ind_v = 0; ind_v < vertices_list.size(); ++ind_v) {
             const auto& vertices_schema = vertices_list[ind_v];
             auto v_builder = graphar::builder::VerticesBuilder::Make(vertex_infos[ind_v], output_path, 0).value();
             for (const auto& vertex_data : vertices_schema.vertices) {
@@ -327,7 +340,7 @@ protected:
         }
 
         // edges_list
-        for (auto ind_e = 0; ind_e < edges_list.size(); ++ind_e){
+        for (auto ind_e = 0; ind_e < edges_list.size(); ++ind_e) {
             const auto& edges_schema = edges_list[ind_e];
             auto num_vertices = edges_schema.num_vertices;
 
@@ -389,11 +402,12 @@ protected:
                 }
             }
             auto prop_schema_ptr = std::make_shared<arrow::Schema>(prop_fields);
-            auto prop_table = arrow::Table::Make(prop_schema_ptr, prop_arrays,
-                                                 edges_schema.edges.size());
+            auto prop_table = arrow::Table::Make(prop_schema_ptr, prop_arrays, edges_schema.edges.size());
 
-            for (const auto& adjacent_type : edges_schema.adjacency_types){
-                auto e_builder = graphar::builder::EdgesBuilder::Make(edges_infos[ind_e], output_path, adjacent_type, num_vertices).value();
+            for (const auto& adjacent_type : edges_schema.adjacency_types) {
+                auto e_builder =
+                    graphar::builder::EdgesBuilder::Make(edges_infos[ind_e], output_path, adjacent_type, num_vertices)
+                        .value();
                 // Add edges with their row index so Dump() can fetch the
                 // corresponding property values from prop_table.
                 size_t row = 0;
@@ -405,24 +419,28 @@ protected:
                 // Dump() writes one partition; even zero-degree vertices need offsets.
                 const auto vertex_chunk_size = (adjacent_type == graphar::AdjListType::ordered_by_source ||
                                                 adjacent_type == graphar::AdjListType::unordered_by_source)
-                    ? edges_infos[ind_e]->GetSrcChunkSize() : edges_infos[ind_e]->GetDstChunkSize();
+                                                   ? edges_infos[ind_e]->GetSrcChunkSize()
+                                                   : edges_infos[ind_e]->GetDstChunkSize();
                 const auto chunk_count = num_vertices / vertex_chunk_size + (num_vertices % vertex_chunk_size != 0);
                 for (int chunk = 0; chunk < chunk_count; ++chunk) {
                     auto dump_st = e_builder->Dump(chunk, prop_table);
                     INFO("Graph=" << graph_name << " vertex chunk=" << chunk << " "
-                         << graphar::AdjListTypeToString(adjacent_type));
-                    if (!dump_st.ok()) { INFO(dump_st.message()); }
+                                  << graphar::AdjListTypeToString(adjacent_type));
+                    if (!dump_st.ok()) {
+                        INFO(dump_st.message());
+                    }
                     REQUIRE(dump_st.ok());
                 }
             }
-        }   
+        }
 
         return graph_folder.string();
     }
 
 public:
-    BasicGrapharFixture(): tmp_folder(std::filesystem::temp_directory_path() / "duckdb_graphar/data/"), db(nullptr), conn(db) {};
-    ~BasicGrapharFixture(){
+    BasicGrapharFixture()
+        : tmp_folder(std::filesystem::temp_directory_path() / "duckdb_graphar/data/"), db(nullptr), conn(db) {};
+    ~BasicGrapharFixture() {
         // Clean up temporary graph folders created during the test. We use the
         // non-throwing std::filesystem overloads (std::error_code) so that a
         // cleanup failure does not throw from within a destructor (which would

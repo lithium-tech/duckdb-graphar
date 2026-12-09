@@ -1,6 +1,6 @@
 #include "functions/table/read_edges.hpp"
-#include "readers/edge_table_scan.hpp"
 
+#include "readers/edge_table_scan.hpp"
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
 
@@ -30,8 +30,7 @@ namespace duckdb {
 void ReadEdges::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
                             std::shared_ptr<graphar::EdgeInfo> edge_info, unique_ptr<ReadBindData>& bind_data) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::SetBindData");
-    if (edge_info->GetSrcChunkSize() <= 0 || edge_info->GetDstChunkSize() <= 0 ||
-        edge_info->GetChunkSize() <= 0) {
+    if (edge_info->GetSrcChunkSize() <= 0 || edge_info->GetDstChunkSize() <= 0 || edge_info->GetChunkSize() <= 0) {
         throw BinderException("Invalid GraphAr chunk size");
     }
     ReadBase::SetBindData(graph_info, edge_info, bind_data, GetFunctionName(), 0, 1, {SRC_GID_COLUMN, DST_GID_COLUMN});
@@ -241,11 +240,12 @@ unique_ptr<GlobalTableFunctionState> ReadEdges::InitScan(ClientContext& context,
     for (const auto& type : bind.flatten_prop_types) types.push_back(GraphArFunctions::graphArT2duckT(type));
     EmitScanEvent(context, bind);
     return make_uniq<graphar_scan::EdgeTableScanGlobal>(context, edge, bind.graph_info->GetPrefix(), types,
-        bind.flatten_prop_names, graphar_scan::BuildEdgeScanSpec(*edge, input));
+                                                        bind.flatten_prop_names,
+                                                        graphar_scan::BuildEdgeScanSpec(*edge, input));
 }
 
 unique_ptr<LocalTableFunctionState> ReadEdges::InitScanLocal(ExecutionContext&, TableFunctionInitInput&,
-                                                            GlobalTableFunctionState* global) {
+                                                             GlobalTableFunctionState* global) {
     return make_uniq<graphar_scan::EdgeScanLocal>(global->Cast<graphar_scan::EdgeTableScanGlobal>());
 }
 

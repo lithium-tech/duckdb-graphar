@@ -1,15 +1,17 @@
-#include <catch2/catch_test_macros.hpp>
-#include <catch2/catch_template_test_macros.hpp>
-#include <duckdb/main/extension_helper.hpp>
-#include <array>
+#include "basic_graphar_fixture.hpp"
+#include "functions/table/read_hop_filtered.hpp"
+
 #include <duckdb/common/vector_size.hpp>
+#include <duckdb/main/extension_helper.hpp>
+#include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
+#include <duckdb/planner/operator/logical_get.hpp>
+
 #include <graphar/filesystem.h>
 #include <graphar/writer_util.h>
 
-#include "basic_graphar_fixture.hpp"
-#include "functions/table/read_hop_filtered.hpp"
-#include <duckdb/planner/operator/logical_get.hpp>
-#include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
+#include <array>
+#include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserves edge multisets",
                           "[two_hop][read_hop_filtered]", FILE_TYPES_FOR_TEST) {
@@ -19,30 +21,31 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
         vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
     }
     const std::vector<std::array<int64_t, 4>> rows = {
-        {0, 0, 1, 11}, {0, 1, 2, 12}, {0, 2, 3, 13}, {0, 3, 4, 14}, {0, 1, 2, 12},
-        {1, 4, 5, 21}, {1, 4, 5, 21}, {2, 6, 0, 30}, {2, 7, 9, 31}, {3, 5, 2, 41},
-        {4, 6, 8, 51}, {6, 7, 7, 61}, {3, 0, 6, 42}
-    };
+        {0, 0, 1, 11}, {0, 1, 2, 12}, {0, 2, 3, 13}, {0, 3, 4, 14}, {0, 1, 2, 12}, {1, 4, 5, 21}, {1, 4, 5, 21},
+        {2, 6, 0, 30}, {2, 7, 9, 31}, {3, 5, 2, 41}, {4, 6, 8, 51}, {6, 7, 7, 61}, {3, 0, 6, 42}};
     std::vector<EdgeData> edges;
     std::string values;
     for (const auto& row : rows) {
         const std::string label = row[2] >= 2 ? "eligible relationship" : "rejected relationship";
-        edges.emplace_back(row[0], row[1], std::unordered_map<std::string, PropertyValue>{
-            {"weight", row[2]}, {"rank_value", row[3]}, {"label", label}});
+        edges.emplace_back(row[0], row[1],
+                           std::unordered_map<std::string, PropertyValue>{
+                               {"weight", row[2]}, {"rank_value", row[3]}, {"label", label}});
         if (!values.empty()) values += ",";
-        values += "(" + std::to_string(row[0]) + "," + std::to_string(row[1]) + "," +
-                  std::to_string(row[2]) + "," + std::to_string(row[3]) + ",'" + label + "')";
+        values += "(" + std::to_string(row[0]) + "," + std::to_string(row[1]) + "," + std::to_string(row[2]) + "," +
+                  std::to_string(row[3]) + ",'" + label + "')";
     }
-    EdgesSchema schema("Person", "knows", "Person", 2, true,
-                       {{"weight", "int64", false, false}, {"rank_value", "int64", false, false},
-                        {"label", "string", false, false}}, edges, 8);
+    EdgesSchema schema(
+        "Person", "knows", "Person", 2, true,
+        {{"weight", "int64", false, false}, {"rank_value", "int64", false, false}, {"label", "string", false, false}},
+        edges, 8);
     schema.split_property_groups = true;
-    const auto folder = this->CreateTestGraph("hop_chunks", {{"Person", 4, {{"id", "int64", false, true}}, vertices}},
-                                             {schema});
+    const auto folder =
+        this->CreateTestGraph("hop_chunks", {{"Person", 4, {{"id", "int64", false, true}}, vertices}}, {schema});
     const auto path = folder + "/hop_chunks.graph.yaml";
     (void)ExtensionHelper::LoadExtension(this->db, "duckdb_graphar");
-    auto setup = this->conn.Query("CREATE TABLE reference_edges(src BIGINT, dst BIGINT, weight BIGINT, "
-                                  "rank_value BIGINT, label VARCHAR);");
+    auto setup = this->conn.Query(
+        "CREATE TABLE reference_edges(src BIGINT, dst BIGINT, weight BIGINT, "
+        "rank_value BIGINT, label VARCHAR);");
     REQUIRE_FALSE(setup->HasError());
     setup = this->conn.Query("INSERT INTO reference_edges VALUES " + values);
     REQUIRE_FALSE(setup->HasError());
@@ -53,26 +56,38 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
     REQUIRE_FALSE(setup->HasError());
     const std::string edge_table = "edge_scan_graph.main.Person_knows_Person";
     auto check_edges = [&](const std::string& actual, const std::string& expected) {
-        const auto sql = "WITH got AS (" + actual + "), wanted AS (" + expected + ") "
-            "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
-            "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))";
+        const auto sql = "WITH got AS (" + actual + "), wanted AS (" + expected +
+                         ") "
+                         "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
+                         "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))";
         auto result = this->conn.Query(sql);
         INFO(sql);
-        if (result->HasError()) { INFO(result->GetError()); REQUIRE_FALSE(result->HasError()); }
+        if (result->HasError()) {
+            INFO(result->GetError());
+            REQUIRE_FALSE(result->HasError());
+        }
         REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 0);
     };
     const std::string arguments = "('" + path + "', src='Person', type='knows', dst='Person', vids=[0,4,0])";
     const std::string predicate = "(weight >= 2 AND rank_value <> 13) OR NULLIF(weight,2)=1";
     auto check = [&](const std::string& actual, const std::string& columns, const std::string& filter) {
-        const auto sql = "WITH passed AS (SELECT * FROM reference_edges WHERE " + filter + "), "
-            "wanted AS (SELECT " + columns + " FROM passed WHERE src IN "
-            "(SELECT unnest([0,4]) UNION SELECT dst FROM passed WHERE src IN (0,4))), "
-            "got AS (" + actual + ") "
-            "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
-            "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))";
+        const auto sql = "WITH passed AS (SELECT * FROM reference_edges WHERE " + filter +
+                         "), "
+                         "wanted AS (SELECT " +
+                         columns +
+                         " FROM passed WHERE src IN "
+                         "(SELECT unnest([0,4]) UNION SELECT dst FROM passed WHERE src IN (0,4))), "
+                         "got AS (" +
+                         actual +
+                         ") "
+                         "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
+                         "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))";
         auto result = this->conn.Query(sql);
         INFO(sql);
-        if (result->HasError()) { INFO(result->GetError()); REQUIRE_FALSE(result->HasError()); }
+        if (result->HasError()) {
+            INFO(result->GetError());
+            REQUIRE_FALSE(result->HasError());
+        }
         REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 0);
     };
     setup = this->conn.Query("SET GLOBAL preserve_insertion_order=false");
@@ -85,38 +100,46 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
             REQUIRE_FALSE(setup->HasError());
 
             check_edges("SELECT label FROM " + edge_table +
-                        " WHERE _graphArSrcIndex IN (0,4) AND weight >= 2 AND rank_value <> 13",
+                            " WHERE _graphArSrcIndex IN (0,4) AND weight >= 2 AND rank_value <> 13",
                         "SELECT label FROM reference_edges WHERE src IN (0,4) AND weight >= 2 AND rank_value <> 13");
             check_edges("SELECT _graphArSrcIndex, label FROM " + edge_table +
-                        " WHERE _graphArDstIndex IN (4,7) AND (weight=5 OR rank_value=61)",
+                            " WHERE _graphArDstIndex IN (4,7) AND (weight=5 OR rank_value=61)",
                         "SELECT src,label FROM reference_edges WHERE dst IN (4,7) AND (weight=5 OR rank_value=61)");
             check_edges("SELECT count(*) FROM " + edge_table + " WHERE _graphArDstIndex < 0",
                         "SELECT count(*) FROM reference_edges WHERE dst < 0");
 
             check_edges("SELECT count(*) FROM " + edge_table +
-                        " WHERE _graphArDstIndex BETWEEN 1 AND 6 AND _graphArDstIndex <> 4 AND weight >= 2",
+                            " WHERE _graphArDstIndex BETWEEN 1 AND 6 AND _graphArDstIndex <> 4 AND weight >= 2",
                         "SELECT count(*) FROM reference_edges WHERE dst BETWEEN 1 AND 6 AND dst <> 4 AND weight >= 2");
-            check_edges("SELECT label FROM " + edge_table +
-                        " WHERE (_graphArSrcIndex IN (0, NULL) OR list_contains([4::BIGINT,6,NULL], _graphArSrcIndex))"
-                        " AND _graphArDstIndex <> _graphArSrcIndex",
-                        "SELECT label FROM reference_edges WHERE (src IN (0,NULL) OR list_contains([4::BIGINT,6,NULL],src))"
-                        " AND dst <> src");
+            check_edges(
+                "SELECT label FROM " + edge_table +
+                    " WHERE (_graphArSrcIndex IN (0, NULL) OR list_contains([4::BIGINT,6,NULL], _graphArSrcIndex))"
+                    " AND _graphArDstIndex <> _graphArSrcIndex",
+                "SELECT label FROM reference_edges WHERE (src IN (0,NULL) OR list_contains([4::BIGINT,6,NULL],src))"
+                " AND dst <> src");
             for (const auto* endpoint : {"src", "dst"}) {
                 const std::string col = std::string(endpoint) == "src" ? "_graphArSrcIndex" : "_graphArDstIndex";
-                check_edges("SELECT b.vid,e.label FROM selected_vids b LEFT JOIN "
-                            "(SELECT " + col + " AS vid,label FROM " + edge_table + " WHERE " + col +
-                            " IN (SELECT vid FROM selected_vids) AND weight >= 2) e ON b.vid=e.vid",
-                            "SELECT b.vid,e.label FROM selected_vids b LEFT JOIN "
-                            "(SELECT " + std::string(endpoint) + " AS vid,label FROM reference_edges WHERE " + endpoint +
-                            " IN (SELECT vid FROM selected_vids) AND weight >= 2) e ON b.vid=e.vid");
+                check_edges(
+                    "SELECT b.vid,e.label FROM selected_vids b LEFT JOIN "
+                    "(SELECT " +
+                        col + " AS vid,label FROM " + edge_table + " WHERE " + col +
+                        " IN (SELECT vid FROM selected_vids) AND weight >= 2) e ON b.vid=e.vid",
+                    "SELECT b.vid,e.label FROM selected_vids b LEFT JOIN "
+                    "(SELECT " +
+                        std::string(endpoint) + " AS vid,label FROM reference_edges WHERE " + endpoint +
+                        " IN (SELECT vid FROM selected_vids) AND weight >= 2) e ON b.vid=e.vid");
             }
             check("SELECT _graphArSrcIndex, _graphArDstIndex FROM two_hop" + arguments, "src,dst", "true");
             check("SELECT _graphArSrcIndex, _graphArDstIndex, weight, rank_value FROM read_hop_filtered" + arguments +
-                  " WHERE " + predicate, "src,dst,weight,rank_value", predicate);
-            check("SELECT _graphArDstIndex FROM read_hop_filtered" + arguments + " WHERE " + predicate, "dst", predicate);
+                      " WHERE " + predicate,
+                  "src,dst,weight,rank_value", predicate);
+            check("SELECT _graphArDstIndex FROM read_hop_filtered" + arguments + " WHERE " + predicate, "dst",
+                  predicate);
             check("SELECT _graphArSrcIndex, _graphArDstIndex, label FROM read_hop_filtered" + arguments +
-                  " WHERE label='eligible relationship'", "src,dst,label", "label='eligible relationship'");
-            check("SELECT _graphArSrcIndex, _graphArDstIndex FROM read_hop_filtered" + arguments + " WHERE weight IS NULL",
+                      " WHERE label='eligible relationship'",
+                  "src,dst,label", "label='eligible relationship'");
+            check("SELECT _graphArSrcIndex, _graphArDstIndex FROM read_hop_filtered" + arguments +
+                      " WHERE weight IS NULL",
                   "src,dst", "weight IS NULL");
         }
     }
@@ -126,15 +149,15 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
     setup = this->conn.Query("SET graphar_internal_reader_type='auto'");
     REQUIRE_FALSE(setup->HasError());
     auto result = this->conn.Query("SELECT count(*) FROM two_hop('" + path +
-                                  "', src='Person', type='knows', dst='Person', vid=5)");
+                                   "', src='Person', type='knows', dst='Person', vid=5)");
     REQUIRE_FALSE(result->HasError());
     REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 0);
     auto null_vid = this->conn.Query("SELECT * FROM two_hop('" + path +
                                      "', src='Person', type='knows', dst='Person', vids=[NULL::BIGINT])");
     REQUIRE(null_vid->HasError());
     // -4 / 4 collides with the unopened-chunk sentinel; -4 % 4 is 0.
-    auto negative_vid = this->conn.Query("SELECT * FROM two_hop('" + path +
-                                         "', src='Person', type='knows', dst='Person', vid=-4)");
+    auto negative_vid =
+        this->conn.Query("SELECT * FROM two_hop('" + path + "', src='Person', type='knows', dst='Person', vid=-4)");
     REQUIRE(negative_vid->HasError());
     REQUIRE(negative_vid->GetError().find("Invalid GraphAr vertex index") != std::string::npos);
     auto max_vid = this->conn.Query("SELECT * FROM read_hop('" + path +
@@ -158,8 +181,8 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
         }
     }
     EdgesSchema schema("Person", "knows", "Person", 4, true, {{"weight", "int64", false, false}}, edges, 8);
-    const auto folder = this->CreateTestGraph("hop_barrier", {{"Person", 2, {{"id", "int64", false, true}}, vertices}},
-                                             {schema});
+    const auto folder =
+        this->CreateTestGraph("hop_barrier", {{"Person", 2, {{"id", "int64", false, true}}, vertices}}, {schema});
     const auto path = folder + "/hop_barrier.graph.yaml";
     (void)ExtensionHelper::LoadExtension(this->db, "duckdb_graphar");
     auto setup = this->conn.Query("SET threads=4");
@@ -168,7 +191,10 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
     auto count = [&](const std::string& sql, int64_t expected) {
         auto result = this->conn.Query(sql);
         INFO(sql);
-        if (result->HasError()) { INFO(result->GetError()); REQUIRE_FALSE(result->HasError()); }
+        if (result->HasError()) {
+            INFO(result->GetError());
+            REQUIRE_FALSE(result->HasError());
+        }
         REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == expected);
     };
     count("SELECT count(*) FROM (SELECT * FROM two_hop" + args + " LIMIT 1)", 1);
@@ -204,9 +230,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
         REQUIRE(before.Equals(*copy));
         REQUIRE(copy->Cast<ReadHopFilteredBindData>().predicate.get() != before.predicate.get());
         unique_ptr<LogicalOperator> restored;
-        this->conn.context->RunFunctionInTransaction([&] {
-            restored = plan->Copy(*this->conn.context);
-        });
+        this->conn.context->RunFunctionInTransaction([&] { restored = plan->Copy(*this->conn.context); });
         const auto& after = get_bind(*restored);
         REQUIRE(after.HasExplicitFilter() == explicit_filter);
         REQUIRE(after.vids == before.vids);
@@ -230,16 +254,18 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
     }
     std::vector<EdgeData> edges;
     auto add = [&](int64_t src, int64_t dst, int64_t weight, int64_t rank) {
-        edges.emplace_back(src, dst, std::unordered_map<std::string, PropertyValue>{{"weight", weight}, {"rank_value", rank}});
+        edges.emplace_back(src, dst,
+                           std::unordered_map<std::string, PropertyValue>{{"weight", weight}, {"rank_value", rank}});
     };
     for (int64_t i = 0; i < n; ++i) add(0, 3, 0, 100000 + i);
-    for (int64_t i = 0; i < n; ++i) add(1, 4, n + i, 200000 + i); // outside the root/frontier set
+    for (int64_t i = 0; i < n; ++i) add(1, 4, n + i, 200000 + i);  // outside the root/frontier set
     for (int64_t i = 0; i < n; ++i) add(2, 3, n + i, 300000 + i);
     add(3, 4, n, 400000 + n);
     EdgesSchema schema("Person", "knows", "Person", 3 * n, true,
                        {{"weight", "int64", false, false}, {"rank_value", "int64", false, false}}, edges, 5);
     schema.split_property_groups = true;
-    const auto folder = this->CreateTestGraph("hop_streams", {{"Person", 4, {{"id", "int64", false, true}}, vertices}}, {schema});
+    const auto folder =
+        this->CreateTestGraph("hop_streams", {{"Person", 4, {{"id", "int64", false, true}}, vertices}}, {schema});
     const auto path = folder + "/hop_streams.graph.yaml";
     (void)ExtensionHelper::LoadExtension(this->db, "duckdb_graphar");
     // Verify distinct physical row-group boundaries from Parquet metadata.
@@ -258,11 +284,15 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
             auto table = fs->ReadFileToTable(fs_prefix + relative_path, graphar::FileType::PARQUET);
             REQUIRE_FALSE(table.has_error());
             auto options = graphar::WriterOptions::ParquetOptionBuilder()
-                .max_row_group_length(row_group_size).store_schema(true).build();
-            REQUIRE(fs->WriteTableToFile(table.value(), graphar::FileType::PARQUET,
-                                          fs_prefix + relative_path, options).ok());
-            auto metadata = this->conn.Query("SELECT count(DISTINCT row_group_id), "
-                "max(row_group_num_rows) FROM parquet_metadata('" + graph->GetPrefix() + relative_path + "')");
+                               .max_row_group_length(row_group_size)
+                               .store_schema(true)
+                               .build();
+            REQUIRE(fs->WriteTableToFile(table.value(), graphar::FileType::PARQUET, fs_prefix + relative_path, options)
+                        .ok());
+            auto metadata = this->conn.Query(
+                "SELECT count(DISTINCT row_group_id), "
+                "max(row_group_num_rows) FROM parquet_metadata('" +
+                graph->GetPrefix() + relative_path + "')");
             REQUIRE_FALSE(metadata->HasError());
             REQUIRE(metadata->GetValue(0, 0).template GetValue<int64_t>() > 1);
             REQUIRE(metadata->GetValue(1, 0).template GetValue<int64_t>() == row_group_size);
@@ -277,24 +307,31 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
     setup = this->conn.Query("SET GLOBAL preserve_insertion_order=false");
     REQUIRE_FALSE(setup->HasError());
     const std::string args = "('" + path + "', src='Person', type='knows', dst='Person', vids=[0,2])";
-    const std::string filtered = args.substr(0, args.size()-1) +
-        ", edge_filter='weight >= " + std::to_string(n) + "')";
+    const std::string filtered =
+        args.substr(0, args.size() - 1) + ", edge_filter='weight >= " + std::to_string(n) + "')";
     for (const auto* mode : {"auto", "arrow"}) {
         auto setup = this->conn.Query(std::string("SET graphar_internal_reader_type='") + mode + "'");
         REQUIRE_FALSE(setup->HasError());
         auto result = this->conn.Query("SELECT count(*) FROM two_hop" + args);
         REQUIRE_FALSE(result->HasError());
-        REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 2*n+1);
+        REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 2 * n + 1);
 
-        const auto expected = "SELECT 2::BIGINT s, 3::BIGINT d, " + std::to_string(n) +
-            "+i w, 300000+i r FROM range(" + std::to_string(n) + ") t(i)"
-            " UNION ALL SELECT 3,4," + std::to_string(n) + "," + std::to_string(400000+n);
-        const auto sql = "WITH got AS (SELECT _graphArSrcIndex,_graphArDstIndex,weight,rank_value FROM read_hop_filtered" + filtered +
-            "), wanted AS (" + expected + ") SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
+        const auto expected = "SELECT 2::BIGINT s, 3::BIGINT d, " + std::to_string(n) + "+i w, 300000+i r FROM range(" +
+                              std::to_string(n) +
+                              ") t(i)"
+                              " UNION ALL SELECT 3,4," +
+                              std::to_string(n) + "," + std::to_string(400000 + n);
+        const auto sql =
+            "WITH got AS (SELECT _graphArSrcIndex,_graphArDstIndex,weight,rank_value FROM read_hop_filtered" +
+            filtered + "), wanted AS (" + expected +
+            ") SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
             "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))";
         result = this->conn.Query(sql);
         INFO(sql);
-        if (result->HasError()) { INFO(result->GetError()); REQUIRE_FALSE(result->HasError()); }
+        if (result->HasError()) {
+            INFO(result->GetError());
+            REQUIRE_FALSE(result->HasError());
+        }
         REQUIRE(result->GetValue(0, 0).template GetValue<int64_t>() == 0);
     }
     // Interrupt from the predicate to avoid timer-dependent cancellation tests.
@@ -302,11 +339,12 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
     REQUIRE_FALSE(setup->HasError());
     auto calls = std::make_shared<idx_t>(0);
     ScalarFunction interrupt_predicate(Identifier("interrupt_hop_predicate"), vector<LogicalType>{LogicalType::BIGINT},
-        LogicalType::BOOLEAN, [calls](DataChunk& input, ExpressionState& state, Vector& result) {
-            ++*calls;
-            state.GetContext().Interrupt();
-            result.Reference(Value::BOOLEAN(false), input.size());
-        });
+                                       LogicalType::BOOLEAN,
+                                       [calls](DataChunk& input, ExpressionState& state, Vector& result) {
+                                           ++*calls;
+                                           state.GetContext().Interrupt();
+                                           result.Reference(Value::BOOLEAN(false), input.size());
+                                       });
     interrupt_predicate.SetStability(FunctionStability::VOLATILE);
     CreateScalarFunctionInfo function_info(std::move(interrupt_predicate));
     this->conn.context->RegisterFunction(function_info);
@@ -316,29 +354,27 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
     REQUIRE(*calls == 1);
     auto recovered = this->conn.Query("SELECT count(*) FROM two_hop" + args);
     REQUIRE_FALSE(recovered->HasError());
-    REQUIRE(recovered->GetValue(0, 0).template GetValue<int64_t>() == 2*n+1);
+    REQUIRE(recovered->GetValue(0, 0).template GetValue<int64_t>() == 2 * n + 1);
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Two-hop binding rejects different endpoint types",
                  "[two_hop][read_hop_filtered]") {
     using namespace duckdb;
-    const std::vector<VertexData> vertices = {
-        {0, {{"id", int64_t{0}}}}, {1, {{"id", int64_t{1}}}}
-    };
-    const std::vector<EdgeData> edges = {{0, 1, {{"weight", int64_t{1}}}},
-                                         {1, 0, {{"weight", int64_t{2}}}}};
-    const auto folder = CreateTestGraph("hop_types",
-        {{"Person", 2, {{"id", "int64", false, true}}, vertices},
-         {"Company", 2, {{"id", "int64", false, true}}, vertices}},
-        {{"Person", "worksAt", "Company", 2, true, {{"weight", "int64", false, false}}, edges, 2}});
+    const std::vector<VertexData> vertices = {{0, {{"id", int64_t{0}}}}, {1, {{"id", int64_t{1}}}}};
+    const std::vector<EdgeData> edges = {{0, 1, {{"weight", int64_t{1}}}}, {1, 0, {{"weight", int64_t{2}}}}};
+    const auto folder =
+        CreateTestGraph("hop_types",
+                        {{"Person", 2, {{"id", "int64", false, true}}, vertices},
+                         {"Company", 2, {{"id", "int64", false, true}}, vertices}},
+                        {{"Person", "worksAt", "Company", 2, true, {{"weight", "int64", false, false}}, edges, 2}});
     const auto path = folder + "/hop_types.graph.yaml";
     const auto edge_path = folder + "/Person_worksAt_Company.edge.yaml";
     (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
     auto attached = conn.Query("ATTACH '" + path + "' AS hop_types (TYPE duckdb_graphar)");
     REQUIRE_FALSE(attached->HasError());
 
-    auto ordinary = conn.Query("SELECT count(*) FROM read_edges('" + path +
-                               "', src='Person', type='worksAt', dst='Company')");
+    auto ordinary =
+        conn.Query("SELECT count(*) FROM read_edges('" + path + "', src='Person', type='worksAt', dst='Company')");
     REQUIRE_FALSE(ordinary->HasError());
     REQUIRE(ordinary->GetValue(0, 0).GetValue<int64_t>() == 2);
     auto rejects = [&](const std::string& sql) {
@@ -359,15 +395,12 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Two-hop binding rejects 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Two-hop binding requires source-ordered adjacency",
                  "[two_hop][read_hop_filtered]") {
     using namespace duckdb;
-    const std::vector<VertexData> vertices = {
-        {0, {{"id", int64_t{0}}}}, {1, {{"id", int64_t{1}}}}
-    };
+    const std::vector<VertexData> vertices = {{0, {{"id", int64_t{0}}}}, {1, {{"id", int64_t{1}}}}};
     const std::vector<EdgeData> edges = {{0, 1, {{"weight", int64_t{1}}}}};
-    EdgesSchema schema("Person", "knows", "Person", 2, true,
-                       {{"weight", "int64", false, false}}, edges, 2);
+    EdgesSchema schema("Person", "knows", "Person", 2, true, {{"weight", "int64", false, false}}, edges, 2);
     schema.adjacency_types = {graphar::AdjListType::ordered_by_dest};
-    const auto folder = CreateTestGraph("hop_dest_only",
-        {{"Person", 2, {{"id", "int64", false, true}}, vertices}}, {schema});
+    const auto folder =
+        CreateTestGraph("hop_dest_only", {{"Person", 2, {{"id", "int64", false, true}}, vertices}}, {schema});
     const auto path = folder + "/hop_dest_only.graph.yaml";
     (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
     auto attached = conn.Query("ATTACH '" + path + "' AS hop_dest_only (TYPE duckdb_graphar)");

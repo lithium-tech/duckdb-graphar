@@ -35,7 +35,7 @@ public:
 
     static unique_ptr<GlobalTableFunctionState> InitScan(ClientContext& context, TableFunctionInitInput& input);
     static unique_ptr<LocalTableFunctionState> InitScanLocal(ExecutionContext& context, TableFunctionInitInput& input,
-                                                            GlobalTableFunctionState* global);
+                                                             GlobalTableFunctionState* global);
     static void ExecuteScan(ClientContext& context, TableFunctionInput& input, DataChunk& output);
     static OperatorPartitionData GetScanPartitionData(ClientContext& context, TableFunctionGetPartitionInput& input);
 

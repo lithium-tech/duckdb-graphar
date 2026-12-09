@@ -1,13 +1,17 @@
 #include "readers/adjacency_ranges.hpp"
 #include "readers/vid_ranges.hpp"
-#include <stdexcept>
-#include <limits>
+
 #include <iostream>
+#include <limits>
 #include <map>
 #include <random>
 #include <set>
+#include <stdexcept>
 
-#define CHECK(condition) do { if (!(condition)) throw std::runtime_error(#condition); } while (false)
+#define CHECK(condition)                                        \
+    do {                                                        \
+        if (!(condition)) throw std::runtime_error(#condition); \
+    } while (false)
 
 using namespace duckdb::graphar_scan;
 using Key = std::pair<int64_t, int64_t>;

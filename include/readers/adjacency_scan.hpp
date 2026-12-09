@@ -12,9 +12,10 @@ public:
                   const vector<LogicalType>& types, const vector<std::string>& names,
                   const vector<column_t>& output_columns, const vector<column_t>& predicate_columns,
                   const Expression* filter, bool topology_only = false)
-        : EdgeScanLayout(context, info, graph_prefix, graphar::AdjListType::ordered_by_source,
-                         types, names, output_columns, predicate_columns, filter, true, topology_only),
-          roots(info->GetSrcChunkSize()), frontier(info->GetSrcChunkSize()) {
+        : EdgeScanLayout(context, info, graph_prefix, graphar::AdjListType::ordered_by_source, types, names,
+                         output_columns, predicate_columns, filter, true, topology_only),
+          roots(info->GetSrcChunkSize()),
+          frontier(info->GetSrcChunkSize()) {
         offsets = std::make_unique<OffsetReader>(edge_info, prefix, adjacency);
         for (auto vid : root_ids) {
             roots.Insert(vid);
@@ -49,7 +50,6 @@ public:
         });
         return result;
     }
-
 
     AcquireResult Acquire(ChunkTask& task, bool& root_task, TableFunctionInput& input, idx_t& task_id) {
         std::lock_guard<std::mutex> guard(lock);
@@ -105,4 +105,4 @@ private:
 
 using HopScanLocal = EdgeScanLocal;
 
-} // namespace duckdb::graphar_scan
+}  // namespace duckdb::graphar_scan

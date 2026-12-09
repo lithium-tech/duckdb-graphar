@@ -1,11 +1,12 @@
 #pragma once
 
-#include "readers/adjacency_ranges.hpp"
 #include "readers/adjacency_frontier.hpp"
+#include "readers/adjacency_ranges.hpp"
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
 
 #include <arrow/compute/api.h>
+
 #include <duckdb/common/vector_operations/vector_operations.hpp>
 #include <duckdb/execution/expression_executor.hpp>
 #include <duckdb/function/table_function.hpp>
@@ -14,6 +15,7 @@
 #include <duckdb/parallel/interrupt.hpp>
 #include <duckdb/planner/table_filter_state.hpp>
 #include <duckdb/storage/table/column_segment.hpp>
+
 #include <graphar/reader_util.h>
 
 #include <algorithm>
@@ -26,7 +28,7 @@ namespace graphar_scan {
 
 // Projection from one physical file into the shared scan DataChunk.
 struct GroupProjection {
-    std::shared_ptr<graphar::PropertyGroup> property_group; // null = topology
+    std::shared_ptr<graphar::PropertyGroup> property_group;  // null = topology
     graphar::FileType file_type;
     std::vector<column_t> columns;
     std::vector<std::string> names;
@@ -56,10 +58,10 @@ public:
     };
 
     EdgeScanLayout(ClientContext& context, const std::shared_ptr<graphar::EdgeInfo>& info,
-                   const std::string& graph_prefix, graphar::AdjListType layout,
-                   const vector<LogicalType>& types, const vector<std::string>& names,
-                   const vector<column_t>& output_columns, const vector<column_t>& predicate_columns,
-                   const Expression* filter, bool need_frontier, bool topology_only = false)
+                   const std::string& graph_prefix, graphar::AdjListType layout, const vector<LogicalType>& types,
+                   const vector<std::string>& names, const vector<column_t>& output_columns,
+                   const vector<column_t>& predicate_columns, const Expression* filter, bool need_frontier,
+                   bool topology_only = false)
         : edge_info(info), prefix(graph_prefix), scan_columns(predicate_columns), adjacency(layout) {
         if (!prefix.empty() && prefix.back() != '/') {
             prefix += '/';
@@ -133,7 +135,8 @@ public:
         for (auto& group : groups) {
             for (idx_t i = 0; i < native_filters.size(); ++i) {
                 if (std::find(group.destinations.begin(), group.destinations.end(), native_filters[i].column) !=
-                    group.destinations.end()) group.filter_indices.push_back(i);
+                    group.destinations.end())
+                    group.filter_indices.push_back(i);
             }
         }
     }
@@ -154,15 +157,14 @@ public:
 class GroupCursor {
 public:
     GroupCursor(ClientContext& context, const EdgeScanLayout& global, const GroupProjection& group,
-                const ChunkTask& task, int64_t start,
-                std::unique_ptr<Connection>& connection,
+                const ChunkTask& task, int64_t start, std::unique_ptr<Connection>& connection,
                 std::shared_ptr<graphar::FileSystem>& filesystem, std::string& fs_prefix)
         : group(group), stream_position(start) {
-        auto relative_path = group.property_group
-                                 ? global.edge_info->GetPropertyFilePath(group.property_group, global.adjacency,
-                                                                        task.vertex_chunk, task.edge_chunk)
-                                 : global.edge_info->GetAdjListFilePath(task.vertex_chunk, task.edge_chunk,
-                                                                       global.adjacency);
+        auto relative_path =
+            group.property_group
+                ? global.edge_info->GetPropertyFilePath(group.property_group, global.adjacency, task.vertex_chunk,
+                                                        task.edge_chunk)
+                : global.edge_info->GetAdjListFilePath(task.vertex_chunk, task.edge_chunk, global.adjacency);
         if (relative_path.has_error()) throw IOException(relative_path.status().message());
         const auto end = task.ranges.back().second;
         if (group.use_duck) {
@@ -274,13 +276,15 @@ private:
         stream_position += count;
     }
 
-    void Reference(ClientContext& context, DataChunk& target, const DataChunk& source,
-                   idx_t offset, idx_t count) const {
+    void Reference(ClientContext& context, DataChunk& target, const DataChunk& source, idx_t offset,
+                   idx_t count) const {
         for (idx_t i = 0; i < group.columns.size(); ++i) {
             auto& out = target.data[group.destinations[i]];
             Vector slice(source.data[i], offset, offset + count);
-            if (out.GetType() == slice.GetType()) out.Reference(slice);
-            else VectorOperations::Cast(context, slice, out, count);
+            if (out.GetType() == slice.GetType())
+                out.Reference(slice);
+            else
+                VectorOperations::Cast(context, slice, out, count);
         }
     }
 
@@ -299,9 +303,9 @@ private:
 class EdgeScanLocal final : public LocalTableFunctionState {
 public:
     explicit EdgeScanLocal(const EdgeScanLayout& global)
-        : connections(global.groups.size()), cursors(global.groups.size()),
-          neighbors(global.edge_info->GetSrcChunkSize()) {
-    }
+        : connections(global.groups.size()),
+          cursors(global.groups.size()),
+          neighbors(global.edge_info->GetSrcChunkSize()) {}
 
     template <class Global>
     void Execute(ClientContext& context, Global& global, TableFunctionInput& input, DataChunk& output) {
@@ -362,7 +366,6 @@ public:
             const SelectionVector* selection = &candidate_selection;
             const bool has_filters = executor || !native_states.empty();
             if (has_filters) {
-
                 SelectionVector native_selection;
                 if (selected != count) native_selection.Initialize(candidate_selection);
                 for (idx_t i = 0; i < global.groups.size() && selected; ++i) {
@@ -378,7 +381,7 @@ public:
                 if (selected && executor) {
                     scan.SetChildCardinality(count);
                     selected = executor->SelectExpression(scan, filter_selection,
-                        selected == count ? nullptr : &native_selection, selected);
+                                                          selected == count ? nullptr : &native_selection, selected);
                     selection = &filter_selection;
                 } else if (selected != count) {
                     // Keep native_selection's buffer alive for final slicing.
@@ -445,5 +448,5 @@ private:
     unique_ptr<ExpressionExecutor> executor;
 };
 
-} // namespace graphar_scan
-} // namespace duckdb
+}  // namespace graphar_scan
+}  // namespace duckdb

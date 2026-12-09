@@ -9,8 +9,8 @@
 #include <graphar/result.h>
 #include <graphar/types.h>
 
-#include <duckdb.hpp>
 #include <atomic>
+#include <duckdb.hpp>
 #include <memory>
 #include <mutex>
 

@@ -25,8 +25,8 @@ inline int64_t CheckedRangeLength(int64_t begin, int64_t end) {
 }
 
 // Ranges must arrive in (vertex_chunk, offset) order.
-inline void AppendRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int64_t chunk_size,
-                        int64_t begin, int64_t end) {
+inline void AppendRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int64_t chunk_size, int64_t begin,
+                        int64_t end) {
     auto remaining = CheckedRangeLength(begin, end);
     while (remaining > 0) {
         const auto edge_chunk = begin / chunk_size;
@@ -49,8 +49,7 @@ inline void AppendRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int
 
 // Monotone cursor; emitted positions are relative to the window.
 template <class Emit>
-inline void SelectWindow(const std::vector<RowRange>& ranges, size_t& cursor, int64_t begin, int64_t end,
-                         Emit emit) {
+inline void SelectWindow(const std::vector<RowRange>& ranges, size_t& cursor, int64_t begin, int64_t end, Emit emit) {
     while (cursor < ranges.size() && ranges[cursor].second <= begin) {
         ++cursor;
     }
@@ -66,4 +65,4 @@ inline void SelectWindow(const std::vector<RowRange>& ranges, size_t& cursor, in
     }
 }
 
-} // namespace duckdb::graphar_scan
+}  // namespace duckdb::graphar_scan

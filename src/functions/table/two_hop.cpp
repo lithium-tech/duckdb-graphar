@@ -1,7 +1,7 @@
 #include "functions/table/two_hop.hpp"
-#include "readers/adjacency_scan.hpp"
 
 #include "functions/table/hop_base.hpp"
+#include "readers/adjacency_scan.hpp"
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_schema_entry.hpp"
 #include "utils/benchmark.hpp"
@@ -73,9 +73,10 @@ unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableF
 
     const auto& bind = input.bind_data->Cast<TwoHopBindData>();
     usage_analytics::EmitGraphOperationEvent(context, GetFunctionName(), bind.GetTableName());
-    return make_uniq<graphar_scan::HopScanGlobal>(context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(),
-        bind.vids, vector<LogicalType>{LogicalType::BIGINT, LogicalType::BIGINT},
-        vector<std::string>{SRC_GID_COLUMN, DST_GID_COLUMN}, input.column_ids, vector<column_t>{}, nullptr, true);
+    return make_uniq<graphar_scan::HopScanGlobal>(context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.vids,
+                                                  vector<LogicalType>{LogicalType::BIGINT, LogicalType::BIGINT},
+                                                  vector<std::string>{SRC_GID_COLUMN, DST_GID_COLUMN}, input.column_ids,
+                                                  vector<column_t>{}, nullptr, true);
 }
 
 unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext&, TableFunctionInitInput&,

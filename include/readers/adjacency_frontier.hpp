@@ -113,4 +113,4 @@ private:
     std::map<uint64_t, ChunkVertices> chunks;
 };
 
-} // namespace duckdb::graphar_scan
+}  // namespace duckdb::graphar_scan

@@ -1,16 +1,17 @@
 #include "functions/table/read_hop_filtered.hpp"
+
 #include "readers/adjacency_scan.hpp"
 #include "utils/pua_init.hpp"
 
-#include <duckdb/common/serializer/serializer.hpp>
 #include <duckdb/common/serializer/deserializer.hpp>
+#include <duckdb/common/serializer/serializer.hpp>
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/parser/tableref/table_function_ref.hpp>
 #include <duckdb/planner/binder.hpp>
-#include <duckdb/planner/expression_binder/where_binder.hpp>
 #include <duckdb/planner/expression/bound_columnref_expression.hpp>
 #include <duckdb/planner/expression/bound_conjunction_expression.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
+#include <duckdb/planner/expression_binder/where_binder.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
 #include <duckdb/planner/operator/logical_get.hpp>
 
@@ -37,13 +38,13 @@ bool ReadHopFilteredBindData::Equals(const FunctionData& other_p) const {
 
 // Resolve table bindings to physical schema columns before remapping references.
 template <class ResolveColumn>
-static void AddHopPredicate(ReadHopFilteredBindData& bind, unique_ptr<Expression> expression,
-                            TableIndex table, ResolveColumn resolve) {
+static void AddHopPredicate(ReadHopFilteredBindData& bind, unique_ptr<Expression> expression, TableIndex table,
+                            ResolveColumn resolve) {
     if (expression->HasSubquery()) {
         throw NotImplementedException("GraphAr hop predicates must be scalar edge expressions");
     }
-    ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(expression,
-        [&](BoundColumnRefExpression& ref, unique_ptr<Expression>& slot) {
+    ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(
+        expression, [&](BoundColumnRefExpression& ref, unique_ptr<Expression>& slot) {
             if (ref.Depth() != 0 || ref.Binding().table_index != table) {
                 throw NotImplementedException("Correlated GraphAr hop predicates are not supported");
             }
@@ -52,7 +53,7 @@ static void AddHopPredicate(ReadHopFilteredBindData& bind, unique_ptr<Expression
         });
     if (bind.predicate) {
         bind.predicate = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-                                                              std::move(bind.predicate), std::move(expression));
+                                                               std::move(bind.predicate), std::move(expression));
     } else {
         bind.predicate = std::move(expression);
     }
@@ -105,8 +106,8 @@ unique_ptr<FunctionData> ReadHopFiltered::FinishBind(ClientContext& context, Tab
     HopBase::SetBindDataDstIdx(names, *bind_data);
 
     if (bind_data->HasExplicitFilter()) {
-        auto parsed = Parser(context).ParseSingleExpression(
-            StringValue::Get(bind_data->bind_named_parameters.at("edge_filter")));
+        auto parsed =
+            Parser(context).ParseSingleExpression(StringValue::Get(bind_data->bind_named_parameters.at("edge_filter")));
         if (parsed->HasSubquery() || parsed->HasParameter()) {
             throw BinderException("edge_filter must be a scalar edge expression without subqueries or placeholders");
         }
@@ -217,8 +218,9 @@ unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext&
     for (const auto& type : bind.GetFlattenPropTypes()) {
         types.push_back(GraphArFunctions::graphArT2duckT(type));
     }
-    return make_uniq<graphar_scan::HopScanGlobal>(context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(),
-        bind.vids, types, bind.GetFlattenPropNames(), input.column_ids, bind.predicate_columns, bind.predicate.get());
+    return make_uniq<graphar_scan::HopScanGlobal>(context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.vids,
+                                                  types, bind.GetFlattenPropNames(), input.column_ids,
+                                                  bind.predicate_columns, bind.predicate.get());
 }
 
 unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext&, TableFunctionInitInput&,
@@ -231,4 +233,4 @@ void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input,
         context, input.global_state->Cast<graphar_scan::HopScanGlobal>(), input, output);
 }
 
-} // namespace duckdb
+}  // namespace duckdb

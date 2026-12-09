@@ -34,10 +34,10 @@ int64_t GetCountClass::GetCount(const TypeInfoPtr& type_info, const std::string&
 
                            GAR_ASSIGN_OR_RAISE_ERROR(auto vertex_num, fs->template ReadFileToValue<graphar::IdType>(
                                                                           parsed_prefix + vertices_num_file_path));
-                           const auto vertex_chunk_size =
-                               (adj_list_type == graphar::AdjListType::ordered_by_source ||
-                                adj_list_type == graphar::AdjListType::unordered_by_source)
-                                   ? type_info->GetSrcChunkSize() : type_info->GetDstChunkSize();
+                           const auto vertex_chunk_size = (adj_list_type == graphar::AdjListType::ordered_by_source ||
+                                                           adj_list_type == graphar::AdjListType::unordered_by_source)
+                                                              ? type_info->GetSrcChunkSize()
+                                                              : type_info->GetDstChunkSize();
                            const auto vertex_chunk_count = (vertex_num + vertex_chunk_size - 1) / vertex_chunk_size;
                            int64_t edge_num = 0;
                            for (int64_t i = 0; i < vertex_chunk_count; ++i) {

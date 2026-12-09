@@ -5,9 +5,10 @@
 #include <arrow/api.h>
 #include <arrow/array/concatenate.h>
 
+#include <duckdb/common/exception.hpp>
+
 #include <graphar/api/info.h>
 #include <graphar/filesystem.h>
-#include <duckdb/common/exception.hpp>
 
 namespace duckdb {
 

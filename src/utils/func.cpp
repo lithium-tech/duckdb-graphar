@@ -15,8 +15,8 @@
 #include <graphar/graph_info.h>
 #include <graphar/types.h>
 
-#include <duckdb.hpp>
 #include <algorithm>
+#include <duckdb.hpp>
 #include <iostream>
 
 namespace duckdb {
@@ -157,7 +157,6 @@ std::string GetYamlContent(const std::string& path) {
 }
 
 void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& schema, ClientContext& context) {
-
     ArrowSchemaWrapper c_schema;
     if (auto status = arrow::ExportSchema(*table.schema(), &c_schema.arrow_schema); !status.ok()) {
         throw IOException("Failed to export Arrow schema: " + status.ToString());
@@ -171,13 +170,15 @@ void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, 
     InitializeArrowTableSchema(table, schema, context);
 
     if (output.ColumnCount() != 0) {
-        bool reusable = output.ColumnCount() == column_ids.size() &&
-                        output.GetCapacity() >= static_cast<idx_t>(table.num_rows());
+        bool reusable =
+            output.ColumnCount() == column_ids.size() && output.GetCapacity() >= static_cast<idx_t>(table.num_rows());
         for (idx_t i = 0; reusable && i < column_ids.size(); ++i) {
             reusable = output.data[i].GetType() == schema.GetColumns().at(column_ids[i])->GetDuckType(true);
         }
-        if (reusable) output.Reset();
-        else output.Destroy();
+        if (reusable)
+            output.Reset();
+        else
+            output.Destroy();
     }
     ConvertArrowTableToDataChunk(table, output, column_ids, context, schema);
 }

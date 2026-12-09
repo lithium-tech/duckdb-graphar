@@ -4,15 +4,16 @@
 #include "readers/offset_reader.hpp"
 #include "readers/vid_ranges.hpp"
 
-#include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/expression/bound_function_expression.hpp>
 #include <duckdb/planner/expression/bound_operator_expression.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
-#include <duckdb/planner/table_filter_set.hpp>
+#include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/filter/table_filter_functions.hpp>
+#include <duckdb/planner/table_filter_set.hpp>
 #include <duckdb/storage/statistics/base_statistics.hpp>
 #include <duckdb/storage/statistics/numeric_stats.hpp>
+
 #include <tuple>
 
 namespace duckdb::graphar_scan {
@@ -32,7 +33,8 @@ inline bool HasRawVidArgument(const BoundFunctionExpression& function) {
 inline VidRanges ExtractVidRanges(const Expression& expression, bool optional_allowed = true) {
     if (auto child = ExpressionFilter::GetOptionalFilterChild(expression)) {
         return optional_allowed && HasRawVidArgument(expression.Cast<BoundFunctionExpression>())
-                   ? ExtractVidRanges(*child, false) : VidRanges::Full();
+                   ? ExtractVidRanges(*child, false)
+                   : VidRanges::Full();
     }
     const auto type = expression.GetExpressionType();
     if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
@@ -57,23 +59,30 @@ inline VidRanges ExtractVidRanges(const Expression& expression, bool optional_al
     if (BoundComparisonExpression::IsComparison(expression)) {
         const auto& function = expression.Cast<BoundFunctionExpression>();
         if (!IsRawVid(BoundComparisonExpression::Left(function)) &&
-            !IsRawVid(BoundComparisonExpression::Right(function))) return VidRanges::Full();
+            !IsRawVid(BoundComparisonExpression::Right(function)))
+            return VidRanges::Full();
         auto comparison = type;
-        auto constant = ExpressionFilter::TryGetColumnConstantComparison(
-            function, comparison);
+        auto constant = ExpressionFilter::TryGetColumnConstantComparison(function, comparison);
         if (!constant || constant->GetValue().type() != LogicalType::BIGINT || constant->GetValue().IsNull()) {
             return VidRanges::Full();
         }
         const auto value = BigIntValue::Get(constant->GetValue());
         const auto next = value == VidRanges::limit ? value : value + 1;
         switch (comparison) {
-        case ExpressionType::COMPARE_EQUAL: return VidRanges({{value, next}});
-        case ExpressionType::COMPARE_NOTEQUAL: return VidRanges({{0, value}, {next, VidRanges::limit}});
-        case ExpressionType::COMPARE_LESSTHAN: return VidRanges({{0, value}});
-        case ExpressionType::COMPARE_LESSTHANOREQUALTO: return VidRanges({{0, next}});
-        case ExpressionType::COMPARE_GREATERTHAN: return VidRanges({{next, VidRanges::limit}});
-        case ExpressionType::COMPARE_GREATERTHANOREQUALTO: return VidRanges({{value, VidRanges::limit}});
-        default: return VidRanges::Full();
+            case ExpressionType::COMPARE_EQUAL:
+                return VidRanges({{value, next}});
+            case ExpressionType::COMPARE_NOTEQUAL:
+                return VidRanges({{0, value}, {next, VidRanges::limit}});
+            case ExpressionType::COMPARE_LESSTHAN:
+                return VidRanges({{0, value}});
+            case ExpressionType::COMPARE_LESSTHANOREQUALTO:
+                return VidRanges({{0, next}});
+            case ExpressionType::COMPARE_GREATERTHAN:
+                return VidRanges({{next, VidRanges::limit}});
+            case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
+                return VidRanges({{value, VidRanges::limit}});
+            default:
+                return VidRanges::Full();
         }
     }
     if (type == ExpressionType::COMPARE_IN && expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
@@ -97,8 +106,7 @@ inline VidRanges ExtractVidRanges(const Expression& expression, bool optional_al
         const auto& function = expression.Cast<BoundFunctionExpression>();
         const auto& children = function.GetChildren();
         // Do not infer membership semantics from a user-defined homonym.
-        if (function.Function().GetCatalogName() == "system" &&
-            function.Function().GetSchemaName() == "main" &&
+        if (function.Function().GetCatalogName() == "system" && function.Function().GetSchemaName() == "main" &&
             function.Function().GetName() == "list_contains" && children.size() == 2 &&
             children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && IsRawVid(*children[1])) {
             const auto& value = children[0]->Cast<BoundConstantExpression>().GetValue();
@@ -168,9 +176,11 @@ public:
         for (const auto& filter : filters) {
             const auto check = filter->CheckStatistics(context, stats);
             if (check == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
-                check == FilterPropagateResult::FILTER_FALSE_OR_NULL) return FilterPropagateResult::FILTER_ALWAYS_FALSE;
+                check == FilterPropagateResult::FILTER_FALSE_OR_NULL)
+                return FilterPropagateResult::FILTER_ALWAYS_FALSE;
             if (check != FilterPropagateResult::FILTER_ALWAYS_TRUE &&
-                check != FilterPropagateResult::FILTER_TRUE_OR_NULL) result = FilterPropagateResult::NO_PRUNING_POSSIBLE;
+                check != FilterPropagateResult::FILTER_TRUE_OR_NULL)
+                result = FilterPropagateResult::NO_PRUNING_POSSIBLE;
         }
         return result;
     }
@@ -195,13 +205,17 @@ public:
                 while (i < selected) {
                     const auto begin = selection.get_index(i++);
                     auto end = begin + 1;
-                    while (i < selected && selection.get_index(i) == end) { ++i; ++end; }
+                    while (i < selected && selection.get_index(i) == end) {
+                        ++i;
+                        ++end;
+                    }
                     emit(pos + static_cast<int64_t>(begin), pos + static_cast<int64_t>(end));
                 }
             }
             pos += count;
         }
     }
+
 private:
     vector<unique_ptr<ExpressionFilter>> filters;
     vector<unique_ptr<TableFilterState>> states;
@@ -245,14 +259,14 @@ inline EdgeScanSpec BuildEdgeScanSpec(const graphar::EdgeInfo& info, const Table
         for (const auto& entry : input.filters->GetMultiColumnFilters()) {
             const auto& filter = ExpressionFilter::GetExpressionFilter(*entry, "GraphAr edge scan");
             auto expr = filter.expr->Copy();
-            ExpressionIterator::VisitExpressionMutable<BoundReferenceExpression>(expr,
-                [&](BoundReferenceExpression& ref, unique_ptr<Expression>&) {
+            ExpressionIterator::VisitExpressionMutable<BoundReferenceExpression>(
+                expr, [&](BoundReferenceExpression& ref, unique_ptr<Expression>&) {
                     const auto column = input.column_ids[filter.column_indexes[ref.Index()].GetIndex()];
                     ref.IndexMutable() = AddColumn(spec.predicate_columns, column);
                 });
             if (spec.multi_filter) {
-                spec.multi_filter = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
-                    std::move(spec.multi_filter), std::move(expr));
+                spec.multi_filter = make_uniq<BoundConjunctionExpression>(
+                    ExpressionType::CONJUNCTION_AND, std::move(spec.multi_filter), std::move(expr));
             } else {
                 spec.multi_filter = std::move(expr);
             }
@@ -298,7 +312,8 @@ public:
             const auto width = std::min(vertex_count - base, vertex_chunk_size);
             if (!IsOrderedLayout(adjacency)) {
                 // Unordered layouts can only prune entire vertex partitions.
-                if (membership.CheckRange(context, base, base + width) == FilterPropagateResult::FILTER_ALWAYS_FALSE) return;
+                if (membership.CheckRange(context, base, base + width) == FilterPropagateResult::FILTER_ALWAYS_FALSE)
+                    return;
                 auto count = graphar::util::GetEdgeNum(prefix, info, adjacency, chunk);
                 if (count.has_error()) throw IOException(count.status().message());
                 AppendRange(tasks, chunk, edge_chunk_size, 0, count.value());
@@ -337,8 +352,12 @@ public:
                     membership.Select(context, base + range.first, base + range.second, [&](int64_t lo, int64_t hi) {
                         lo -= base;
                         hi -= base;
-                        if (pending.second == lo) pending.second = hi;
-                        else { flush(); pending = {lo, hi}; }
+                        if (pending.second == lo)
+                            pending.second = hi;
+                        else {
+                            flush();
+                            pending = {lo, hi};
+                        }
                     });
                     flush();
                 } else {
@@ -359,6 +378,7 @@ public:
         return AcquireResult::TASK;
     }
     void Complete(ClientContext&, bool, ChunkFrontier&) {}
+
 private:
     std::mutex lock;
     std::vector<ChunkTask> tasks;
@@ -366,4 +386,4 @@ private:
     idx_t max_threads = 1;
 };
 
-} // namespace duckdb::graphar_scan
+}  // namespace duckdb::graphar_scan

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "readers/adjacency_ranges.hpp"
+
 #include <limits>
 
 namespace duckdb::graphar_scan {
@@ -29,8 +30,10 @@ public:
         while (i < ranges.size() && j < other.ranges.size()) {
             result.Append(std::max(ranges[i].first, other.ranges[j].first),
                           std::min(ranges[i].second, other.ranges[j].second));
-            if (ranges[i].second < other.ranges[j].second) ++i;
-            else ++j;
+            if (ranges[i].second < other.ranges[j].second)
+                ++i;
+            else
+                ++j;
         }
         ranges = std::move(result.ranges);
     }
@@ -57,6 +60,7 @@ public:
         }
         if (!local.empty()) emit(current, local);
     }
+
 private:
     void Append(int64_t lo, int64_t hi) {
         lo = std::max<int64_t>(0, lo);
@@ -70,4 +74,4 @@ private:
     std::vector<RowRange> ranges;
 };
 
-} // namespace duckdb::graphar_scan
+}  // namespace duckdb::graphar_scan
