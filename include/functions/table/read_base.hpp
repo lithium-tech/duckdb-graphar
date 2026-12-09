@@ -3,7 +3,6 @@
 #include "readers/base_reader.hpp"
 #include "readers/duck_arrow_chunk_reader.hpp"
 #include "readers/duck_chunk_reader.hpp"
-#include "readers/duck_read_edges_reader.hpp"
 #include "usage_analytics/system_info.h"
 #include "usage_analytics/usage_analytics.h"
 #include "utils/benchmark.hpp"
@@ -47,23 +46,19 @@
 #include <unordered_map>
 #include <variant>
 
-namespace graphar {
-using TSVidsChunkReader = ThreadSafeReader<VidsChunkReader>;
-}
-
 namespace duckdb {
 
 using BaseReaderPtr = std::variant<
     std::shared_ptr<graphar::TSVertexPropertyChunkInfoReader>, std::shared_ptr<graphar::TSAdjListChunkInfoReader>,
     std::shared_ptr<graphar::TSAdjListPropertyChunkInfoReader>,
     std::shared_ptr<graphar::TSVertexPropertyArrowChunkReader>, std::shared_ptr<graphar::TSAdjListArrowChunkReader>,
-    std::shared_ptr<graphar::TSAdjListPropertyArrowChunkReader>, std::shared_ptr<graphar::TSVidsChunkReader>>;
+    std::shared_ptr<graphar::TSAdjListPropertyArrowChunkReader>>;
 
 using ReaderPtr = std::variant<
     std::shared_ptr<graphar::DuckVertexPropertyArrowChunkReader>, std::shared_ptr<graphar::DuckAdjListArrowChunkReader>,
     std::shared_ptr<graphar::DuckAdjListPropertyArrowChunkReader>,
     std::shared_ptr<graphar::DuckVertexPropertyChunkReader>, std::shared_ptr<graphar::DuckAdjListChunkReader>,
-    std::shared_ptr<graphar::DuckAdjListPropertyChunkReader>, std::shared_ptr<graphar::DuckReadEdgesChunkReader>>;
+    std::shared_ptr<graphar::DuckAdjListPropertyChunkReader>>;
 
 template <typename SomeReader>
 BaseReaderPtr ConvertBaseReader(graphar::Result<std::shared_ptr<SomeReader>> maybe_reader,
@@ -162,24 +157,6 @@ static std::string GetReaderName(BaseReaderPtr& reader) {
     return std::visit([&](auto& r) { return DemangleTypeName(typeid(r).name()); }, reader);
 }
 
-static void CopyVidFrom(ReaderPtr& readerSrc, ReaderPtr& readerDst) {
-    std::visit(
-        [&readerSrc](auto& dst_ptr) {
-            std::visit(
-                [&dst_ptr](auto& src_ptr) {
-                    if constexpr (requires { dst_ptr->CopyVidFrom(*src_ptr); }) {
-                        dst_ptr->CopyVidFrom(*src_ptr);
-                    } else {
-                        DUCKDB_GRAPHAR_LOG_DEBUG(
-                            "CopyVidFrom not support reader type: " + DemangleTypeName(typeid(dst_ptr).name()) + '\n' +
-                            DemangleTypeName(typeid(src_ptr).name()));
-                    }
-                },
-                readerSrc);
-        },
-        readerDst);
-}
-
 static idx_t GetRowsNum(ReaderPtr& reader) {
     return std::visit([&](auto& r) { return r->GetRowsNum(); }, reader);
 }
@@ -226,7 +203,6 @@ class ReadHopFiltered;
 
 class HopBaseGlobalTableFunctionState;
 class ReadHopGlobalTableFunctionState;
-class ReadHopFilteredGlobalTableFunctionState;
 
 struct ColumnStats {
     bool has_min_max = false;
@@ -655,14 +631,33 @@ public:
         return stats.ToUnique();
     }
 
+    static void EmitScanEvent(ClientContext& context, const ReadBindData& bind_data) {
+        boost::json::object payload;
+        payload["function"] = bind_data.function_name;
+        boost::json::array params;
+        for (const auto& param : bind_data.params) {
+            params.push_back(boost::json::value(param));
+        }
+        payload["params"] = std::move(params);
+        const auto table_name = bind_data.GetTableName();
+        if (!table_name.empty()) {
+            payload["table"] = table_name;
+        }
+        analytics::usage_analytics::AddSystemInfo(payload);
+        usage_analytics::EnsureInitialized(context);
+        auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
+        const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
+        tracker.emit(
+            analytics::usage_analytics::MakeQuerySession(process_id, usage_analytics::GetActiveQueryId(context)),
+            analytics::usage_analytics::EventCode::Event, std::move(payload));
+    }
+
     static unique_ptr<GlobalTableFunctionState> Init(ClientContext& context, TableFunctionInitInput& input) {
         DUCKDB_GRAPHAR_LOG_TRACE("Init started");
         bool time_logging = GraphArSettings::is_time_logging(context);
 
         ScopedTimer t("StateInit");
 
-        auto& bind_data_ref = input.bind_data->Cast<ReadBindData>();
-        const auto table_name = bind_data_ref.GetTableName();
         auto bind_data = input.bind_data->Cast<ReadBindData>();
 
         DUCKDB_GRAPHAR_LOG_TRACE(bind_data.function_name + "::Init");
@@ -685,23 +680,7 @@ public:
         gstate.graph_info = bind_data.graph_info;
         gstate.params = bind_data.params;
 
-        boost::json::object payload;
-        payload["function"] = bind_data.function_name;
-        boost::json::array params;
-        for (const auto& param : bind_data.params) {
-            params.push_back(boost::json::value(param));
-        }
-        payload["params"] = std::move(params);
-        if (!table_name.empty()) {
-            payload["table"] = table_name;
-        }
-        analytics::usage_analytics::AddSystemInfo(payload);
-        usage_analytics::EnsureInitialized(context);
-        auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
-        const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
-        tracker.emit(
-            analytics::usage_analytics::MakeQuerySession(process_id, usage_analytics::GetActiveQueryId(context)),
-            analytics::usage_analytics::EventCode::Event, std::move(payload));
+        EmitScanEvent(context, bind_data);
 
         const auto prop_types_size = bind_data.prop_types.size();
         vector<idx_t> columns_pref_num(prop_types_size + 1);

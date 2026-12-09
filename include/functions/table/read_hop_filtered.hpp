@@ -2,7 +2,6 @@
 
 #include "functions/table/hop_base.hpp"
 #include "functions/table/read_base.hpp"
-#include "readers/duck_read_edges_reader.hpp"
 
 #include <duckdb/common/named_parameter_map.hpp>
 #include <duckdb/function/table/arrow/arrow_duck_schema.hpp>
@@ -20,36 +19,19 @@ namespace duckdb {
 
 class ReadHopFilteredBindData : public HopBaseBindData {
 public:
-    std::string query_filter;
-    std::string graph_info_path;
+    // Original arguments are needed to rebind the serialized plan.
+    vector<Value> bind_inputs;
+    named_argument_map_t bind_named_parameters;
+    vector<column_t> predicate_columns;
+    unique_ptr<Expression> predicate;
 
-    friend class ReadHopFiltered;
-};
+    bool HasExplicitFilter() const {
+        const auto it = bind_named_parameters.find("edge_filter");
+        return it != bind_named_parameters.end() && !it->second.IsNull();
+    }
 
-class ReadHopFilteredGlobalTableFunctionState : public HopBaseGlobalTableFunctionState {
-public:
-    ReadHopFilteredGlobalTableFunctionState() = default;
-    ReadHopFilteredGlobalTableFunctionState(ReadBaseGlobalTableFunctionState& gstate)
-        : HopBaseGlobalTableFunctionState(gstate) {};
-
-private:
-    std::string query_string;
-    std::string query_filter;
-    std::string graph_info_path;
-
-    friend class ReadHopFiltered;
-};
-
-class ReadHopFilteredLocalTableFunctionState : public ReadBaseLocalTableFunctionState {
-public:
-    ReadHopFilteredLocalTableFunctionState() = default;
-    ReadHopFilteredLocalTableFunctionState(ReadBaseLocalTableFunctionState& lstate)
-        : ReadBaseLocalTableFunctionState(lstate) {};
-
-private:
-    std::shared_ptr<DuckEdgeReader> edge_reader;
-
-    friend class ReadHopFiltered;
+    unique_ptr<FunctionData> Copy() const override;
+    bool Equals(const FunctionData& other) const override;
 };
 
 class ReadHopFiltered : public ReadBase<ReadHopFiltered> {
@@ -62,22 +44,12 @@ public:
                                                unique_ptr<ReadHopFilteredBindData> bind_data,
                                                vector<LogicalType>& return_types, vector<Identifier>& names);
 
-    static BaseReaderPtr GetBaseReader(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate, idx_t ind,
-                                       const std::string& filter_column,
-                                       std::shared_ptr<graphar::SharedChunkCounter> counter = nullptr);
-    static void SetFilter(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate, idx_t ind,
-                          const vector<std::pair<int64_t, int64_t>>& vid_ranges, const std::string& filter_column) {
-        throw NotImplementedException("SetFilter is not implemented for ReadHopFiltered");
-    }
-    static ReaderPtr GetReader(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate,
-                               ReadBaseLocalTableFunctionState& lstate, idx_t ind, const std::string& filter_column);
-
-    static unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, const FunctionData* bind_data,
-                                                    column_t column_index) {
-        throw NotImplementedException("GetStatistics is not implemented for ReadHopFiltered");
-    }
     static void PushdownComplexFilter(ClientContext& context, LogicalGet& get, FunctionData* bind_data,
                                       vector<unique_ptr<Expression>>& filters);
+
+    static void Serialize(Serializer& serializer, optional_ptr<FunctionData> bind_data,
+                          const BoundTableFunction& function);
+    static unique_ptr<FunctionData> Deserialize(Deserializer& deserializer, BoundTableFunction& function);
 
     static TableFunctionSet GetFunctions();
     static TableFunction GetScanFunction();
@@ -91,24 +63,23 @@ public:
         fun.filter_pushdown = false;
         fun.projection_pushdown = true;
         fun.pushdown_complex_filter = PushdownComplexFilter;
+        fun.GetSignature().AddKeywordOnly("edge_filter", LogicalType::VARCHAR, Value());
+        fun.SetSerializeCallback(Serialize);
+        fun.SetDeserializeCallback(Deserialize);
     }
     static void SetGraphPathTableFunctionParams(TableFunction& fun) {
-        SetTableFunctionParamsCommon(fun);
         HopBase::SetGraphPathFunctionParams(fun);
+        SetTableFunctionParamsCommon(fun);
     }
     static void SetEdgePathTableFunctionParams(TableFunction& fun) {
-        SetTableFunctionParamsCommon(fun);
         HopBase::SetEdgePathFunctionParams(fun);
+        SetTableFunctionParamsCommon(fun);
     }
     static void SetEdgeCatalogTableFunctionParams(TableFunction& fun) {
-        SetTableFunctionParamsCommon(fun);
         HopBase::SetEdgeCatalogFunctionParams(fun);
+        SetTableFunctionParamsCommon(fun);
     }
     static void Register(ExtensionLoader& loader) { loader.RegisterFunction(GetFunctions()); }
-
-    template <bool notLocked>
-    static idx_t FetchRowsNum(ReadHopFilteredGlobalTableFunctionState& gstate,
-                              ReadHopFilteredLocalTableFunctionState& lstate);
 
     static std::string GetFunctionName() { return "read_hop_filtered"; }
 };

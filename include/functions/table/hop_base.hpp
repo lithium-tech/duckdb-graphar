@@ -15,6 +15,10 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <limits>
+#include <queue>
+#include <sstream>
+#include <unordered_set>
 
 namespace duckdb {
 
@@ -292,7 +296,7 @@ public:
             throw BinderException("Edges of this type are not found");
         }
     }
-    static void SetBindDataVids(TableFunctionBindInput& input, HopBaseBindData& bind_data) {
+    static void SetBindDataVids(TableFunctionBindInput& input, HopBaseBindData& bind_data, bool build_ranges = true) {
         DUCKDB_GRAPHAR_LOG_TRACE("HopBase::SetBindDataVids");
 
         duckdb::vector<duckdb::Value> duck_vids;
@@ -313,12 +317,37 @@ public:
 
         bind_data.vids.resize(duck_vids.size());
         for (size_t i = 0; i < duck_vids.size(); ++i) {
-            bind_data.vids[i] = IntegerValue::Get(duck_vids[i]);
+            if (duck_vids[i].IsNull()) {
+                throw BinderException("GraphAr VID cannot be NULL");
+            }
+            bind_data.vids[i] = BigIntValue::Get(duck_vids[i]);
         }
 
-        bind_data.vid_ranges.resize(bind_data.vids.size());
-        std::transform(bind_data.vids.begin(), bind_data.vids.end(), bind_data.vid_ranges.begin(),
-                       [](const auto& vid) { return std::make_pair(vid, vid + 1); });
+        if (build_ranges) {
+            bind_data.vid_ranges.resize(bind_data.vids.size());
+            std::transform(bind_data.vids.begin(), bind_data.vids.end(), bind_data.vid_ranges.begin(),
+                           [](const auto& vid) {
+                               if (vid == std::numeric_limits<graphar::IdType>::max()) {
+                                   throw BinderException("GraphAr VID exceeds the half-open range limit");
+                               }
+                               return std::make_pair(vid, vid + 1);
+                           });
+        }
+    }
+
+    // The second hop reuses destination IDs in the source ID space.
+    static void SetTwoHopBindData(TableFunctionBindInput& input, HopBaseBindData& bind_data) {
+        const auto& edge = *bind_data.edge_info;
+        if (edge.GetSrcType() != edge.GetDstType()) {
+            throw BinderException("Expecting src and dst to be the same type");
+        }
+        if (edge.GetSrcChunkSize() <= 0 || edge.GetChunkSize() <= 0) {
+            throw BinderException("Invalid GraphAr chunk size");
+        }
+        if (!edge.HasAdjacentListType(graphar::AdjListType::ordered_by_source)) {
+            throw BinderException("GraphAr two-hop traversal requires ordered_by_source adjacency");
+        }
+        SetBindDataVids(input, bind_data, false);
     }
 
     static void SetBindDataFilter(HopBaseBindData& bind_data) {

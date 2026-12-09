@@ -1,7 +1,6 @@
 #pragma once
 
 #include "functions/table/hop_base.hpp"
-#include "readers/low_edge_reader.hpp"
 #include "utils/func.hpp"
 
 #include <duckdb/common/named_parameter_map.hpp>
@@ -14,51 +13,15 @@
 
 namespace duckdb {
 class TwoHopBindData final : public HopBaseBindData {
-    friend class TwoHop;
-};
-
-class TwoHopGlobalTableFunctionState : public HopBaseGlobalTableFunctionState {
-private:
-    std::string edge_info_prefix;
-
-    friend class TwoHop;
-};
-
-class TwoHopLocalTableFunctionState : public LocalTableFunctionState {
 public:
-    TwoHopLocalTableFunctionState(const std::shared_ptr<graphar::EdgeInfo> edge_info,
-                                  const std::string& edge_info_prefix, ExecutionContext& context) {
-        DUCKDB_GRAPHAR_LOG_TRACE("TwoHopLocalTableFunctionState");
-        reader = make_uniq<LowEdgeReaderByVertex>(edge_info, edge_info_prefix, graphar::AdjListType::ordered_by_source);
-        reader->conn = make_uniq<Connection>(*context.client.db);
+    unique_ptr<FunctionData> Copy() const override {
+        return make_uniq<TwoHopBindData>(*this);
     }
-
-    void MoveReader(TwoHopGlobalTableFunctionState& gstate) {
-        DUCKDB_GRAPHAR_LOG_TRACE("TwoHopLocalTableFunctionState::MoveReader");
-        std::lock_guard<std::mutex> lock(gstate.lock);
-
-        DUCKDB_GRAPHAR_LOG_DEBUG(
-            "TwoHopLocalTableFunctionState::MoveReader - vertexes size=" + std::to_string(gstate.vertexes.size()) +
-            " cur_idx=" + std::to_string(cur_idx) + " gstate.cur_idx=" + std::to_string(gstate.cur_idx) +
-            " next_hop_idx=" + std::to_string(gstate.next_hop_idx));
-
-        if (!gstate.vertexes.empty()) {
-            cur_idx = gstate.cur_idx++;
-            auto vid = gstate.vertexes.front();
-            DUCKDB_GRAPHAR_LOG_DEBUG("TwoHopLocalTableFunctionState::MoveReader - processing vid=" +
-                                     std::to_string(vid));
-            reader->SetVertex(vid);
-            gstate.vertexes.pop();
-            in_progress = true;
-        } else {
-            DUCKDB_GRAPHAR_LOG_DEBUG("TwoHopLocalTableFunctionState::MoveReader - no more vertexes, finishing");
-            in_progress = false;
-        }
+    bool Equals(const FunctionData& other_p) const override {
+        const auto& other = other_p.Cast<TwoHopBindData>();
+        return GetGraphInfo() == other.GetGraphInfo() && edge_info == other.edge_info &&
+               vids == other.vids && direction_type == other.direction_type;
     }
-
-    std::unique_ptr<LowEdgeReaderByVertex> reader;
-    bool in_progress = false;
-    size_t cur_idx = 0;
 };
 
 class TwoHop {
@@ -81,6 +44,7 @@ public:
     static void SetTableFunctionParamsCommon(TableFunction& fun) {
         fun.init_global = Init;
         fun.init_local = InitLocal;
+        fun.projection_pushdown = true;
     }
     static void SetGraphPathTableFunctionParams(TableFunction& fun) {
         SetTableFunctionParamsCommon(fun);

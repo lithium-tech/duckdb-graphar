@@ -2,6 +2,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/benchmark/catch_benchmark.hpp>
+#include <duckdb/main/extension_helper.hpp>
 
 #include <filesystem>  
 #include <iostream>  
@@ -20,7 +21,7 @@ TEST_CASE("ReadEdges GetFunction basic test", "[read_edges]") {
     
     REQUIRE(read_edges.GetName() == "read_edges");
     REQUIRE(read_edges.GetSignature().GetPositionalParameterCount() == 1);
-    CHECK(read_edges.filter_pushdown == false);
+    CHECK(read_edges.filter_pushdown == true);
     CHECK(read_edges.projection_pushdown == true);
 
     REQUIRE(read_edges.GetSignature().GetParameterIndexByName("src").IsValid());
@@ -75,7 +76,7 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadEdges Bind and Execute fun
     REQUIRE(names[1].GetIdentifierName() == DST_GID_COLUMN);
     INFO("Finish bind test");
 
-    TableFunctionInitInput func_init_input(bind_data.get(), vector<column_t>(), {}, nullptr);
+    TableFunctionInitInput func_init_input(bind_data.get(), vector<column_t>{0, 1}, {}, nullptr);
 
     unique_ptr<GlobalTableFunctionState> gstate;
     REQUIRE_NOTHROW(gstate = read_edges.init_global(*TestFixture::conn.context, func_init_input));
@@ -208,3 +209,49 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadEdges Bind and Execute fun
     INFO("Finish execute test");
 }
 */
+// Unequal endpoint chunk sizes expose incorrect destination partitioning.
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "ReadEdges scans each single adjacency layout",
+                 "[read_edges]") {
+    std::vector<VertexData> vertices;
+    for (int64_t vid = 0; vid < 8; ++vid) {
+        vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
+    }
+    const std::vector<EdgeData> edges = {
+        {0, 7, {{"weight", int64_t{10}}}}, {2, 1, {{"weight", int64_t{20}}}},
+        {2, 1, {{"weight", int64_t{20}}}}, {4, 4, {{"weight", int64_t{30}}}},
+        {6, 0, {{"weight", int64_t{40}}}}, {7, 6, {{"weight", int64_t{50}}}}
+    };
+    (void)ExtensionHelper::LoadExtension(this->db, "duckdb_graphar");
+    auto setup = this->conn.Query("CREATE TABLE reference_layout_edges AS SELECT "
+        "src::BIGINT AS src,dst::BIGINT AS dst,weight::BIGINT AS weight FROM (VALUES "
+        "(0,7,10),(2,1,20),(2,1,20),(4,4,30),(6,0,40),(7,6,50)) AS t(src,dst,weight)");
+    REQUIRE_FALSE(setup->HasError());
+    for (const auto layout : {AdjListType::ordered_by_source, AdjListType::ordered_by_dest,
+                              AdjListType::unordered_by_source, AdjListType::unordered_by_dest}) {
+        INFO(graphar::AdjListTypeToString(layout));
+        EdgesSchema schema("Person", "worksAt", "Company", 2, true,
+                           {{"weight", "int64", false, false}}, edges, 8);
+        schema.adjacency_types = {layout};
+        const auto folder = this->CreateTestGraph("single_layout",
+            {{"Person", 3, {{"id", "int64", false, true}}, vertices},
+             {"Company", 2, {{"id", "int64", false, true}}, vertices}}, {schema});
+        const auto from = "read_edges('" + folder + "/single_layout.graph.yaml',"
+                          " src='Person', type='worksAt', dst='Company')";
+        for (const auto* mode : {"duckdb", "arrow"}) {
+            setup = this->conn.Query(std::string("SET graphar_internal_reader_type='") + mode + "'");
+            REQUIRE_FALSE(setup->HasError());
+
+            const std::string actual = "(SELECT _graphArSrcIndex AS src,_graphArDstIndex AS dst,weight FROM " + from + ")";
+            for (const auto* where : {"true", "dst IN (1,6) AND weight >= 20", "src IN (0,2,7) AND dst <> 7"}) {
+                const auto sql = "WITH got AS (SELECT * FROM " + actual + " WHERE " + where +
+                    "), wanted AS (SELECT * FROM reference_layout_edges WHERE " + where + ") "
+                    "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
+                    "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))";
+                auto result = this->conn.Query(sql);
+                INFO(sql);
+                if (result->HasError()) { INFO(result->GetError()); REQUIRE_FALSE(result->HasError()); }
+                REQUIRE(result->GetValue(0, 0).GetValue<int64_t>() == 0);
+            }
+        }
+    }
+}

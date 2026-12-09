@@ -1,4 +1,5 @@
 #include "functions/table/two_hop.hpp"
+#include "readers/adjacency_scan.hpp"
 
 #include "functions/table/hop_base.hpp"
 #include "storage/graphar_catalog.hpp"
@@ -54,7 +55,7 @@ unique_ptr<FunctionData> TwoHop::FinishBind(ClientContext& context, TableFunctio
                                             vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::FinishBind");
 
-    HopBase::SetBindDataVids(input, *bind_data);
+    HopBase::SetTwoHopBindData(input, *bind_data);
 
     return_types.push_back(LogicalType::BIGINT);
     names.push_back(Identifier(SRC_GID_COLUMN));
@@ -70,63 +71,21 @@ unique_ptr<FunctionData> TwoHop::FinishBind(ClientContext& context, TableFunctio
 unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableFunctionInitInput& input) {
     DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::Init");
 
-    auto bind_data = input.bind_data->Cast<TwoHopBindData>();
-    usage_analytics::EmitGraphOperationEvent(context, "two_hop", bind_data.GetTableName());
-
-    auto gstate_ptr = make_uniq<TwoHopGlobalTableFunctionState>();
-    auto& gstate = *gstate_ptr;
-
-    HopBase::SetGlobalState(bind_data, gstate);
-
-    gstate.edge_info_prefix = bind_data.GetGraphInfo()->GetPrefix();
-
-    return gstate_ptr;
+    const auto& bind = input.bind_data->Cast<TwoHopBindData>();
+    usage_analytics::EmitGraphOperationEvent(context, GetFunctionName(), bind.GetTableName());
+    return make_uniq<graphar_scan::HopScanGlobal>(context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(),
+        bind.vids, vector<LogicalType>{LogicalType::BIGINT, LogicalType::BIGINT},
+        vector<std::string>{SRC_GID_COLUMN, DST_GID_COLUMN}, input.column_ids, vector<column_t>{}, nullptr, true);
 }
-//-------------------------------------------------------------------
-// InitLocal
-//-------------------------------------------------------------------
-unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext& context, TableFunctionInitInput& input,
-                                                      GlobalTableFunctionState* gstate_ptr) {
-    DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::LocalStateInit");
 
-    TwoHopGlobalTableFunctionState& gstate = gstate_ptr->Cast<TwoHopGlobalTableFunctionState>();
-
-    auto lstate_ptr = make_uniq<TwoHopLocalTableFunctionState>(gstate.edge_info, gstate.edge_info_prefix, context);
-    auto& lstate = *lstate_ptr;
-
-    lstate.MoveReader(gstate);
-
-    return lstate_ptr;
+unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext&, TableFunctionInitInput&,
+                                                      GlobalTableFunctionState* global) {
+    return make_uniq<graphar_scan::HopScanLocal>(global->Cast<graphar_scan::HopScanGlobal>());
 }
-//-------------------------------------------------------------------
-// Execute
-//-------------------------------------------------------------------
+
 void TwoHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::Execute");
-    auto& gstate = input.global_state->Cast<TwoHopGlobalTableFunctionState>();
-    auto& lstate = input.local_state->Cast<TwoHopLocalTableFunctionState>();
-
-    while (lstate.in_progress) {
-        std::unique_ptr<DataChunk> data = std::move(lstate.reader->read());
-        if (data != nullptr) {
-            output.Reference(*data);
-            if (lstate.cur_idx < gstate.next_hop_idx) {
-                std::lock_guard<std::mutex> guard(gstate.lock);
-                for (idx_t i = 0; i < data->size(); ++i) {
-                    auto dst = data->GetValue(gstate.dst_column_idx, i).GetValue<int64_t>();
-                    if (!gstate._vertexes.contains(dst)) {
-                        gstate.vertexes.push(dst);
-                        gstate._vertexes.insert(dst);
-                    }
-                }
-            }
-            return;
-        }
-        DUCKDB_GRAPHAR_LOG_DEBUG("Vertex finished " + std::to_string(lstate.reader->GetVertex()));
-        lstate.MoveReader(gstate);
-    }
-    output.SetChildCardinality(0);
-    DUCKDB_GRAPHAR_LOG_DEBUG("Empty Execute");
+    input.local_state->Cast<graphar_scan::HopScanLocal>().Execute(
+        context, input.global_state->Cast<graphar_scan::HopScanGlobal>(), input, output);
 }
 //-------------------------------------------------------------------
 // GetFunction

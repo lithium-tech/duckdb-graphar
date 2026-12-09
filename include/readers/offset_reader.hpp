@@ -3,8 +3,11 @@
 #include "utils/global_log_manager.hpp"
 
 #include <arrow/api.h>
+#include <arrow/array/concatenate.h>
 
 #include <graphar/api/info.h>
+#include <graphar/filesystem.h>
+#include <duckdb/common/exception.hpp>
 
 namespace duckdb {
 
@@ -41,16 +44,35 @@ public:
 
         if (offset_chunk_index != current_offset_chunk_index) {
             auto offset_file_path = edge_info->GetAdjListOffsetFilePath(offset_chunk_index, adj_list_type).value();
-
             std::string path = out_prefix + offset_file_path;
             DUCKDB_GRAPHAR_LOG_DEBUG("Opening offset file: " + path);
 
             auto maybe_table = fs->ReadFileToTable(path, file_type);
             if (maybe_table.has_error()) {
-                throw InternalException("Error converting reader: " + maybe_table.error().message());
+                throw IOException("Error reading GraphAr offsets: " + maybe_table.error().message());
             }
 
-            current_table = maybe_table.value();
+            auto table = maybe_table.value();
+            if (table->num_columns() != 1) {
+                throw IOException("GraphAr offset file must contain one column");
+            }
+            auto column = table->column(0);
+            // Int64Array::Value is unchecked; validate the physical representation once.
+            if (column->type()->id() != arrow::Type::INT64 || column->null_count() != 0) {
+                throw IOException("GraphAr offsets must be non-NULL INT64 values");
+            }
+            // Adjacent CSR offsets may straddle Arrow batches.
+            std::shared_ptr<arrow::Array> array;
+            if (column->num_chunks() == 1) {
+                array = column->chunk(0);
+            } else {
+                auto combined = arrow::Concatenate(column->chunks());
+                if (!combined.ok()) {
+                    throw IOException(combined.status().ToString());
+                }
+                array = combined.ValueUnsafe();
+            }
+            current_offsets = std::static_pointer_cast<arrow::Int64Array>(array);
             current_offset_chunk_index = offset_chunk_index;
             DUCKDB_GRAPHAR_LOG_DEBUG("Offset table opened, chunk index: " + std::to_string(current_offset_chunk_index));
         } else {
@@ -58,17 +80,11 @@ public:
         }
     }
 
-    std::pair<graphar::IdType, graphar::IdType> GetOffset(graphar::IdType vid) {
-        DUCKDB_GRAPHAR_LOG_TRACE("OffsetReader::GetOffset");
-        OpenTable(vid);
-
-        graphar::IdType offset_in_file = vid % vertex_chunk_size;
-
-        auto array =
-            std::static_pointer_cast<arrow::Int64Array>(current_table->column(0)->Slice(offset_in_file, 2)->chunk(0));
-
-        return std::make_pair(static_cast<graphar::IdType>(array->Value(0)),
-                              static_cast<graphar::IdType>(array->Value(1)));
+    std::pair<graphar::IdType, graphar::IdType> GetOffsetInCurrentTable(graphar::IdType offset_in_file) const {
+        if (offset_in_file < 0 || offset_in_file >= current_offsets->length() - 1) {
+            throw IOException("GraphAr vertex index outside offset chunk");
+        }
+        return {current_offsets->Value(offset_in_file), current_offsets->Value(offset_in_file + 1)};
     }
 
 public:
@@ -76,7 +92,7 @@ public:
     const std::shared_ptr<graphar::EdgeInfo> edge_info;
     const std::string prefix;
     const graphar::AdjListType adj_list_type;
-    std::shared_ptr<arrow::Table> current_table;
+    std::shared_ptr<arrow::Int64Array> current_offsets;
     std::shared_ptr<graphar::FileSystem> fs;
     std::string out_prefix;
     graphar::IdType current_offset_chunk_index;

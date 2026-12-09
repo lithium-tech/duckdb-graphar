@@ -1,28 +1,63 @@
-
 #include "functions/table/read_hop_filtered.hpp"
+#include "readers/adjacency_scan.hpp"
+#include "utils/pua_init.hpp"
 
-#include "functions/table/read_edges.hpp"
-#include "storage/graphar_catalog.hpp"
-#include "storage/graphar_schema_entry.hpp"
-#include "utils/benchmark.hpp"
-#include "utils/func.hpp"
-
-#include <arrow/c/bridge.h>
-
-#include <duckdb/common/named_parameter_map.hpp>
-#include <duckdb/function/table/arrow.hpp>
-#include <duckdb/function/table_function.hpp>
-#include <duckdb/planner/expression/bound_comparison_expression.hpp>
-
-#include <graphar/api/arrow_reader.h>
-#include <graphar/api/high_level_reader.h>
-#include <graphar/arrow/chunk_reader.h>
-#include <graphar/expression.h>
-#include <graphar/fwd.h>
-
-#include <iostream>
+#include <duckdb/common/serializer/serializer.hpp>
+#include <duckdb/common/serializer/deserializer.hpp>
+#include <duckdb/parser/parser.hpp>
+#include <duckdb/parser/tableref/table_function_ref.hpp>
+#include <duckdb/planner/binder.hpp>
+#include <duckdb/planner/expression_binder/where_binder.hpp>
+#include <duckdb/planner/expression/bound_columnref_expression.hpp>
+#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
+#include <duckdb/planner/expression/bound_reference_expression.hpp>
+#include <duckdb/planner/expression_iterator.hpp>
+#include <duckdb/planner/operator/logical_get.hpp>
 
 namespace duckdb {
+
+unique_ptr<FunctionData> ReadHopFilteredBindData::Copy() const {
+    auto result = make_uniq<ReadHopFilteredBindData>();
+    static_cast<HopBaseBindData&>(*result) = static_cast<const HopBaseBindData&>(*this);
+    result->bind_inputs = bind_inputs;
+    result->bind_named_parameters = bind_named_parameters;
+    result->predicate_columns = predicate_columns;
+    if (predicate) {
+        result->predicate = predicate->Copy();
+    }
+    return std::move(result);
+}
+
+bool ReadHopFilteredBindData::Equals(const FunctionData& other_p) const {
+    const auto& other = other_p.Cast<ReadHopFilteredBindData>();
+    return GetGraphInfo() == other.GetGraphInfo() && edge_info == other.edge_info && vids == other.vids &&
+           direction_type == other.direction_type && predicate_columns == other.predicate_columns &&
+           HasExplicitFilter() == other.HasExplicitFilter() && Expression::Equals(predicate, other.predicate);
+}
+
+// Resolve table bindings to physical schema columns before remapping references.
+template <class ResolveColumn>
+static void AddHopPredicate(ReadHopFilteredBindData& bind, unique_ptr<Expression> expression,
+                            TableIndex table, ResolveColumn resolve) {
+    if (expression->HasSubquery()) {
+        throw NotImplementedException("GraphAr hop predicates must be scalar edge expressions");
+    }
+    ExpressionIterator::VisitExpressionMutable<BoundColumnRefExpression>(expression,
+        [&](BoundColumnRefExpression& ref, unique_ptr<Expression>& slot) {
+            if (ref.Depth() != 0 || ref.Binding().table_index != table) {
+                throw NotImplementedException("Correlated GraphAr hop predicates are not supported");
+            }
+            const auto position = graphar_scan::AddColumn(bind.predicate_columns, resolve(ref.Binding()));
+            slot = make_uniq<BoundReferenceExpression>(ref.GetReturnType(), position);
+        });
+    if (bind.predicate) {
+        bind.predicate = make_uniq<BoundConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+                                                              std::move(bind.predicate), std::move(expression));
+    } else {
+        bind.predicate = std::move(expression);
+    }
+}
+
 //-------------------------------------------------------------------
 // Bind
 //-------------------------------------------------------------------
@@ -33,7 +68,6 @@ unique_ptr<FunctionData> ReadHopFiltered::BindGraphPath(ClientContext& context, 
     auto bind_data = make_uniq<ReadHopFilteredBindData>();
 
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
-    bind_data->graph_info_path = bind_data->graph_path;
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
 
@@ -52,7 +86,9 @@ unique_ptr<FunctionData> ReadHopFiltered::FinishBind(ClientContext& context, Tab
                                                      vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::FinishBind");
 
-    HopBase::SetBindDataVids(input, *bind_data);
+    HopBase::SetTwoHopBindData(input, *bind_data);
+    bind_data->bind_inputs = input.inputs;
+    bind_data->bind_named_parameters = input.named_parameters;
 
     auto graph_info = bind_data->graph_info;
     auto edge_info = bind_data->edge_info;
@@ -68,54 +104,71 @@ unique_ptr<FunctionData> ReadHopFiltered::FinishBind(ClientContext& context, Tab
 
     HopBase::SetBindDataDstIdx(names, *bind_data);
 
+    if (bind_data->HasExplicitFilter()) {
+        auto parsed = Parser(context).ParseSingleExpression(
+            StringValue::Get(bind_data->bind_named_parameters.at("edge_filter")));
+        if (parsed->HasSubquery() || parsed->HasParameter()) {
+            throw BinderException("edge_filter must be a scalar edge expression without subqueries or placeholders");
+        }
+        auto binder = Binder::CreateBinder(context, input.binder);
+        const auto table = binder->GenerateTableIndex();
+        binder->bind_context.AddGenericBinding(table, Identifier("edge"), names, return_types);
+        WhereBinder where(*binder, context);
+        AddHopPredicate(*bind_data, where.Bind(parsed), table,
+                        [](const ColumnBinding& binding) { return binding.column_index.GetIndex(); });
+    }
     return std::move(bind_data);
 }
-//-------------------------------------------------------------------
-// GetBaseReader
-//-------------------------------------------------------------------
-BaseReaderPtr ReadHopFiltered::GetBaseReader(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate,
-                                             idx_t ind, const std::string& filter_column,
-                                             std::shared_ptr<graphar::SharedChunkCounter> counter) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::GetBaseReader");
 
-    return ConvertBaseReader(graphar::VidsChunkReader::Make(), counter);
-}
-//-------------------------------------------------------------------
-// GetReader
-//-------------------------------------------------------------------
-ReaderPtr ReadHopFiltered::GetReader(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate,
-                                     ReadBaseLocalTableFunctionState& lstate, idx_t ind,
-                                     const std::string& filter_column) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::GetReader");
-    auto& lstate_hop = lstate.Cast<ReadHopFilteredLocalTableFunctionState>();
-
-    std::vector<std::shared_ptr<graphar::TSVidsChunkReader>> base_readers;
-    base_readers.reserve(gstate.base_readers[ind].size());
-    for (const auto& base_reader : gstate.base_readers[ind]) {
-        base_readers.push_back(std::get<std::shared_ptr<graphar::TSVidsChunkReader>>(base_reader));
-    }
-
-    return ConvertReader(graphar::DuckReadEdgesChunkReader::Make(context, lstate_hop.edge_reader, base_readers));
-}
-//-------------------------------------------------------------------
-// PushdownComplexFilter
-//-------------------------------------------------------------------
-void ReadHopFiltered::PushdownComplexFilter(ClientContext& context, LogicalGet& get, FunctionData* bind_data,
+void ReadHopFiltered::PushdownComplexFilter(ClientContext&, LogicalGet& get, FunctionData* bind_data,
                                             vector<unique_ptr<Expression>>& filters) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::PushdownComplexFilter");
-    if (!bind_data) {
-        throw InternalException("Bind data is nullptr");
+    auto& bind = bind_data->Cast<ReadHopFilteredBindData>();
+    // With edge_filter, outer WHERE must not change the frontier.
+    if (bind.HasExplicitFilter()) return;
+    for (auto& filter : filters) {
+        AddHopPredicate(bind, std::move(filter), get.table_index, [&](const ColumnBinding& binding) {
+            const auto& column = get.GetColumnIndex(binding);
+            if (!column.HasPrimaryIndex() || column.IsPushdownExtract() || column.HasChildren()) {
+                throw NotImplementedException("Unsupported GraphAr hop predicate column");
+            }
+            return column.GetPrimaryIndex();
+        });
     }
-    auto& read_bind_data = bind_data->Cast<ReadHopFilteredBindData>();
-    for (size_t i = 0; i < filters.size(); ++i) {
-        if (i) read_bind_data.query_filter += " AND ";
-        read_bind_data.query_filter += filters[i]->ToString();
-    }
-    DUCKDB_GRAPHAR_LOG_DEBUG("filters<" + std::to_string(filters.size()) + ">:" + read_bind_data.query_filter);
-
-    vector<unique_ptr<Expression>> filters_new;
-    filters = std::move(filters_new);
+    filters.clear();
 }
+
+// Default rebind cannot restore predicates consumed by the optimizer.
+void ReadHopFiltered::Serialize(Serializer& serializer, optional_ptr<FunctionData> bind_data,
+                                const BoundTableFunction&) {
+    const auto& bind = bind_data->Cast<ReadHopFilteredBindData>();
+    serializer.WriteProperty(100, "bind_inputs", bind.bind_inputs);
+    serializer.WriteProperty(101, "bind_named_parameters", bind.bind_named_parameters);
+    serializer.WriteProperty(102, "predicate_columns", bind.predicate_columns);
+    serializer.WriteProperty(103, "predicate", bind.predicate);
+}
+
+unique_ptr<FunctionData> ReadHopFiltered::Deserialize(Deserializer& deserializer, BoundTableFunction& function) {
+    auto inputs = deserializer.ReadProperty<vector<Value>>(100, "bind_inputs");
+    auto named = deserializer.ReadProperty<named_argument_map_t>(101, "bind_named_parameters");
+    auto predicate_columns = deserializer.ReadProperty<vector<column_t>>(102, "predicate_columns");
+    auto predicate = deserializer.ReadProperty<unique_ptr<Expression>>(103, "predicate");
+    auto& context = deserializer.Get<ClientContext&>();
+    function.GetSignature().FillNamedDefaults(context, named);
+    auto rebind_named = named;
+    rebind_named.erase("edge_filter");
+    vector<LogicalType> input_types, return_types;
+    vector<Identifier> input_names, names;
+    TableFunctionRef ref;
+    TableFunctionBindInput input(inputs, rebind_named, input_types, input_names, function.function_info.get(), nullptr,
+                                 function, ref, nullptr);
+    auto result = function.GetBindCallback()(context, input, return_types, names);
+    auto& bind = result->Cast<ReadHopFilteredBindData>();
+    bind.bind_named_parameters = std::move(named);
+    bind.predicate_columns = std::move(predicate_columns);
+    bind.predicate = std::move(predicate);
+    return result;
+}
+
 //-------------------------------------------------------------------
 // GetFunction
 //-------------------------------------------------------------------
@@ -141,269 +194,41 @@ TableFunction ReadHopFiltered::GetScanFunction() {
 
     return read_hop;
 }
-//-------------------------------------------------------------------
-// Init
-//-------------------------------------------------------------------
 unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext& context,
                                                                   TableFunctionInitInput& input) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::Init");
-
-    auto bind_data = input.bind_data->Cast<ReadHopFilteredBindData>();
-    bool dst_column_found = true;
-
-    if (std::find(input.column_ids.begin(), input.column_ids.end(), bind_data.dst_column_idx) ==
-        input.column_ids.end()) {
-        dst_column_found = false;
-        input.column_ids.push_back(bind_data.dst_column_idx);
+    const auto& bind = input.bind_data->Cast<ReadHopFilteredBindData>();
+    boost::json::object payload;
+    payload["function"] = GetFunctionName();
+    boost::json::array params;
+    params.push_back(boost::json::value(bind.edge_info->GetSrcType()));
+    params.push_back(boost::json::value(bind.edge_info->GetEdgeType()));
+    params.push_back(boost::json::value(bind.edge_info->GetDstType()));
+    payload["params"] = std::move(params);
+    if (!bind.GetFullTableName().empty()) {
+        payload["table"] = bind.GetFullTableName();
     }
-
-    auto base_gstate_ptr = Init(context, input);
-    auto& base_gstate = base_gstate_ptr->Cast<ReadBaseGlobalTableFunctionState>();
-    auto gstate_ptr = std::make_unique<ReadHopFilteredGlobalTableFunctionState>(base_gstate);
-    auto& gstate = *gstate_ptr;
-
-    gstate.column_ids = input.column_ids;
-    gstate.dst_column_found = dst_column_found;
-
-    {
-        std::ostringstream ss;
-        ss << "ReadHopFiltered::Init: Cids " << input.column_ids.size() << ": ";
-        for (const auto& cid : gstate.column_ids) {
-            ss << ' ' << cid;
-        }
-        DUCKDB_GRAPHAR_LOG_DEBUG(ss.str());
+    analytics::usage_analytics::AddSystemInfo(payload);
+    usage_analytics::EnsureInitialized(context);
+    auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
+    const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
+    tracker.emit(analytics::usage_analytics::MakeQuerySession(process_id, usage_analytics::GetActiveQueryId(context)),
+                 analytics::usage_analytics::EventCode::Event, std::move(payload));
+    vector<LogicalType> types;
+    for (const auto& type : bind.GetFlattenPropTypes()) {
+        types.push_back(GraphArFunctions::graphArT2duckT(type));
     }
-
-    HopBase::SetGlobalState(bind_data, gstate);
-
-    gstate.query_filter = bind_data.query_filter;
-    gstate.graph_info_path = bind_data.graph_info_path;
-
-    for (auto& base_readers : gstate.base_readers) {
-        for (auto& base_reader : base_readers) {
-            std::visit(
-                [&gstate_ptr](auto& r) {
-                    if constexpr (requires { r->Init(gstate_ptr.get()); }) {
-                        r->Init(gstate_ptr.get());
-                    } else {
-                        throw InternalException("Init not implemented for this reader " +
-                                                DemangleTypeName(typeid(r).name()));
-                    }
-                },
-                base_reader);
-        }
-    }
-
-    {
-        std::ostringstream ss;
-        ss << "ReadHopFiltered::Init: GPI";
-        for (const auto& proj_inds : gstate.global_projected_inds) {
-            ss << proj_inds.size() << "[";
-            for (const auto& ind : proj_inds) {
-                ss << ind << " ";
-            }
-            ss << "]\n";
-        }
-        DUCKDB_GRAPHAR_LOG_DEBUG(ss.str());
-    }
-
-    {
-        std::ostringstream ss;
-        ss << "ReadHopFiltered::Init: LPI";
-        for (const auto& proj_inds : gstate.local_projected_inds) {
-            ss << proj_inds.size() << "[";
-            for (const auto& ind : proj_inds) {
-                ss << ind << " ";
-            }
-            ss << "]\n";
-        }
-        DUCKDB_GRAPHAR_LOG_DEBUG(ss.str());
-    }
-
-    return gstate_ptr;
+    return make_uniq<graphar_scan::HopScanGlobal>(context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(),
+        bind.vids, types, bind.GetFlattenPropNames(), input.column_ids, bind.predicate_columns, bind.predicate.get());
 }
-//-------------------------------------------------------------------
-// InitLocal
-//-------------------------------------------------------------------
-unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext& context, TableFunctionInitInput& input,
-                                                               GlobalTableFunctionState* gstate_ptr) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::InitLocal");
-    auto bind_data = input.bind_data->Cast<ReadHopFilteredBindData>();
 
-    auto lstate_ptr = make_uniq<ReadHopFilteredLocalTableFunctionState>();
-    auto& lstate = *lstate_ptr;
-    auto& gstate = gstate_ptr->Cast<ReadHopFilteredGlobalTableFunctionState>();
-
-    const auto prop_types_size = gstate.prop_types.size();
-    lstate.cur_chunks.resize(prop_types_size);
-    lstate.readers.resize(prop_types_size);
-
-    auto conn = std::make_shared<Connection>(*context.client.db);
-    auto edge_reader = DuckEdgeReader::Make(conn, bind_data.GetFullTableName(), gstate.graph_info_path,
-                                            gstate.edge_info, gstate.query_filter);
-    if (edge_reader.has_error()) {
-        throw InternalException("Failed to create edge reader: |" + edge_reader.status().message() + "|");
-    }
-
-    lstate.edge_reader = edge_reader.value();
-
-    std::ostringstream ss;
-    ss << "ReadHopFiltered::InitLocal: readers";
-
-    for (idx_t i = 0; i < prop_types_size; ++i) {
-        if (gstate.global_projected_inds[i].empty()) {
-            continue;
-        }
-        lstate.readers[i] = std::move(GetReader(context.client, gstate, lstate, i, gstate.filter_column));
-        vector<column_t> projs;
-        projs.reserve(gstate.global_projected_inds[i].size());
-        for (const auto& proj_ind : gstate.global_projected_inds[i]) {
-            projs.push_back(gstate.column_ids[proj_ind]);
-        }
-        SelectColumns(lstate.readers[i], projs);
-        ss << "\n" << i << ":";
-        for (const auto& ind : projs) {
-            ss << ' ' << ind;
-        }
-        ss << "\n";
-    }
-    DUCKDB_GRAPHAR_LOG_DEBUG(ss.str());
-
-    return lstate_ptr;
+unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext&, TableFunctionInitInput&,
+                                                               GlobalTableFunctionState* global) {
+    return make_uniq<graphar_scan::HopScanLocal>(global->Cast<graphar_scan::HopScanGlobal>());
 }
-//-------------------------------------------------------------------
-// Execute
-//-------------------------------------------------------------------
-template <bool notLocked>
-idx_t ReadHopFiltered::FetchRowsNum(ReadHopFilteredGlobalTableFunctionState& gstate,
-                                    ReadHopFilteredLocalTableFunctionState& lstate) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::FetchRowsNum");
 
-    bool found_reader = false;
-    bool needs_new_file = false;
-    for (auto& reader : lstate.readers) {
-        if (IsNullPtr(reader)) continue;
-        if (found_reader) {
-            if (CheckIfNewFileNeeded(reader) != needs_new_file) {
-                throw InternalException("All readers should have the same needs_new_file status");
-            }
-        } else {
-            found_reader = true;
-            needs_new_file = CheckIfNewFileNeeded(reader);
-        }
-    }
-
-    if (needs_new_file) {
-        size_t first_reader;
-        found_reader = false;
-        if constexpr (notLocked) {
-            std::lock_guard<std::mutex> guard(gstate.lock);
-
-            for (size_t i = 0; i < lstate.readers.size(); ++i) {
-                if (IsNullPtr(lstate.readers[i])) continue;
-                if (!found_reader) {
-                    first_reader = i;
-                    found_reader = true;
-                    AcquirePathUnderLock(lstate.readers[i]);
-                } else {
-                    CopyVidFrom(lstate.readers[first_reader], lstate.readers[i]);
-                }
-            }
-        } else {
-            for (size_t i = 0; i < lstate.readers.size(); ++i) {
-                if (IsNullPtr(lstate.readers[i])) continue;
-                if (!found_reader) {
-                    first_reader = i;
-                    found_reader = true;
-                    AcquirePathUnderLock(lstate.readers[i]);
-                } else {
-                    CopyVidFrom(lstate.readers[first_reader], lstate.readers[i]);
-                }
-            }
-        }
-    }
-
-    idx_t num_rows = STANDARD_VECTOR_SIZE;
-    for (auto& reader : lstate.readers) {
-        if (IsNullPtr(reader)) continue;
-        num_rows = std::min(num_rows, GetRowsNum(reader));
-    }
-
-    return num_rows;
-}
 void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::Execute");
-
-    ReadHopFilteredGlobalTableFunctionState& gstate =
-        input.global_state->Cast<ReadHopFilteredGlobalTableFunctionState>();
-    ReadHopFilteredLocalTableFunctionState& lstate = input.local_state->Cast<ReadHopFilteredLocalTableFunctionState>();
-
-    std::string chunk_name = "Chunk RHF " + std::to_string(gstate.chunk_count);
-    DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + ": Begin iteration");
-
-    idx_t num_rows = FetchRowsNum<true>(gstate, lstate);
-    DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + " num rows pred: " + std::to_string(num_rows));
-
-    if (num_rows == 0) {
-        std::lock_guard<std::mutex> guard(gstate.lock);
-        while (!gstate.vertexes.empty() && num_rows == 0) {
-            num_rows = FetchRowsNum<false>(gstate, lstate);
-        }
-    }
-
-    DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + " num rows final: " + std::to_string(num_rows));
-
-    if (num_rows > 0) {
-        bool chunk_id_set = false;
-        for (idx_t i = 0; i < lstate.readers.size(); i++) {
-            if (IsNullPtr(lstate.readers[i])) {
-                continue;
-            }
-
-            auto gc_result_final = GetChunk(lstate.readers[i], num_rows);
-            lstate.cur_chunks[i] = std::move(gc_result_final.first);
-
-            if (!chunk_id_set) {
-                lstate.cur_chunk_id = gc_result_final.second;
-                chunk_id_set = true;
-            } else if (lstate.cur_chunk_id != gc_result_final.second) {
-                throw InternalException("Desynchronization error: Property Groups returned different chunk IDs!");
-            }
-
-            for (idx_t j = 0; j < lstate.cur_chunks[i]->ColumnCount(); ++j) {
-                if (!gstate.dst_column_found && gstate.special_dst.first == i && gstate.special_dst.second == j) {
-                    continue;
-                }
-                DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + " try i" + std::to_string(i) + " j" + std::to_string(j) + ": " +
-                                         std::to_string(gstate.global_projected_inds[i][j]));
-                output.data[gstate.global_projected_inds[i][j]].Reference(lstate.cur_chunks[i]->data[j]);
-            }
-        }
-
-        if (chunk_id_set && GetResultIdx(lstate.cur_chunk_id) < gstate.next_hop_idx) {
-            std::lock_guard<std::mutex> guard(gstate.lock);  // Replace by threadsafe queue like boost
-            for (idx_t i = 0; i < num_rows; i++) {
-                size_t v = lstate.cur_chunks[gstate.special_dst.first]
-                               ->data[gstate.special_dst.second]
-                               .GetValue(i)
-                               .GetValue<int64_t>();
-
-                // Need check uniq vertexes for 2 hop roots
-                if (!gstate._vertexes.contains(v)) {
-                    gstate.vertexes.push(v);
-                    gstate._vertexes.insert(v);
-                }
-            }
-        } else {
-            DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + " chunk id set " + std::to_string(chunk_id_set) + " cur res idx" +
-                                     std::to_string(GetResultIdx(lstate.cur_chunk_id)) + "next hop idx " +
-                                     std::to_string(gstate.next_hop_idx));
-        }
-    }
-
-    output.SetChildCardinality(num_rows);
-    gstate.total_rows += num_rows;
-    gstate.chunk_count++;
+    input.local_state->Cast<graphar_scan::HopScanLocal>().Execute(
+        context, input.global_state->Cast<graphar_scan::HopScanGlobal>(), input, output);
 }
 
-}  // namespace duckdb
+} // namespace duckdb

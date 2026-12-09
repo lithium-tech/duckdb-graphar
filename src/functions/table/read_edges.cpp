@@ -1,4 +1,5 @@
 #include "functions/table/read_edges.hpp"
+#include "readers/edge_table_scan.hpp"
 
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
@@ -29,6 +30,10 @@ namespace duckdb {
 void ReadEdges::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
                             std::shared_ptr<graphar::EdgeInfo> edge_info, unique_ptr<ReadBindData>& bind_data) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::SetBindData");
+    if (edge_info->GetSrcChunkSize() <= 0 || edge_info->GetDstChunkSize() <= 0 ||
+        edge_info->GetChunkSize() <= 0) {
+        throw BinderException("Invalid GraphAr chunk size");
+    }
     ReadBase::SetBindData(graph_info, edge_info, bind_data, GetFunctionName(), 0, 1, {SRC_GID_COLUMN, DST_GID_COLUMN});
 }
 //-------------------------------------------------------------------
@@ -227,60 +232,47 @@ unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const 
     return make_uniq<NodeStatistics>(count, count);
 }
 //-------------------------------------------------------------------
-// PushdownComplexFilter
+// Execution-time scan (also used by attached GraphAr edge tables)
 //-------------------------------------------------------------------
-void ReadEdges::PushdownComplexFilter(ClientContext& context, LogicalGet& get, FunctionData* bind_data,
-                                      vector<unique_ptr<Expression>>& filters) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::PushdownComplexFilter");
-    if (!bind_data) {
-        throw InternalException("Bind data is nullptr");
-    }
-    auto read_bind_data = dynamic_cast<ReadBindData*>(bind_data);
-    for (auto& pg : read_bind_data->pgs) {
-        if (pg->GetFileType() != graphar::FileType::PARQUET) {
-            return;
-        }
-    }
-
-    auto edge_info = *std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&read_bind_data->type_info);
-
-    auto validate = [&](const std::string& col, const Value& val) -> bool {
-        if (col != SRC_GID_COLUMN && col != DST_GID_COLUMN) return false;
-        if (col == SRC_GID_COLUMN &&
-            (!edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_source) ||
-             edge_info->GetAdjacentList(graphar::AdjListType::ordered_by_source)->GetFileType() !=
-                 graphar::FileType::PARQUET))
-            return false;
-        if (col == DST_GID_COLUMN &&
-            (!edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_dest) ||
-             edge_info->GetAdjacentList(graphar::AdjListType::ordered_by_dest)->GetFileType() !=
-                 graphar::FileType::PARQUET))
-            return false;
-        return true;
-    };
-
-    ReadBase<ReadEdges>::PushdownComplexFilterImpl(context, *read_bind_data, filters, validate);
+unique_ptr<GlobalTableFunctionState> ReadEdges::InitScan(ClientContext& context, TableFunctionInitInput& input) {
+    const auto& bind = input.bind_data->Cast<ReadBindData>();
+    const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(bind.type_info);
+    vector<LogicalType> types;
+    for (const auto& type : bind.flatten_prop_types) types.push_back(GraphArFunctions::graphArT2duckT(type));
+    EmitScanEvent(context, bind);
+    return make_uniq<graphar_scan::EdgeTableScanGlobal>(context, edge, bind.graph_info->GetPrefix(), types,
+        bind.flatten_prop_names, graphar_scan::BuildEdgeScanSpec(*edge, input));
 }
-//-------------------------------------------------------------------
-// InitFunction
-//-------------------------------------------------------------------
-static void InitFunction(TableFunction& read_edges) {
-    read_edges.init_global = ReadEdges::Init;
-    read_edges.init_local = ReadEdges::InitLocal;
 
-    read_edges.filter_pushdown = false;
+unique_ptr<LocalTableFunctionState> ReadEdges::InitScanLocal(ExecutionContext&, TableFunctionInitInput&,
+                                                            GlobalTableFunctionState* global) {
+    return make_uniq<graphar_scan::EdgeScanLocal>(global->Cast<graphar_scan::EdgeTableScanGlobal>());
+}
+
+void ReadEdges::ExecuteScan(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
+    input.local_state->Cast<graphar_scan::EdgeScanLocal>().Execute(
+        context, input.global_state->Cast<graphar_scan::EdgeTableScanGlobal>(), input, output);
+}
+
+OperatorPartitionData ReadEdges::GetScanPartitionData(ClientContext&, TableFunctionGetPartitionInput& input) {
+    return OperatorPartitionData(input.local_state->Cast<graphar_scan::EdgeScanLocal>().TaskId());
+}
+
+static void InitFunction(TableFunction& read_edges) {
+    read_edges.init_global = ReadEdges::InitScan;
+    read_edges.init_local = ReadEdges::InitScanLocal;
+    read_edges.filter_pushdown = true;
+    read_edges.filter_prune = true;
     read_edges.projection_pushdown = true;
     read_edges.statistics = ReadEdges::GetStatistics;
     read_edges.cardinality = ReadEdges::Cardinality;
-    read_edges.pushdown_complex_filter = ReadEdges::PushdownComplexFilter;
-
-    read_edges.get_partition_data = ReadBase<ReadEdges>::GetPartitionData;
+    read_edges.get_partition_data = ReadEdges::GetScanPartitionData;
 }
 //-------------------------------------------------------------------
 // GetFunction
 //-------------------------------------------------------------------
 TableFunction ReadEdges::GetFunction() {
-    TableFunction read_edges(Identifier(GetFunctionName()), {LogicalType::VARCHAR}, Execute, Bind);
+    TableFunction read_edges(Identifier(GetFunctionName()), {LogicalType::VARCHAR}, ExecuteScan, Bind);
     InitFunction(read_edges);
 
     read_edges.GetSignature().AddKeywordOnly("src", LogicalType::VARCHAR);
@@ -293,7 +285,7 @@ TableFunction ReadEdges::GetFunction() {
 // GetScanFunction
 //-------------------------------------------------------------------
 TableFunction ReadEdges::GetScanFunction() {
-    TableFunction read_edges("", {}, Execute, Bind);
+    TableFunction read_edges("", {}, ExecuteScan, Bind);
     InitFunction(read_edges);
 
     return read_edges;

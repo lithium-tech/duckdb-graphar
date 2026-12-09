@@ -54,6 +54,9 @@ struct EdgesSchema {
     std::vector<PropertySchema> properties;
     std::vector<EdgeData> edges;
     graphar::IdType num_vertices;
+    bool split_property_groups = false;
+    std::vector<graphar::AdjListType> adjacency_types{
+        graphar::AdjListType::ordered_by_source, graphar::AdjListType::ordered_by_dest};
 
     EdgesSchema(std::string src_type, std::string type, std::string dst_type, graphar::IdType chunk_size, bool directed, std::vector<PropertySchema> properties, std::vector<EdgeData> edges, graphar::IdType num_vertices)
         : src_type(src_type), type(type), dst_type(dst_type), chunk_size(chunk_size), directed(directed), properties(properties), edges(edges), num_vertices(num_vertices) {}
@@ -268,13 +271,11 @@ protected:
         // Edge Info
         graphar::EdgeInfoVector edges_infos = {};
 
-        const auto adjacent_types = {graphar::AdjListType::ordered_by_source, graphar::AdjListType::ordered_by_dest};
-        graphar::AdjacentListVector adjacent_lists = {};
-        for (const auto& adjacent_type : adjacent_types){ 
-            adjacent_lists.push_back(graphar::CreateAdjacentList(adjacent_type, GetFileType())); 
-        }
-
         for (const auto& edges_schema: edges_list){
+            graphar::AdjacentListVector adjacent_lists;
+            for (const auto& adjacent_type : edges_schema.adjacency_types) {
+                adjacent_lists.push_back(graphar::CreateAdjacentList(adjacent_type, GetFileType()));
+            }
 
             std::vector<graphar::Property> properties;
             for (const auto& prop_schema: edges_schema.properties){
@@ -284,7 +285,12 @@ protected:
                 );
             }
             graphar::PropertyGroupVector pgs = {};
-            if (properties.size() > 0){
+            if (edges_schema.split_property_groups) {
+                for (size_t i = 0; i < properties.size(); ++i) {
+                    pgs.push_back(std::make_shared<graphar::PropertyGroup>(
+                        std::vector<graphar::Property>{properties[i]}, GetFileType(), "test_pg_" + std::to_string(i)));
+                }
+            } else if (!properties.empty()) {
                 pgs.push_back(std::make_shared<graphar::PropertyGroup>(properties, GetFileType(), "test_pg"));
             }
 
@@ -386,7 +392,7 @@ protected:
             auto prop_table = arrow::Table::Make(prop_schema_ptr, prop_arrays,
                                                  edges_schema.edges.size());
 
-            for (const auto& adjacent_type : adjacent_types){
+            for (const auto& adjacent_type : edges_schema.adjacency_types){
                 auto e_builder = graphar::builder::EdgesBuilder::Make(edges_infos[ind_e], output_path, adjacent_type, num_vertices).value();
                 // Add edges with their row index so Dump() can fetch the
                 // corresponding property values from prop_table.
@@ -396,20 +402,18 @@ protected:
                     REQUIRE(e_builder->AddEdge(edge).ok());
                     ++row;
                 }
-                // Dump each vertex chunk separately (the new API expects one
-                // chunk per Dump() call). All edges in these small graphs live
-                // in chunk 0.
-                auto dump_st = e_builder->Dump(0, prop_table);
-                if (!dump_st.ok()) {
-                    std::cerr << "EdgesBuilder::Dump failed for adj type "
-                              << (adjacent_type == graphar::AdjListType::ordered_by_source
-                                      ? "ordered_by_source"
-                                      : "ordered_by_dest")
-                              << " graph=" << graph_name << " props="
-                              << edges_schema.properties.size()
-                              << " msg=" << dump_st.message() << std::endl;
+                // Dump() writes one partition; even zero-degree vertices need offsets.
+                const auto vertex_chunk_size = (adjacent_type == graphar::AdjListType::ordered_by_source ||
+                                                adjacent_type == graphar::AdjListType::unordered_by_source)
+                    ? edges_infos[ind_e]->GetSrcChunkSize() : edges_infos[ind_e]->GetDstChunkSize();
+                const auto chunk_count = num_vertices / vertex_chunk_size + (num_vertices % vertex_chunk_size != 0);
+                for (int chunk = 0; chunk < chunk_count; ++chunk) {
+                    auto dump_st = e_builder->Dump(chunk, prop_table);
+                    INFO("Graph=" << graph_name << " vertex chunk=" << chunk << " "
+                         << graphar::AdjListTypeToString(adjacent_type));
+                    if (!dump_st.ok()) { INFO(dump_st.message()); }
+                    REQUIRE(dump_st.ok());
                 }
-                REQUIRE(dump_st.ok());
             }
         }   
 

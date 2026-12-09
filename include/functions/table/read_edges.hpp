@@ -33,8 +33,11 @@ public:
                                                     column_t column_index);
     static unique_ptr<NodeStatistics> Cardinality(ClientContext& context, const FunctionData* bind_data);
 
-    static void PushdownComplexFilter(ClientContext& context, LogicalGet& get, FunctionData* bind_data,
-                                      vector<unique_ptr<Expression>>& filters);
+    static unique_ptr<GlobalTableFunctionState> InitScan(ClientContext& context, TableFunctionInitInput& input);
+    static unique_ptr<LocalTableFunctionState> InitScanLocal(ExecutionContext& context, TableFunctionInitInput& input,
+                                                            GlobalTableFunctionState* global);
+    static void ExecuteScan(ClientContext& context, TableFunctionInput& input, DataChunk& output);
+    static OperatorPartitionData GetScanPartitionData(ClientContext& context, TableFunctionGetPartitionInput& input);
 
     static TableFunction GetFunction();
     static TableFunction GetScanFunction();

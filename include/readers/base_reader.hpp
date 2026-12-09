@@ -1,6 +1,5 @@
 #pragma once
 
-#include "readers/vids_reader.hpp"
 #include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
 
@@ -11,6 +10,8 @@
 #include <graphar/types.h>
 
 #include <duckdb.hpp>
+#include <atomic>
+#include <memory>
 #include <mutex>
 
 namespace graphar {
@@ -39,9 +40,6 @@ template <typename T>
 concept IsEdgeReader =
     std::is_same_v<T, AdjListArrowChunkReader> || std::is_same_v<T, AdjListPropertyArrowChunkReader> ||
     std::is_same_v<T, AdjListChunkInfoReader> || std::is_same_v<T, AdjListPropertyChunkInfoReader>;
-
-template <typename T>
-concept IsVidsReader = std::is_same_v<T, VidsChunkReader>;
 
 struct SharedChunkCounter {
     std::atomic<duckdb::idx_t> global_chunk_count{0};
@@ -148,12 +146,6 @@ public:
         filter_info->total_chunks = (offset_pair.second - 1) / chunk_size - offset_pair.first / chunk_size + 1;
     }
 
-    void Init(duckdb::HopBaseGlobalTableFunctionState* gstate_ptr)
-    requires IsVidsReader<StoredReader>
-    {
-        reader->Init(gstate_ptr);
-    }
-
 private:
     std::shared_ptr<StoredReader> reader;
     std::shared_ptr<SharedChunkCounter> shared_counter;
@@ -169,6 +161,5 @@ using TSAdjListPropertyArrowChunkReader = ThreadSafeReader<AdjListPropertyArrowC
 using TSVertexPropertyChunkInfoReader = ThreadSafeReader<VertexPropertyChunkInfoReader>;
 using TSAdjListChunkInfoReader = ThreadSafeReader<AdjListChunkInfoReader>;
 using TSAdjListPropertyChunkInfoReader = ThreadSafeReader<AdjListPropertyChunkInfoReader>;
-using TSVidsChunkReader = ThreadSafeReader<VidsChunkReader>;
 
 }  // namespace graphar

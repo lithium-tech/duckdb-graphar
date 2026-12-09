@@ -40,8 +40,6 @@ struct GraphArFunctions {
 
     static unique_ptr<ArrowTypeInfo> graphArT2ArrowTypeInfo(const std::string& name);
 
-    static Value ArrowScalar2DuckValue(const std::shared_ptr<arrow::Scalar>& scalar);
-
     template <typename Info>
     static std::string GetNameFromInfo(const Info& info);
 
@@ -120,6 +118,10 @@ inline void PrintArrowTable(const std::shared_ptr<arrow::Table>& table, int64_t 
 
 std::string GetYamlContent(const std::string& path);
 
+// Reuse the physical schema mapping across table slices.
+void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& schema, ClientContext& context);
+void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, const std::vector<column_t>& column_ids,
+                                  ClientContext& context, const ArrowTableSchema& schema);
 void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, const std::vector<column_t>& column_ids,
                                   ClientContext& context);
 

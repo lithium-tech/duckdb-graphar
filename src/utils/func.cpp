@@ -16,6 +16,7 @@
 #include <graphar/types.h>
 
 #include <duckdb.hpp>
+#include <algorithm>
 #include <iostream>
 
 namespace duckdb {
@@ -64,37 +65,6 @@ unique_ptr<ArrowTypeInfo> GraphArFunctions::graphArT2ArrowTypeInfo(const std::st
         return make_uniq<ArrowTypeInfo>(ArrowTypeInfoType::STRING);
     } else {
         return nullptr;
-    }
-}
-
-Value GraphArFunctions::ArrowScalar2DuckValue(const std::shared_ptr<arrow::Scalar>& scalar) {
-    if (!scalar->is_valid) {
-        return Value();
-    }
-
-    switch (scalar->type->id()) {
-        case arrow::Type::BOOL:
-            return Value::BOOLEAN(static_cast<const arrow::BooleanScalar&>(*scalar).value);
-        case arrow::Type::INT16:
-            return Value::SMALLINT(static_cast<const arrow::Int16Scalar&>(*scalar).value);
-        case arrow::Type::INT32:
-            return Value::INTEGER(static_cast<const arrow::Int32Scalar&>(*scalar).value);
-        case arrow::Type::INT64:
-            return Value::BIGINT(static_cast<const arrow::Int64Scalar&>(*scalar).value);
-        case arrow::Type::FLOAT:
-            return Value::FLOAT(static_cast<const arrow::FloatScalar&>(*scalar).value);
-        case arrow::Type::DOUBLE:
-            return Value::DOUBLE(static_cast<const arrow::DoubleScalar&>(*scalar).value);
-        case arrow::Type::STRING:
-        case arrow::Type::LARGE_STRING:
-            return Value(static_cast<const arrow::StringScalar&>(*scalar).value->ToString());
-        case arrow::Type::DATE64:
-            return Value::DATE(date_t(static_cast<const arrow::Date64Scalar&>(*scalar).value));
-        case arrow::Type::TIMESTAMP: {
-            return Value::TIMESTAMP(timestamp_t(static_cast<const arrow::TimestampScalar&>(*scalar).value));
-        }
-        default:
-            throw duckdb::NotImplementedException("Arrow scalar type not supported: " + scalar->type->ToString());
     }
 }
 
@@ -186,68 +156,83 @@ std::string GetYamlContent(const std::string& path) {
     return content_result.value();
 }
 
+void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& schema, ClientContext& context) {
+
+    ArrowSchemaWrapper c_schema;
+    if (auto status = arrow::ExportSchema(*table.schema(), &c_schema.arrow_schema); !status.ok()) {
+        throw IOException("Failed to export Arrow schema: " + status.ToString());
+    }
+    ArrowTableFunction::PopulateArrowTableSchema(context, schema, c_schema.arrow_schema);
+}
+
 void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, const std::vector<column_t>& column_ids,
                                   ClientContext& context) {
-    auto schema = table.schema();
+    ArrowTableSchema schema;
+    InitializeArrowTableSchema(table, schema, context);
 
-    ArrowSchema c_schema;
-    if (auto export_schema_status = arrow::ExportSchema(*schema, &c_schema); !export_schema_status.ok()) {
-        throw std::runtime_error("Failed to export schema: " + export_schema_status.message());
+    if (output.ColumnCount() != 0) {
+        bool reusable = output.ColumnCount() == column_ids.size() &&
+                        output.GetCapacity() >= static_cast<idx_t>(table.num_rows());
+        for (idx_t i = 0; reusable && i < column_ids.size(); ++i) {
+            reusable = output.data[i].GetType() == schema.GetColumns().at(column_ids[i])->GetDuckType(true);
+        }
+        if (reusable) output.Reset();
+        else output.Destroy();
     }
+    ConvertArrowTableToDataChunk(table, output, column_ids, context, schema);
+}
 
-    ArrowTableSchema arrow_table_schema;
-    ArrowTableFunction::PopulateArrowTableSchema(context, arrow_table_schema, c_schema);
-
+void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, const std::vector<column_t>& column_ids,
+                                  ClientContext& context, const ArrowTableSchema& schema) {
     if (output.ColumnCount() == 0) {
         vector<LogicalType> types;
         types.reserve(column_ids.size());
-        for (idx_t col_idx = 0; col_idx < column_ids.size(); col_idx++) {
-            auto& arrow_type = *arrow_table_schema.GetColumns().at(column_ids[col_idx]);
-            types.emplace_back(arrow_type.GetDuckType());
+        for (auto col : column_ids) {
+            types.emplace_back(schema.GetColumns().at(col)->GetDuckType(true));
         }
-        output.Initialize(context, types, table.num_rows());
+        output.Initialize(context, types, std::max<idx_t>(STANDARD_VECTOR_SIZE, table.num_rows()));
     }
 
     const auto num_rows = table.num_rows();
     output.SetChildCardinality(num_rows);
-    for (idx_t col_idx = 0; col_idx < column_ids.size(); col_idx++) {
-        auto& arrow_type = *arrow_table_schema.GetColumns().at(column_ids[col_idx]);
-        if (arrow_type.GetDuckType().id() == LogicalTypeId::VARCHAR) {
-            for (idx_t row_i = 0; row_i < num_rows; row_i++) {
-                auto maybe_value = table.column(column_ids[col_idx])->GetScalar(row_i);
-                if (!maybe_value.ok()) {
-                    throw std::runtime_error("Failed to get value from table: " + maybe_value.status().ToString());
-                }
-                auto value = maybe_value.ValueUnsafe();
-                auto duckdb_value = GraphArFunctions::ArrowScalar2DuckValue(value);
-                output.data[col_idx].SetValue(row_i, duckdb_value);
+    if (num_rows == 0) return;
+    for (idx_t col_idx = 0; col_idx < column_ids.size(); ++col_idx) {
+        const auto& arrow_type = *schema.GetColumns().at(column_ids[col_idx]);
+        const auto& column = table.column(column_ids[col_idx]);
+
+        std::shared_ptr<arrow::Array> array;
+        if (column->num_chunks() == 1) {
+            array = column->chunk(0);
+        } else {
+            auto flattened = arrow::Concatenate(column->chunks());
+            if (!flattened.ok()) {
+                throw IOException("Failed to flatten Arrow column: " + flattened.status().ToString());
             }
-            continue;
+            array = flattened.ValueUnsafe();
         }
 
-        auto arrow_column = table.column(column_ids[col_idx]);
-
-        auto flatten_result = arrow::Concatenate(arrow_column->chunks());
-        if (!flatten_result.ok()) {
-            throw std::runtime_error("Failed to flatten Arrow column");
+        ArrowArrayScanState state(context);
+        state.owned_data = make_shared_ptr<ArrowArrayWrapper>();
+        auto& exported = state.owned_data->arrow_array;
+        if (auto status = arrow::ExportArray(*array, &exported); !status.ok()) {
+            throw IOException("Failed to export Arrow array: " + status.ToString());
         }
-        auto arrow_array = flatten_result.ValueUnsafe();
+        auto& vector = output.data[col_idx];
 
-        ArrowArray c_array;
-        auto export_array_status = arrow::ExportArray(*arrow_array, &c_array);
-        if (!export_array_status.ok()) {
-            throw std::runtime_error("Failed to export Arrow array: " + export_array_status.message());
+        switch (arrow_type.GetPhysicalType()) {
+            case ArrowArrayPhysicalType::DICTIONARY_ENCODED:
+                ArrowToDuckDBConversion::ColumnArrowToDuckDBDictionary(vector, exported, 0, state, num_rows,
+                                                                       arrow_type);
+                break;
+            case ArrowArrayPhysicalType::RUN_END_ENCODED:
+                ArrowToDuckDBConversion::ColumnArrowToDuckDBRunEndEncoded(vector, exported, 0, state, num_rows,
+                                                                          arrow_type);
+                break;
+            case ArrowArrayPhysicalType::DEFAULT:
+                ArrowToDuckDBConversion::SetValidityMask(vector, exported, 0, num_rows, 0, -1);
+                ArrowToDuckDBConversion::ColumnArrowToDuckDB(vector, exported, 0, state, num_rows, arrow_type);
+                break;
         }
-
-        ArrowArrayScanState array_state(context);
-        array_state.owned_data = make_shared_ptr<ArrowArrayWrapper>();
-        array_state.owned_data->arrow_array = std::move(c_array);
-
-        ArrowToDuckDBConversion::SetValidityMask(output.data[col_idx], array_state.owned_data->arrow_array, 0,
-                                                 output.size(), 0, -1);
-
-        ArrowToDuckDBConversion::ColumnArrowToDuckDB(output.data[col_idx], array_state.owned_data->arrow_array, 0,
-                                                     array_state, output.size(), arrow_type);
     }
 }
 
