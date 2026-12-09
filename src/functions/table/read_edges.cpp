@@ -267,6 +267,10 @@ static void InitFunction(TableFunction& read_edges) {
     read_edges.statistics = ReadEdges::GetStatistics;
     read_edges.cardinality = ReadEdges::Cardinality;
     read_edges.get_partition_data = ReadEdges::GetScanPartitionData;
+    // Do not inherit the catalog's rowid column: GraphAr edge scans expose no row IDs.
+    read_edges.get_virtual_columns = [](ClientContext&, optional_ptr<FunctionData>) -> virtual_column_map_t {
+        return {};
+    };
 }
 //-------------------------------------------------------------------
 // GetFunction
