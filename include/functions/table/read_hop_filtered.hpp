@@ -19,16 +19,8 @@ namespace duckdb {
 
 class ReadHopFilteredBindData : public HopBaseBindData {
 public:
-    // Original arguments are needed to rebind the serialized plan.
-    vector<Value> bind_inputs;
-    named_argument_map_t bind_named_parameters;
     vector<column_t> predicate_columns;
     unique_ptr<Expression> predicate;
-
-    bool HasExplicitFilter() const {
-        const auto it = bind_named_parameters.find("edge_filter");
-        return it != bind_named_parameters.end() && !it->second.IsNull();
-    }
 
     unique_ptr<FunctionData> Copy() const override;
     bool Equals(const FunctionData& other) const override;
@@ -44,13 +36,6 @@ public:
                                                unique_ptr<ReadHopFilteredBindData> bind_data,
                                                vector<LogicalType>& return_types, vector<Identifier>& names);
 
-    static void PushdownComplexFilter(ClientContext& context, LogicalGet& get, FunctionData* bind_data,
-                                      vector<unique_ptr<Expression>>& filters);
-
-    static void Serialize(Serializer& serializer, optional_ptr<FunctionData> bind_data,
-                          const BoundTableFunction& function);
-    static unique_ptr<FunctionData> Deserialize(Deserializer& deserializer, BoundTableFunction& function);
-
     static TableFunctionSet GetFunctions();
     static TableFunction GetScanFunction();
     static void Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output);
@@ -62,10 +47,7 @@ public:
         fun.init_local = InitLocal;
         fun.filter_pushdown = false;
         fun.projection_pushdown = true;
-        fun.pushdown_complex_filter = PushdownComplexFilter;
         fun.GetSignature().AddKeywordOnly("edge_filter", LogicalType::VARCHAR, Value());
-        fun.SetSerializeCallback(Serialize);
-        fun.SetDeserializeCallback(Deserialize);
     }
     static void SetGraphPathTableFunctionParams(TableFunction& fun) {
         HopBase::SetGraphPathFunctionParams(fun);

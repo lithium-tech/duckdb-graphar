@@ -17,8 +17,7 @@ public:
     unique_ptr<FunctionData> Copy() const override { return make_uniq<TwoHopBindData>(*this); }
     bool Equals(const FunctionData& other_p) const override {
         const auto& other = other_p.Cast<TwoHopBindData>();
-        return GetGraphInfo() == other.GetGraphInfo() && edge_info == other.edge_info && vids == other.vids &&
-               direction_type == other.direction_type;
+        return SameTraversal(other);
     }
 };
 

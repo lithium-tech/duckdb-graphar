@@ -1,4 +1,5 @@
 #include "functions/table/read_vertices.hpp"
+#include "readers/edge_table_scan.hpp"
 
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
@@ -30,7 +31,8 @@ namespace duckdb {
 void ReadVertices::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
                                std::shared_ptr<graphar::VertexInfo> vertex_info, unique_ptr<ReadBindData>& bind_data) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadVertices::SetBindData");
-    ReadBase::SetBindData(graph_info, vertex_info, bind_data, GetFunctionName(), 1, 0, {GID_COLUMN_INTERNAL});
+    if (vertex_info->GetChunkSize() <= 0) throw BinderException("Invalid GraphAr chunk size");
+    ReadBase::SetBindData(graph_info, vertex_info, bind_data, GetFunctionName(), {GID_COLUMN_INTERNAL});
 }
 //-------------------------------------------------------------------
 // Bind
@@ -79,83 +81,6 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
     return bind_data;
 }
 //-------------------------------------------------------------------
-// GetBaseReader
-//-------------------------------------------------------------------
-BaseReaderPtr ReadVertices::GetBaseReader(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate, idx_t ind,
-                                          const std::string& filter_column,
-                                          std::shared_ptr<graphar::SharedChunkCounter> counter) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadVertices::GetBaseReader");
-    auto vertex_info = *std::get_if<std::shared_ptr<graphar::VertexInfo>>(&gstate.type_info);
-    if (!vertex_info) {
-        throw InternalException("Failed to get vertex info");
-    }
-    const auto& prefix = gstate.graph_info->GetPrefix();
-    const bool is_parquet = gstate.pgs[ind]->GetFileType() == graphar::FileType::PARQUET;
-    const bool use_duck = GraphArSettings::use_duck_reader(context, is_parquet);
-    if (use_duck) {
-        DUCKDB_GRAPHAR_LOG_DEBUG("Making duckdb reader");
-        return ConvertBaseReader(graphar::VertexPropertyChunkInfoReader::Make(vertex_info, gstate.pgs[ind], prefix),
-                                 counter);
-    } else {
-        DUCKDB_GRAPHAR_LOG_DEBUG("Making arrow reader");
-        return ConvertBaseReader(graphar::VertexPropertyArrowChunkReader::Make(vertex_info, gstate.pgs[ind], prefix),
-                                 counter);
-    }
-}
-//-------------------------------------------------------------------
-// SetFilter
-//-------------------------------------------------------------------
-void ReadVertices::SetFilter(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate, idx_t ind,
-                             const vector<std::pair<int64_t, int64_t>>& vid_ranges, const std::string& filter_column) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadVertices::SetFilter");
-    auto vertex_info = *std::get_if<std::shared_ptr<graphar::VertexInfo>>(&gstate.type_info);
-    if (!vertex_info) {
-        throw InternalException("Failed to get vertex info");
-    }
-    int64_t vertex_num = GetCountClass::GetCount(vertex_info, gstate.graph_info->GetPrefix());
-    for (idx_t r = 0; r < vid_ranges.size(); ++r) {
-        const auto& vid_range = vid_ranges[r];
-        if (vid_range.first < 0 || vid_range.first >= vertex_num || vid_range.second <= 0 ||
-            vid_range.second > vertex_num) {
-            throw BinderException("Invalid filter vertex id range");
-        }
-        FilterByRangeVertex(gstate.base_readers[ind][r], vid_range, filter_column, vertex_info);
-    }
-}
-//-------------------------------------------------------------------
-// GetReader
-//-------------------------------------------------------------------
-ReaderPtr ReadVertices::GetReader(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate,
-                                  ReadBaseLocalTableFunctionState& lstate, idx_t ind,
-                                  const std::string& filter_column) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadVertices::GetReader");
-    auto vertex_info = *std::get_if<std::shared_ptr<graphar::VertexInfo>>(&gstate.type_info);
-    if (!vertex_info) {
-        throw InternalException("Failed to get vertex info");
-    }
-    const auto& prefix = gstate.graph_info->GetPrefix();
-    const bool is_parquet = gstate.pgs[ind]->GetFileType() == graphar::FileType::PARQUET;
-    const bool use_duck = GraphArSettings::use_duck_reader(context, is_parquet);
-    if (use_duck) {
-        DUCKDB_GRAPHAR_LOG_DEBUG("Making duckdb reader");
-        std::vector<std::shared_ptr<graphar::TSVertexPropertyChunkInfoReader>> base_readers;
-        base_readers.reserve(gstate.base_readers[ind].size());
-        for (const auto& base_reader : gstate.base_readers[ind]) {
-            base_readers.push_back(std::get<std::shared_ptr<graphar::TSVertexPropertyChunkInfoReader>>(base_reader));
-        }
-        return ConvertReader(graphar::DuckVertexPropertyChunkReader::Make(context, lstate.file_reader, vertex_info,
-                                                                          gstate.pgs[ind], prefix, base_readers));
-    } else {
-        DUCKDB_GRAPHAR_LOG_DEBUG("Making arrow reader");
-        std::vector<std::shared_ptr<graphar::TSVertexPropertyArrowChunkReader>> base_readers;
-        base_readers.reserve(gstate.base_readers[ind].size());
-        for (const auto& base_reader : gstate.base_readers[ind]) {
-            base_readers.push_back(std::get<std::shared_ptr<graphar::TSVertexPropertyArrowChunkReader>>(base_reader));
-        }
-        return ConvertReader(graphar::DuckVertexPropertyArrowChunkReader::Make(context, base_readers));
-    }
-}
-//-------------------------------------------------------------------
 // GetStatistics
 //-------------------------------------------------------------------
 unique_ptr<BaseStatistics> ReadVertices::GetStatistics(ClientContext& context, const FunctionData* bind_data,
@@ -167,53 +92,51 @@ unique_ptr<BaseStatistics> ReadVertices::GetStatistics(ClientContext& context, c
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadVertices::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
-    auto count = GetCountClass::GetCount(bd.type_info, bd.GetGraphInfo()->GetPrefix());
+    auto count = bd.GetCounts()->VertexCount();
     return make_uniq<NodeStatistics>(count, count);
 }
-//-------------------------------------------------------------------
-// PushdownComplexFilter
-//-------------------------------------------------------------------
-void ReadVertices::PushdownComplexFilter(ClientContext& context, LogicalGet& get, FunctionData* bind_data,
-                                         vector<unique_ptr<Expression>>& filters) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadVertices::PushdownComplexFilter");
-    if (!bind_data) {
-        throw InternalException("Bind data is nullptr");
-    }
-    auto read_bind_data = dynamic_cast<ReadBindData*>(bind_data);
-    for (auto& pg : read_bind_data->pgs) {
-        if (pg->GetFileType() != graphar::FileType::PARQUET) {
-            return;
-        }
-    }
-
-    // Validation lambda for vertices
-    auto validate = [&](const std::string& col, const Value& val) -> bool {
-        if (col != GID_COLUMN_INTERNAL) return false;
-        return true;
-    };
-
-    ReadBase<ReadVertices>::PushdownComplexFilterImpl(context, *read_bind_data, filters, validate);
+unique_ptr<GlobalTableFunctionState> ReadVertices::InitScan(ClientContext& context, TableFunctionInitInput& input) {
+    const auto& bind = input.bind_data->Cast<ReadBindData>();
+    const auto& vertex = std::get<std::shared_ptr<graphar::VertexInfo>>(bind.type_info);
+    vector<LogicalType> types;
+    for (const auto& type : bind.flatten_prop_types) types.push_back(GraphArFunctions::graphArT2duckT(type));
+    EmitScanEvent(context, bind);
+    return make_uniq<graphar_scan::VertexTableScanGlobal>(context, vertex, bind.graph_info->GetPrefix(), types,
+                                                        bind.flatten_prop_names, bind.GetCounts(),
+                                                        graphar_scan::BuildScanSpec(input, 1));
 }
-//-------------------------------------------------------------------
-// InitFunction
-//-------------------------------------------------------------------
-static void InitFunction(TableFunction& read_vertices) {
-    read_vertices.init_global = ReadVertices::Init;
-    read_vertices.init_local = ReadVertices::InitLocal;
 
-    read_vertices.filter_pushdown = false;
+unique_ptr<LocalTableFunctionState> ReadVertices::InitScanLocal(ExecutionContext& context, TableFunctionInitInput&,
+                                                             GlobalTableFunctionState* global) {
+    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::VertexTableScanGlobal>());
+}
+
+void ReadVertices::ExecuteScan(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
+    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(
+        context, input.global_state->Cast<graphar_scan::VertexTableScanGlobal>(), input, output);
+}
+
+OperatorPartitionData ReadVertices::GetScanPartitionData(ClientContext&, TableFunctionGetPartitionInput& input) {
+    return OperatorPartitionData(input.local_state->Cast<graphar_scan::GraphScanLocal>().TaskId());
+}
+
+static void InitFunction(TableFunction& read_vertices) {
+    read_vertices.init_global = ReadVertices::InitScan;
+    read_vertices.init_local = ReadVertices::InitScanLocal;
+    read_vertices.filter_pushdown = true;
+    read_vertices.filter_prune = true;
     read_vertices.projection_pushdown = true;
     read_vertices.statistics = ReadVertices::GetStatistics;
     read_vertices.cardinality = ReadVertices::Cardinality;
-    read_vertices.pushdown_complex_filter = ReadVertices::PushdownComplexFilter;
-
-    read_vertices.get_partition_data = ReadBase<ReadVertices>::GetPartitionData;
+    read_vertices.get_partition_data = ReadVertices::GetScanPartitionData;
+    read_vertices.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    read_vertices.get_virtual_columns = graphar_scan::ScanVirtualColumns;
 }
 //-------------------------------------------------------------------
 // GetFunction
 //-------------------------------------------------------------------
 TableFunction ReadVertices::GetFunction() {
-    TableFunction read_vertices(Identifier(GetFunctionName()), {LogicalType::VARCHAR}, Execute, Bind);
+    TableFunction read_vertices(Identifier(GetFunctionName()), {LogicalType::VARCHAR}, ExecuteScan, Bind);
     InitFunction(read_vertices);
 
     read_vertices.GetSignature().AddKeywordOnly("type", LogicalType::VARCHAR);
@@ -224,7 +147,7 @@ TableFunction ReadVertices::GetFunction() {
 // GetScanFunction
 //-------------------------------------------------------------------
 TableFunction ReadVertices::GetScanFunction() {
-    TableFunction read_vertices("", {}, Execute, Bind);
+    TableFunction read_vertices("", {}, ExecuteScan, Bind);
     InitFunction(read_vertices);
 
     return read_vertices;

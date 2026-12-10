@@ -33,10 +33,11 @@ Reads and returns a vertex table from a GraphAr dataset.
 
 The function returns `_graphArVertexIndex` (`BIGINT`) and the vertex properties.
 The internal GraphAr ID is distinct from any application key stored as a property.
-Projection pushdown is supported. The existing constant-VID filter path
-applies to Parquet vertex property groups.
-Arbitrary property predicates and dynamic JOIN filters do not currently use the
-new edge scan planner.
+The shared scanner supports projection and native filter pushdown, including
+applicable runtime JOIN filters. VID predicates restrict physical vertex ranges
+directly; the VID is generated from the physical position without reading a
+property file. Predicate groups are read before output-only groups. Application
+keys are properties, not indexed GraphAr IDs.
 
 #### Examples
 ```sql
@@ -86,15 +87,51 @@ attached GraphAr catalog.
   runtime filter is available; `IN (SELECT ...)` does not guarantee exact VID
   selection at the storage layer.
 - Native pushed-down predicates are evaluated by DuckDB's vectorized filtering
-  machinery. Output-only property groups are opened lazily after a window has
-  surviving rows.
+  machinery. Output-only property data cursors are opened lazily after a window
+  has surviving rows.
 
 Layout selection estimates selectivity from the VID domain, not exact edge
-counts for both orientations. Row order is not part of the SQL result contract;
-use `ORDER BY` when order matters. CSR selection does not imply exact physical
-Parquet row-group pruning: a DuckDB stream may decode intervening rows, while
-Arrow reads a projected table for the physical file. The DuckDB backend still
-submits an internal SQL query per opened file/group.
+counts for both orientations. With `preserve_insertion_order=true`, scan
+batches follow partition, file and physical row order within the chosen layout.
+Use `ORDER BY` for a specified result order across layouts or query plans. The Parquet backend binds and invokes DuckDB's
+registered single-file reader directly in the executing ClientContext, without
+an internal SQL query. Projected columns are matched by name. Physical row
+bounds and intersecting row groups restrict each opened file independently;
+rows within selected groups may still be decoded outside the CSR selection.
+Exact-type scalar predicate statistics may exclude whole physical row groups
+from candidate ranges; floating-point and nested types are not used for this
+pruning. Remaining rows are still evaluated by the regular filters. When
+file-level parallelism is insufficient, all-Parquet tasks can be split at
+boundaries shared by every projected group. This may read output group footers
+before their data is needed. If there are no useful shared boundaries, the
+task remains file-based to avoid duplicate row-group decoding.
+Arrow reads a projected file table but casts only requested windows and compacts
+output-only columns before conversion. The explicit DuckDB CSV compatibility
+path still uses a streaming SQL query with named column projection. Native
+Parquet cursor calls are synchronous; no additional cross-row-group read-ahead
+scheduler is installed.
+
+Unfiltered `COUNT(*)` and queries with no physical projected or predicate
+columns use metadata-only scan tasks, without opening topology or property files.
+This also applies to vertex counts. Full scans generate tasks incrementally;
+selective CSR plans remain batched. Counts are shared within a bound snapshot
+and within attached table metadata. GraphAr files must remain unchanged while
+the snapshot is attached or a prepared statement is in use. Reattach or rebind
+after replacing the files. Exact edge cardinality is available for an empty or single-partition layout,
+or once all counts of a layout have been observed. Otherwise it is unknown. Neither cardinality estimation nor catalog storage
+information forces a full count-file scan. Counts are emitted through the
+metadata-only scan, not folded into a planning-time aggregate: the pinned
+DuckDB aggregate optimizer does not account for multi-column pushed filters
+in that rewrite. Full-scan workers reserve partitions independently and load
+counts outside the dispatcher lock.
+
+DuckDB profiling receives candidate rows and native Parquet row-group metrics,
+plus the selected layout and reader. `row_groups_scanned` counts native reader
+work; `total_row_groups_to_scan` counts selected row groups of opened cursors,
+not all row groups in the dataset. Compare equivalent projections with and
+without predicates to assess pruning. Candidate rows are not decoded rows or
+physical bytes, and Arrow file allocations are not fully represented by DuckDB
+buffer-manager metrics.
 
 #### Examples
 
@@ -202,26 +239,37 @@ two_hop(edge_table_name, catalog='git', vids=[1, 10])
 
 #### Description
 
-Returns the outgoing two-hop **edge neighborhood** of one or more root vertices.
+Returns the two-hop **edge neighborhood** of one or more root vertices.
 The input relationship must have the same source and destination vertex type
-and an `ordered_by_source` adjacency list. The result contains only
+and an ordered adjacency list for the requested direction. The result contains only
 `_graphArSrcIndex` and `_graphArDstIndex`, both `BIGINT`.
 
 The root selector is shared by the hop functions: `vid` is a `BIGINT`, and
-`vids` is a non-empty `LIST(BIGINT)` with no NULL elements. Supply either one;
-if both are non-NULL, `vids` takes precedence. The roots are deduplicated for
-`two_hop` and `read_hop_filtered`.
+`vids` is a `LIST(BIGINT)` with no NULL elements. Supply either one;
+if both are non-NULL, `vids` takes precedence. All three hop functions deduplicate
+roots, and an empty list returns no rows.
+
+`direction` defaults to `out` (`ordered_by_source`); `in` uses
+`ordered_by_dest`. The returned columns always represent the original directed
+edge. `excluded_vids` is an optional `LIST(BIGINT)` without NULL elements.
+Excluded vertices are removed from the root set and cannot be reached or
+expanded in either phase. The mask applies to both endpoints of every
+returned edge.
 
 The traversal has two phases:
 
-1. Return outgoing edges of all roots and collect their distinct destinations.
-2. Exclude the roots from that destination set and return outgoing edges of
-   the remaining vertices.
+1. Return eligible edges incident in the requested direction to all roots and
+   collect their distinct opposite endpoints.
+2. Exclude the roots from that set and expand the remaining vertices in the
+   same direction.
 
 Each expanded vertex is visited once. Self-loops, cycles and parallel edges
 are retained in the returned edge multiset, but do not cause repeated
 expansion of a vertex. The second phase does not expand its destinations again.
-There is no guaranteed row order.
+An out-of-domain VID selected for expansion (a root or first-hop frontier
+vertex) causes an error rather than silently dropping edges. This is not a
+validation of every endpoint in the graph. There is no guaranteed traversal
+row order.
 
 **This is not a table of length-two paths.** Each row is a single stored edge,
 not a `(root, intermediate, target)` triple. Multiple roots share the same
@@ -266,11 +314,10 @@ read_hop(edge_table_name, catalog='git', vid=42)
 
 #### Description
 
-Returns the outgoing two-hop edge neighborhood with the edge properties, using
-the legacy hop reader. It expands the roots and then their discovered
-neighbors; it is not a one-hop-only function and has no hop-depth argument.
-Use `read_edges` with a source VID predicate when only the immediate neighbors
-are required. Use a same-type relationship with `ordered_by_source` adjacency.
+Returns the same two-hop edge neighborhood as `two_hop`, including edge
+properties, using the shared scanner. Use `read_edges` with an endpoint VID
+predicate when only immediate neighbors are required. The direction, mask,
+root selection and ordered-adjacency requirements are the same as for `two_hop`.
 The graph-path form defaults `dst` to `src`. The `vid`/`vids` selector and
 positional EdgeInfo compatibility form are as described above.
 
@@ -301,28 +348,26 @@ read_hop_filtered(edge_table_name, catalog='git', vids=[1, 10],
 #### Description
 
 Returns the same kind of two-hop edge neighborhood as `two_hop`, including
-edge properties. Requires a same-type relationship with `ordered_by_source`
-adjacency. The graph-path form accepts `dst` (default: `src`). The root selector
-is the same as for `two_hop`. The positional EdgeInfo path compatibility
+edge properties. The direction, mask and ordered-adjacency requirements are
+the same as for `two_hop`. The graph-path form accepts `dst` (default: `src`).
+The root selector is the same as for `two_hop`. The positional EdgeInfo path compatibility
 form is also accepted via the table/path overload when `catalog` is omitted;
 there is no separate `edgePath=` overload for `read_hop_filtered`.
 
-`edge_filter` is an optional `VARCHAR` argument (default `NULL`). It contains a
+`edge_filter` is a required non-NULL `VARCHAR` argument. It contains a
 scalar SQL boolean expression over edge columns, bound once during function
 binding. Subqueries, parameter placeholders, aggregate/window expressions and
 correlated references are not supported inside this expression.
 
 The predicate is evaluated on candidate edges of **both** hops. Only
-qualifying first-hop edges contribute destinations to the second frontier;
-roots are excluded from that frontier as in `two_hop`. With a non-NULL
-`edge_filter`, an outer `WHERE` is an ordinary result filter and does not
+qualifying first-hop edges contribute opposite endpoints to the second frontier;
+roots are excluded from that frontier as in `two_hop`.
+An outer `WHERE` is an ordinary result filter and does not
 change which vertices are expanded, independently of optimizer pushdown.
 
-For backward compatibility, omitting `edge_filter` (or setting it to `NULL`)
-retains the legacy behavior: predicates pushed down from `WHERE` become
-traversal predicates. This depends on the optimizer and is not equivalent to
-an explicit traversal predicate in every query plan. Prefer `edge_filter`
-for new queries that need stable traversal semantics.
+Omitting `edge_filter` or setting it to `NULL` is a binding error. Use
+`read_hop` for an unfiltered traversal. Calls relying on legacy optimizer-dependent
+`WHERE` pushdown must move the traversal predicate to `edge_filter`.
 
 #### Examples
 
@@ -332,8 +377,7 @@ for new queries that need stable traversal semantics.
 SELECT *
 FROM read_hop_filtered('data/snap-musae-github/graphar/Git.graph.yaml',
                        src='Person', type='knows', vids=[1, 10],
-                       edge_filter='_graphArSrcIndex NOT IN (100, 200)
-                                    AND _graphArDstIndex NOT IN (100, 200)');
+                       excluded_vids=[100, 200], edge_filter='true');
 
 -- The root's outgoing edges contribute to the frontier but are hidden
 -- from the result by the outer WHERE.
@@ -342,18 +386,15 @@ FROM read_hop_filtered('Person_knows_Person', catalog='git', vid=42,
                        edge_filter='_graphArDstIndex <> 100')
 WHERE _graphArSrcIndex <> 42;
 
--- Legacy optimizer-dependent syntax.
+-- Incoming two-hop neighborhood with vertex exclusions.
 SELECT *
-FROM read_hop_filtered('Person_knows_Person', catalog='git', vid=42)
-WHERE _graphArDstIndex <> 100;
+FROM read_hop('Person_knows_Person', catalog='git', vids=[1, 10],
+              direction='in', excluded_vids=[100, 200]);
 ```
 
-The explicit predicate filters candidate edges, not the initial root set at
-CSR planning time. An excluded root may still have its adjacency ranges
-read. There is currently no dedicated table-valued exclusion or vertex-mask
-argument. Do not encode very large SQL-derived exclusion sets as a generated
-list of literals; use relational filtering and joins when computing paths
-across the whole graph.
+Use `excluded_vids` rather than a generated edge expression when excluding
+vertices. The typed list is materialized during binding; for very large
+SQL-derived exclusion sets, relational filtering and joins remain available.
 
 #### Computing two-edge paths over an induced subgraph
 

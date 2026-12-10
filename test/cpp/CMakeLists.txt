@@ -78,3 +78,6 @@ foreach(kernel_test IN ITEMS adjacency_ranges hop_frontier)
     target_compile_features(graphar_${kernel_test}_test PRIVATE cxx_std_20)
     add_test(NAME graphar_${kernel_test}_test COMMAND graphar_${kernel_test}_test)
 endforeach()
+
+find_package(Threads REQUIRED)
+target_link_libraries(graphar_adjacency_ranges_test PRIVATE Threads::Threads)

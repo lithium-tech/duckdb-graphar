@@ -5,7 +5,10 @@
 
 #include <graphar/graph_info.h>
 
+#include <map>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <variant>
 
@@ -34,14 +37,43 @@ static std::string GetVertexTypeName(TypeInfoPtr& type_info, const std::string& 
         type_info);
 }
 
-class GetCountClass {
+// Counts belong to a read-only GraphAr snapshot, not to a process-wide path cache.
+class GraphArCounts {
 public:
-    static int64_t GetCount(const TypeInfoPtr& type_info, const std::string& graph_prefix);
-    static int64_t GetCount(const std::string& name, const std::string& num_file_path);
+    GraphArCounts(TypeInfoPtr info, std::string prefix) : info(std::move(info)), prefix(std::move(prefix)) {
+        if (!this->prefix.empty() && this->prefix.back() != '/') this->prefix += '/';
+    }
+    int64_t VertexCount();
+    int64_t VertexCount(graphar::AdjListType adjacency);
+    int64_t EdgeCount(graphar::AdjListType adjacency, int64_t chunk);
+    std::optional<int64_t> KnownTotal();
+    std::optional<int64_t> KnownOrSinglePartitionTotal();
 
 private:
-    static std::unordered_map<std::string, int64_t> count_cache;
-    static std::mutex count_cache_mutex;
+    struct CountEntry {
+        std::once_flag once;
+        int64_t value = 0;
+    };
+    struct LayoutCounts {
+        CountEntry vertices;
+        std::unordered_map<int64_t, std::shared_ptr<CountEntry>> edges;
+        int64_t partitions = 0;
+        int64_t loaded = 0;
+        int64_t rows = 0;
+    };
+    TypeInfoPtr info;
+    std::string prefix;
+    std::mutex lock;
+    CountEntry vertices;
+    std::optional<int64_t> total;
+    std::map<graphar::AdjListType, LayoutCounts> layouts;
+};
+
+class GetCountClass {
+public:
+    static int64_t GetCount(const TypeInfoPtr& type_info, const std::string& graph_prefix) {
+        return GraphArCounts(type_info, graph_prefix).VertexCount();
+    }
 };
 
 }  // namespace duckdb

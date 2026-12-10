@@ -151,3 +151,5 @@ jobs:
         if: matrix.os == 'ubuntu-22.04'
         run: |
           make test
+          make test-unit-release
+          ctest --test-dir build/release --output-on-failure -R 'graphar_(adjacency_ranges|hop_frontier)_test'

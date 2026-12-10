@@ -24,6 +24,10 @@ public:
         }
     }
 
+    bool Contains(uint64_t index) const {
+        return bits.empty() ? sparse.contains(index) : (bits[index / 64] & (uint64_t{1} << (index % 64))) != 0;
+    }
+
     void Erase(uint64_t index) {
         if (bits.empty()) {
             sparse.erase(index);
@@ -79,12 +83,59 @@ class ChunkFrontier {
 public:
     explicit ChunkFrontier(uint64_t chunk_size) : chunk_size(chunk_size) {}
 
+    bool Empty() const { return chunks.empty(); }
+
     void Insert(int64_t vid) {
         const auto id = static_cast<uint64_t>(vid);
         const auto chunk = id / chunk_size;
         auto it = chunks.try_emplace(chunk, chunk_size).first;
         it->second.Insert(id % chunk_size);
     }
+
+    bool Contains(int64_t vid) const {
+        const auto id = static_cast<uint64_t>(vid);
+        const auto it = chunks.find(id / chunk_size);
+        return it != chunks.end() && it->second.Contains(id % chunk_size);
+    }
+
+    class Inserter {
+    public:
+        explicit Inserter(ChunkFrontier& frontier) : frontier(frontier) {}
+        void Insert(int64_t vid) {
+            const auto id = static_cast<uint64_t>(vid);
+            const auto chunk = id / frontier.chunk_size;
+            if (!last || chunk != last_chunk) {
+                last = &frontier.chunks.try_emplace(chunk, frontier.chunk_size).first->second;
+                last_chunk = chunk;
+            }
+            last->Insert(id % frontier.chunk_size);
+        }
+    private:
+        ChunkFrontier& frontier;
+        ChunkVertices* last = nullptr;
+        uint64_t last_chunk = 0;
+    };
+
+    class Membership {
+    public:
+        explicit Membership(const ChunkFrontier& frontier) : frontier(frontier) {}
+        bool Contains(int64_t vid) {
+            const auto id = static_cast<uint64_t>(vid);
+            const auto chunk = id / frontier.chunk_size;
+            if (!initialized || chunk != last_chunk) {
+                const auto it = frontier.chunks.find(chunk);
+                last = it == frontier.chunks.end() ? nullptr : &it->second;
+                last_chunk = chunk;
+                initialized = true;
+            }
+            return last && last->Contains(id % frontier.chunk_size);
+        }
+    private:
+        const ChunkFrontier& frontier;
+        const ChunkVertices* last = nullptr;
+        uint64_t last_chunk = 0;
+        bool initialized = false;
+    };
 
     void Merge(ChunkFrontier&& other) {
         chunks.merge(other.chunks);

@@ -21,14 +21,6 @@ public:
     static unique_ptr<FunctionData> Bind(ClientContext& context, TableFunctionBindInput& input,
                                          vector<LogicalType>& return_types, vector<Identifier>& names);
 
-    static BaseReaderPtr GetBaseReader(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate, idx_t ind,
-                                       const std::string& filter_column,
-                                       std::shared_ptr<graphar::SharedChunkCounter> counter = nullptr);
-    static void SetFilter(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate, idx_t ind,
-                          const vector<std::pair<int64_t, int64_t>>& vid_ranges, const std::string& filter_column);
-    static ReaderPtr GetReader(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate,
-                               ReadBaseLocalTableFunctionState& lstate, idx_t ind, const std::string& filter_column);
-
     static unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, const FunctionData* bind_data,
                                                     column_t column_index);
     static unique_ptr<NodeStatistics> Cardinality(ClientContext& context, const FunctionData* bind_data);

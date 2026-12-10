@@ -47,11 +47,13 @@ TableFunction GraphArTableEntry::GetScanFunction(ClientContext& context, unique_
     if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info)) {
         const auto& vertex_info = std::get<std::shared_ptr<graphar::VertexInfo>>(type_info);
         ReadVertices::SetBindData(graph_info, vertex_info, bind_data_);
+        bind_data_->SetCounts(tmp_table_info->GetCounts());
         bind_data = std::move(bind_data_);
         return ReadVertices::GetScanFunction();
     } else {
         const auto& edge_info = std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info);
         ReadEdges::SetBindData(graph_info, edge_info, bind_data_);
+        bind_data_->SetCounts(tmp_table_info->GetCounts());
         bind_data = std::move(bind_data_);
         return ReadEdges::GetScanFunction();
     }
@@ -63,8 +65,12 @@ TableStorageInfo GraphArTableEntry::GetStorageInfo(ClientContext& context) {
         throw InvalidInputException("GraphArTableEntry::GetStorageInfo: table_info is expired");
     }
     auto tmp_table_info = table_info.lock();
-    result.cardinality = GetCountClass::GetCount(tmp_table_info->GetTypeInfo(),
-                                                 tmp_table_info->GetCatalog().GetGraphInfo()->GetPrefix());
+    const auto& counts = tmp_table_info->GetCounts();
+    if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(tmp_table_info->GetTypeInfo())) {
+        result.cardinality = counts->VertexCount();
+    } else if (auto count = counts->KnownOrSinglePartitionTotal()) {
+        result.cardinality = *count;
+    }
     return result;
 }
 

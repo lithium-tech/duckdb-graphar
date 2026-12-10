@@ -20,7 +20,7 @@ TEST_CASE("ReadVertices GetFunction basic test", "[read_vertices]") {
     
     REQUIRE(read_vertices.GetName() == "read_vertices");
     REQUIRE(read_vertices.GetSignature().GetPositionalParameterCount() == 1);
-    CHECK(read_vertices.filter_pushdown == false);
+    CHECK(read_vertices.filter_pushdown == true);
     CHECK(read_vertices.projection_pushdown == true);
 
     REQUIRE(read_vertices.GetSignature().GetParameterIndexByName("type").IsValid());
@@ -50,7 +50,8 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadVertices Bind and Execute 
     REQUIRE(names[1].GetIdentifierName() == "hash_phone_no");
     INFO("Finish bind test");
 
-    TableFunctionInitInput func_init_input(bind_data.get(), vector<column_t>(), {}, nullptr);
+    TestFixture::conn.BeginTransaction();
+    TableFunctionInitInput func_init_input(bind_data.get(), vector<column_t>{0, 1}, {}, nullptr);
 
     unique_ptr<GlobalTableFunctionState> gstate;
     REQUIRE_NOTHROW(gstate = read_vertices.init_global(*TestFixture::conn.context, func_init_input));
@@ -81,6 +82,9 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadVertices Bind and Execute 
     INFO("Checking results");
     REQUIRE(res.size() == 5);
     REQUIRE(res.ColumnCount() == 2);
+    lstate.reset();
+    gstate.reset();
+    TestFixture::conn.Commit();
     INFO("Finish execute test");
 }
 

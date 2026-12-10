@@ -80,6 +80,7 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadEdges Bind and Execute fun
     REQUIRE(names[1].GetIdentifierName() == DST_GID_COLUMN);
     INFO("Finish bind test");
 
+    TestFixture::conn.BeginTransaction();
     TableFunctionInitInput func_init_input(bind_data.get(), vector<column_t>{0, 1}, {}, nullptr);
 
     unique_ptr<GlobalTableFunctionState> gstate;
@@ -111,6 +112,9 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadEdges Bind and Execute fun
     INFO("Checking results");
     REQUIRE(res.size() == 7);
     REQUIRE(res.ColumnCount() == 2);
+    lstate.reset();
+    gstate.reset();
+    TestFixture::conn.Commit();
     INFO("Finish execute test");
 }
 

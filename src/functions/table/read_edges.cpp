@@ -33,7 +33,7 @@ void ReadEdges::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
     if (edge_info->GetSrcChunkSize() <= 0 || edge_info->GetDstChunkSize() <= 0 || edge_info->GetChunkSize() <= 0) {
         throw BinderException("Invalid GraphAr chunk size");
     }
-    ReadBase::SetBindData(graph_info, edge_info, bind_data, GetFunctionName(), 0, 1, {SRC_GID_COLUMN, DST_GID_COLUMN});
+    ReadBase::SetBindData(graph_info, edge_info, bind_data, GetFunctionName(), {SRC_GID_COLUMN, DST_GID_COLUMN});
 }
 //-------------------------------------------------------------------
 // Bind
@@ -84,138 +84,6 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
     return bind_data;
 }
 //-------------------------------------------------------------------
-// GetBaseReader
-//-------------------------------------------------------------------
-BaseReaderPtr ReadEdges::GetBaseReader(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate, idx_t ind,
-                                       const std::string& filter_column,
-                                       std::shared_ptr<graphar::SharedChunkCounter> counter) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetBaseReader");
-    graphar::AdjListType adj_list_type;
-    if (filter_column == "" or filter_column == SRC_GID_COLUMN) {
-        adj_list_type = graphar::AdjListType::ordered_by_source;
-    } else if (filter_column == DST_GID_COLUMN) {
-        adj_list_type = graphar::AdjListType::ordered_by_dest;
-    } else {
-        throw NotImplementedException("Only src and dst filters are supported");
-    }
-    auto edge_info = *std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&gstate.type_info);
-    if (!edge_info) {
-        throw InternalException("Failed to get edge info");
-    }
-    const auto& prefix = gstate.graph_info->GetPrefix();
-    const bool is_parquet = edge_info->GetAdjacentList(adj_list_type)->GetFileType() == graphar::FileType::PARQUET;
-    const bool use_duck = GraphArSettings::use_duck_reader(context, is_parquet);
-    if (ind == 0) {
-        DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetBaseReader: making src and dst reader...");
-        if (use_duck) {
-            DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetBaseReader: making duckdb reader...");
-            return ConvertBaseReader(graphar::AdjListChunkInfoReader::Make(edge_info, adj_list_type, prefix), counter);
-        } else {
-            DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetBaseReader: making arrow reader...");
-            return ConvertBaseReader(graphar::AdjListArrowChunkReader::Make(edge_info, adj_list_type, prefix), counter);
-        }
-    }
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetBaseReader: making property reader...");
-    if (use_duck) {
-        DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetBaseReader: making duckdb reader...");
-        return ConvertBaseReader(
-            graphar::AdjListPropertyChunkInfoReader::Make(edge_info, gstate.pgs[ind - 1], adj_list_type, prefix),
-            counter);
-    } else {
-        DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetBaseReader: making arrow reader...");
-        return ConvertBaseReader(
-            graphar::AdjListPropertyArrowChunkReader::Make(edge_info, gstate.pgs[ind - 1], adj_list_type, prefix),
-            counter);
-    }
-}
-//-------------------------------------------------------------------
-// SetFilter
-//-------------------------------------------------------------------
-void ReadEdges::SetFilter(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate, idx_t ind,
-                          const vector<std::pair<int64_t, int64_t>>& vid_ranges, const std::string& filter_column) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::SetFilter");
-    auto edge_info = *std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&gstate.type_info);
-    if (!edge_info) {
-        throw InternalException("Failed to get edge info");
-    }
-    const int64_t vertex_num = (filter_column == SRC_GID_COLUMN)
-                                   ? GetCountClass::GetCount(gstate.graph_info->GetVertexInfo(edge_info->GetSrcType()),
-                                                             gstate.graph_info->GetPrefix())
-                                   : GetCountClass::GetCount(gstate.graph_info->GetVertexInfo(edge_info->GetDstType()),
-                                                             gstate.graph_info->GetPrefix());
-    const auto& prefix = gstate.graph_info->GetPrefix();
-    for (idx_t r = 0; r < vid_ranges.size(); ++r) {
-        const auto& vid_range = vid_ranges[r];
-        if (vid_range.first < 0 || vid_range.first >= vertex_num || vid_range.second <= 0 ||
-            vid_range.second > vertex_num) {
-            throw BinderException("Invalid filter vertex id range");
-        }
-        FilterByRangeEdge(gstate.base_readers[ind][r], vid_range, filter_column, edge_info, prefix);
-    }
-}
-//-------------------------------------------------------------------
-// GetReader
-//-------------------------------------------------------------------
-ReaderPtr ReadEdges::GetReader(ClientContext& context, ReadBaseGlobalTableFunctionState& gstate,
-                               ReadBaseLocalTableFunctionState& lstate, idx_t ind, const std::string& filter_column) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetReader");
-    graphar::AdjListType adj_list_type;
-    if (filter_column == "" or filter_column == SRC_GID_COLUMN) {
-        adj_list_type = graphar::AdjListType::ordered_by_source;
-    } else if (filter_column == DST_GID_COLUMN) {
-        adj_list_type = graphar::AdjListType::ordered_by_dest;
-    } else {
-        throw NotImplementedException("Only src and dst filters are supported");
-    }
-    auto edge_info = *std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&gstate.type_info);
-    if (!edge_info) {
-        throw InternalException("Failed to get edge info");
-    }
-    const auto& prefix = gstate.graph_info->GetPrefix();
-    const bool is_parquet = edge_info->GetAdjacentList(adj_list_type)->GetFileType() == graphar::FileType::PARQUET;
-    const bool use_duck = GraphArSettings::use_duck_reader(context, is_parquet);
-    if (ind == 0) {
-        DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetReader: making src and dst reader...");
-        if (use_duck) {
-            DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetReader: making duckdb reader...");
-            std::vector<std::shared_ptr<graphar::TSAdjListChunkInfoReader>> base_readers;
-            base_readers.reserve(gstate.base_readers[ind].size());
-            for (const auto& base_reader : gstate.base_readers[ind]) {
-                base_readers.push_back(std::get<std::shared_ptr<graphar::TSAdjListChunkInfoReader>>(base_reader));
-            }
-            return ConvertReader(graphar::DuckAdjListChunkReader::Make(context, lstate.file_reader, edge_info,
-                                                                       adj_list_type, prefix, base_readers));
-        } else {
-            DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetReader: making arrow reader...");
-            std::vector<std::shared_ptr<graphar::TSAdjListArrowChunkReader>> base_readers;
-            base_readers.reserve(gstate.base_readers[ind].size());
-            for (const auto& base_reader : gstate.base_readers[ind]) {
-                base_readers.push_back(std::get<std::shared_ptr<graphar::TSAdjListArrowChunkReader>>(base_reader));
-            }
-            return ConvertReader(graphar::DuckAdjListArrowChunkReader::Make(context, base_readers));
-        }
-    }
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetReader: making property reader...");
-    if (use_duck) {
-        DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetReader: making duckdb reader...");
-        std::vector<std::shared_ptr<graphar::TSAdjListPropertyChunkInfoReader>> base_readers;
-        base_readers.reserve(gstate.base_readers[ind].size());
-        for (const auto& base_reader : gstate.base_readers[ind]) {
-            base_readers.push_back(std::get<std::shared_ptr<graphar::TSAdjListPropertyChunkInfoReader>>(base_reader));
-        }
-        return ConvertReader(graphar::DuckAdjListPropertyChunkReader::Make(
-            context, lstate.file_reader, edge_info, gstate.pgs[ind - 1], adj_list_type, prefix, base_readers));
-    } else {
-        DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::GetReader: making arrow reader...");
-        std::vector<std::shared_ptr<graphar::TSAdjListPropertyArrowChunkReader>> base_readers;
-        base_readers.reserve(gstate.base_readers[ind].size());
-        for (const auto& base_reader : gstate.base_readers[ind]) {
-            base_readers.push_back(std::get<std::shared_ptr<graphar::TSAdjListPropertyArrowChunkReader>>(base_reader));
-        }
-        return ConvertReader(graphar::DuckAdjListPropertyArrowChunkReader::Make(context, base_readers));
-    }
-}
-//-------------------------------------------------------------------
 // GetStatistics
 //-------------------------------------------------------------------
 unique_ptr<BaseStatistics> ReadEdges::GetStatistics(ClientContext& context, const FunctionData* bind_data,
@@ -227,8 +95,9 @@ unique_ptr<BaseStatistics> ReadEdges::GetStatistics(ClientContext& context, cons
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
-    auto count = GetCountClass::GetCount(bd.type_info, bd.GetGraphInfo()->GetPrefix());
-    return make_uniq<NodeStatistics>(count, count);
+    auto count = bd.GetCounts()->KnownOrSinglePartitionTotal();
+    if (!count) return nullptr;
+    return make_uniq<NodeStatistics>(*count, *count);
 }
 //-------------------------------------------------------------------
 // Execution-time scan (also used by attached GraphAr edge tables)
@@ -240,22 +109,22 @@ unique_ptr<GlobalTableFunctionState> ReadEdges::InitScan(ClientContext& context,
     for (const auto& type : bind.flatten_prop_types) types.push_back(GraphArFunctions::graphArT2duckT(type));
     EmitScanEvent(context, bind);
     return make_uniq<graphar_scan::EdgeTableScanGlobal>(context, edge, bind.graph_info->GetPrefix(), types,
-                                                        bind.flatten_prop_names,
+                                                        bind.flatten_prop_names, bind.GetCounts(),
                                                         graphar_scan::BuildEdgeScanSpec(*edge, input));
 }
 
-unique_ptr<LocalTableFunctionState> ReadEdges::InitScanLocal(ExecutionContext&, TableFunctionInitInput&,
+unique_ptr<LocalTableFunctionState> ReadEdges::InitScanLocal(ExecutionContext& context, TableFunctionInitInput&,
                                                              GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::EdgeScanLocal>(global->Cast<graphar_scan::EdgeTableScanGlobal>());
+    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::EdgeTableScanGlobal>());
 }
 
 void ReadEdges::ExecuteScan(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.local_state->Cast<graphar_scan::EdgeScanLocal>().Execute(
+    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(
         context, input.global_state->Cast<graphar_scan::EdgeTableScanGlobal>(), input, output);
 }
 
 OperatorPartitionData ReadEdges::GetScanPartitionData(ClientContext&, TableFunctionGetPartitionInput& input) {
-    return OperatorPartitionData(input.local_state->Cast<graphar_scan::EdgeScanLocal>().TaskId());
+    return OperatorPartitionData(input.local_state->Cast<graphar_scan::GraphScanLocal>().TaskId());
 }
 
 static void InitFunction(TableFunction& read_edges) {
@@ -267,10 +136,8 @@ static void InitFunction(TableFunction& read_edges) {
     read_edges.statistics = ReadEdges::GetStatistics;
     read_edges.cardinality = ReadEdges::Cardinality;
     read_edges.get_partition_data = ReadEdges::GetScanPartitionData;
-    // Do not inherit the catalog's rowid column: GraphAr edge scans expose no row IDs.
-    read_edges.get_virtual_columns = [](ClientContext&, optional_ptr<FunctionData>) -> virtual_column_map_t {
-        return {};
-    };
+    read_edges.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    read_edges.get_virtual_columns = graphar_scan::ScanVirtualColumns;
 }
 //-------------------------------------------------------------------
 // GetFunction

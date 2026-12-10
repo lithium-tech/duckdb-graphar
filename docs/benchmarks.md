@@ -89,5 +89,5 @@ the edge scan; a JOIN alone does not guarantee physical CSR pruning.
 Use the [function reference](functions.md#read_edges) for query examples.
 Measure cold and warm runs separately and distinguish rows returned, bytes
 read, and elapsed time. DuckDB's outer query metrics may not capture all
-work performed by GraphAr/Arrow or internal connections. No new benchmark
+work performed by GraphAr/Arrow or the explicit CSV compatibility connection. No new benchmark
 results are supplied here.

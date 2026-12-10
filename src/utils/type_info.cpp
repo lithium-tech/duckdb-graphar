@@ -1,73 +1,90 @@
 #include "utils/type_info.hpp"
 
+#include <graphar/reader_util.h>
+#include <limits>
+
 namespace duckdb {
+namespace {
+int64_t ReadCount(graphar::Result<graphar::IdType> result) {
+    if (result.has_error()) throw IOException(result.status().message());
+    if (result.value() < 0) throw IOException("Negative GraphAr count");
+    return result.value();
+}
+}  // namespace
 
-std::unordered_map<std::string, int64_t> duckdb::GetCountClass::count_cache;
-std::mutex duckdb::GetCountClass::count_cache_mutex;
-
-int64_t GetCountClass::GetCount(const TypeInfoPtr& type_info, const std::string& graph_prefix) {
-    std::lock_guard<std::mutex> lock(count_cache_mutex);
-    DUCKDB_GRAPHAR_LOG_TRACE("GetCount");
-    auto name = std::visit([&](auto& t) { return GraphArFunctions::GetNameFromInfo(t); }, type_info);
-    // Scope the cache by graph so counts from two graphs sharing type names do not collide.
-    const auto cache_key = graph_prefix + name;
-    if (count_cache.find(cache_key) != count_cache.end()) {
-        return count_cache[cache_key];
-    }
-    return count_cache[cache_key] = std::visit(
-               [&graph_prefix](auto& type_info) {
-                   std::string parsed_prefix;
-                   GAR_ASSIGN_OR_RAISE_ERROR(auto fs, graphar::FileSystemFromUriOrPath(graph_prefix, &parsed_prefix));
-                   if constexpr (std::is_same_v<std::decay_t<decltype(type_info)>,
-                                                std::shared_ptr<graphar::VertexInfo>>) {
-                       GAR_ASSIGN_OR_RAISE_ERROR(auto num_file_path, type_info->GetVerticesNumFilePath());
-                       GAR_ASSIGN_OR_RAISE_ERROR(auto vertex_num, fs->template ReadFileToValue<graphar::IdType>(
-                                                                      parsed_prefix + num_file_path));
-                       return vertex_num;
-                   } else {
-                       for (const auto& adj_list_type : all_adj_list_types) {
-                           if (!type_info->HasAdjacentListType(adj_list_type)) {
-                               continue;
-                           }
-                           GAR_ASSIGN_OR_RAISE_ERROR(auto vertices_num_file_path,
-                                                     type_info->GetVerticesNumFilePath(adj_list_type));
-
-                           GAR_ASSIGN_OR_RAISE_ERROR(auto vertex_num, fs->template ReadFileToValue<graphar::IdType>(
-                                                                          parsed_prefix + vertices_num_file_path));
-                           const auto vertex_chunk_size = (adj_list_type == graphar::AdjListType::ordered_by_source ||
-                                                           adj_list_type == graphar::AdjListType::unordered_by_source)
-                                                              ? type_info->GetSrcChunkSize()
-                                                              : type_info->GetDstChunkSize();
-                           const auto vertex_chunk_count = (vertex_num + vertex_chunk_size - 1) / vertex_chunk_size;
-                           int64_t edge_num = 0;
-                           for (int64_t i = 0; i < vertex_chunk_count; ++i) {
-                               GAR_ASSIGN_OR_RAISE_ERROR(auto chunk_path,
-                                                         type_info->GetEdgesNumFilePath(i, adj_list_type));
-                               GAR_ASSIGN_OR_RAISE_ERROR(
-                                   auto chunk_edge_num,
-                                   fs->template ReadFileToValue<graphar::IdType>(parsed_prefix + chunk_path));
-                               edge_num += chunk_edge_num;
-                           }
-                           return edge_num;
-                       }
-                       throw std::runtime_error("No adj list type found");
-                   }
-               },
-               type_info);
+int64_t GraphArCounts::VertexCount() {
+    std::call_once(vertices.once, [&] {
+        const auto count = ReadCount(graphar::util::GetVertexNum(prefix, std::get<std::shared_ptr<graphar::VertexInfo>>(info)));
+        std::lock_guard<std::mutex> guard(lock);
+        vertices.value = count;
+        total = count;
+    });
+    return vertices.value;
 }
 
-int64_t GetCountClass::GetCount(const std::string& name, const std::string& num_file_path) {
-    std::lock_guard<std::mutex> lock(count_cache_mutex);
-    DUCKDB_GRAPHAR_LOG_TRACE("GetCountByPrefix");
-    if (count_cache.find(name) != count_cache.end()) {
-        return count_cache[name];
+int64_t GraphArCounts::VertexCount(graphar::AdjListType adjacency) {
+    LayoutCounts* layout;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        layout = &layouts[adjacency];
     }
-    // GAR_ASSIGN_OR_RAISE_ERROR(auto num_file_path, type_info->GetVerticesNumFilePath());
-    // num_file_path = graph_prefix + "vertex_count";
-    GAR_ASSIGN_OR_RAISE_ERROR(auto fs, graphar::FileSystemFromUriOrPath(num_file_path));
-    GAR_ASSIGN_OR_RAISE_ERROR(auto vertex_num, fs->template ReadFileToValue<graphar::IdType>(num_file_path));
+    std::call_once(layout->vertices.once, [&] {
+        const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(info);
+        const auto size = adjacency == graphar::AdjListType::ordered_by_source ||
+                                  adjacency == graphar::AdjListType::unordered_by_source
+                              ? edge->GetSrcChunkSize() : edge->GetDstChunkSize();
+        if (size <= 0) throw IOException("Invalid GraphAr chunk size");
+        const auto count = ReadCount(graphar::util::GetVertexNum(prefix, edge, adjacency));
+        std::lock_guard<std::mutex> guard(lock);
+        layout->vertices.value = count;
+        layout->partitions = count / size + (count % size != 0);
+        if (!layout->partitions) total = 0;
+    });
+    return layout->vertices.value;
+}
 
-    return count_cache[name] = vertex_num;
+int64_t GraphArCounts::EdgeCount(graphar::AdjListType adjacency, int64_t chunk) {
+    VertexCount(adjacency);
+    LayoutCounts* layout;
+    std::shared_ptr<CountEntry> entry;
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        layout = &layouts.at(adjacency);
+        auto it = layout->edges.find(chunk);
+        if (it == layout->edges.end()) it = layout->edges.emplace(chunk, std::make_shared<CountEntry>()).first;
+        entry = it->second;
+    }
+    std::call_once(entry->once, [&] {
+        const auto count = ReadCount(graphar::util::GetEdgeNum(prefix, std::get<std::shared_ptr<graphar::EdgeInfo>>(info), adjacency, chunk));
+        std::lock_guard<std::mutex> guard(lock);
+        if (count > std::numeric_limits<int64_t>::max() - layout->rows) throw IOException("GraphAr edge count exceeds BIGINT");
+        entry->value = count;
+        layout->rows += count;
+        if (++layout->loaded == layout->partitions) total = layout->rows;
+    });
+    return entry->value;
+}
+
+std::optional<int64_t> GraphArCounts::KnownTotal() {
+    std::lock_guard<std::mutex> guard(lock);
+    return total;
+}
+
+std::optional<int64_t> GraphArCounts::KnownOrSinglePartitionTotal() {
+    if (auto count = KnownTotal()) return count;
+    const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(info);
+    // One partition gives an exact cardinality with at most two count-file reads.
+    for (auto adjacency : all_adj_list_types) {
+        if (!edge->HasAdjacentListType(adjacency)) continue;
+        const auto count = VertexCount(adjacency);
+        const auto size = adjacency == graphar::AdjListType::ordered_by_source ||
+                                  adjacency == graphar::AdjListType::unordered_by_source
+                              ? edge->GetSrcChunkSize() : edge->GetDstChunkSize();
+        if (count == 0) return 0;
+        if (count <= size) return EdgeCount(adjacency, 0);
+        break;
+    }
+    return KnownTotal();
 }
 
 }  // namespace duckdb

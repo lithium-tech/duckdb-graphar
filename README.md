@@ -102,8 +102,9 @@ It can select source- or destination-aligned layouts when available.
 Use `read_edges` for ordinary edge queries (including one-hop neighbors),
 `two_hop` for topology-only two-hop neighborhoods, and `read_hop_filtered`
 with `edge_filter` for traversal predicates. The latter two return edge
-neighborhoods, not individual two-edge paths per root. `read_hop` retains its
-legacy two-hop reader with properties and post-traversal filtering.
+neighborhoods, not individual two-edge paths per root. `read_hop` uses the same
+scanner with properties. All hop functions accept `direction` and `excluded_vids`;
+`read_hop_filtered` requires an explicit traversal predicate.
 
 See [the function reference](docs/functions.md#read_edges) for details and
 limitations, including SQL examples for batched joins and vertex exclusion.
@@ -118,11 +119,11 @@ SET graphar_internal_reader_type = 'auto'; -- default
 
 `auto` uses DuckDB for Parquet and GraphAr/Arrow for other data formats;
 `arrow` selects GraphAr/Arrow; `duckdb` requires Parquet, except for the
-explicit CSV topology path in `two_hop`. The shared scanner used by
-`read_edges`, `two_hop`, and `read_hop_filtered` selects the backend per
-projected physical group. Metadata and CSR offsets still use GraphAr.
-The legacy `read_vertices` and `read_hop` scan paths have not been migrated
-to the shared edge scanner. For remote graphs, configure both clients as
+explicit CSV topology path in `two_hop`. The shared scanner used by vertex, edge and hop functions selects the backend
+per projected physical group. Parquet is read through DuckDB's registered single-file
+reader in the executing query context, with physical row and row-group filters.
+Metadata and CSR offsets still use GraphAr.
+For remote graphs, configure both clients as
 required by the [S3 guide](docs/s3.md).
 
 ## S3
