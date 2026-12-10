@@ -45,7 +45,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
     const auto path = folder + "/hop_chunks.graph.yaml";
     (void)ExtensionHelper::LoadExtension(this->db, "duckdb_graphar");
     auto setup = this->conn.Query(
-        "CREATE TABLE reference_edges(src BIGINT, dst BIGINT, weight BIGINT, "
+        "CREATE TEMP TABLE reference_edges(src BIGINT, dst BIGINT, weight BIGINT, "
         "rank_value BIGINT, label VARCHAR);");
     REQUIRE_FALSE(setup->HasError());
     setup = this->conn.Query("INSERT INTO reference_edges VALUES " + values);
@@ -53,7 +53,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
 
     setup = this->conn.Query("ATTACH '" + path + "' AS edge_scan_graph (TYPE duckdb_graphar)");
     REQUIRE_FALSE(setup->HasError());
-    setup = this->conn.Query("CREATE TABLE selected_vids AS SELECT unnest([0::BIGINT,4,5,4,NULL]) AS vid");
+    setup = this->conn.Query("CREATE TEMP TABLE selected_vids AS SELECT unnest([0::BIGINT,4,5,4,NULL]) AS vid");
     setup->ThrowIfError();
     const std::string edge_table = "edge_scan_graph.main.Person_knows_Person";
     auto check_edges = [&](const std::string& actual, const std::string& expected) {
