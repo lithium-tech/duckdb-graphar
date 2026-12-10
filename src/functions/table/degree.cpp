@@ -1,36 +1,111 @@
 #include "functions/table/degree.hpp"
 
+#include "readers/offset_reader.hpp"
+#include "readers/scan_spec.hpp"
 #include "utils/benchmark.hpp"
-#include "utils/func.hpp"
-#include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 #include "utils/type_info.hpp"
-#include "utils/vid_filter.hpp"
 
 #include <duckdb/common/named_parameter_map.hpp>
 #include <duckdb/common/vector/flat_vector.hpp>
 #include <duckdb/execution/expression_executor.hpp>
-#include <duckdb/function/table_function.hpp>
-#include <duckdb/planner/expression/bound_comparison_expression.hpp>
-#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
-#include <duckdb/planner/expression/bound_constant_expression.hpp>
-#include <duckdb/planner/expression/bound_function_expression.hpp>
-#include <duckdb/planner/expression/bound_operator_expression.hpp>
+#include <duckdb/storage/statistics/node_statistics.hpp>
 
-#include <graphar/api/high_level_reader.h>
-#include <graphar/graph_info.h>
+#include <optional>
 
-#include <algorithm>
-#include <set>
+#include <numeric>
 
 namespace duckdb {
+namespace {
 
-//-------------------------------------------------------------------
-// Bind
-//-------------------------------------------------------------------
+struct DegreeBindData final : TableFunctionData {
+    std::shared_ptr<graphar::GraphInfo> graph_info;
+    std::shared_ptr<graphar::EdgeInfo> edge_info;
+    int64_t vertex_count = 0;
+    bool has_src = false;
+    bool has_dst = false;
+
+    unique_ptr<FunctionData> Copy() const override { return make_uniq<DegreeBindData>(*this); }
+    bool Equals(const FunctionData& other_p) const override {
+        const auto& other = other_p.Cast<DegreeBindData>();
+        return graph_info == other.graph_info && edge_info == other.edge_info;
+    }
+};
+
+struct DegreeScanState final : GlobalTableFunctionState {
+    graphar_scan::VidRanges domain;
+    size_t range_index = 0;
+    int64_t position = 0;
+    vector<column_t> columns;
+    vector<idx_t> output_mapping;
+    idx_t predicate_count = 0;
+    std::optional<idx_t> vid_index;
+    std::unique_ptr<OffsetReader> readers[2];
+    vector<std::pair<idx_t, unique_ptr<TableFilterState>>> vid_filters;
+    vector<std::pair<idx_t, unique_ptr<TableFilterState>>> filters;
+    unique_ptr<Expression> predicate;
+    unique_ptr<ExpressionExecutor> executor;
+    SelectionVector predicate_selection;
+    DataChunk scan;
+};
+
+void ReadDegrees(OffsetReader& reader, int64_t start, idx_t count, int64_t* output) {
+    while (count) {
+        reader.OpenTable(start);
+        const auto local = start % reader.vertex_chunk_size;
+        const auto size = std::min<idx_t>(count, reader.vertex_chunk_size - local);
+        reader.ReadDegreesInCurrentTable(local, size, output);
+        start += size;
+        output += size;
+        count -= size;
+    }
+}
+
+void ReadColumn(DegreeScanState& state, idx_t index, idx_t count) {
+    const auto column = state.columns[index];
+    auto& target = state.scan.data[index];
+    if (column == 0) return;
+    if (column == COLUMN_IDENTIFIER_EMPTY) {
+        target.Reference(Value::BOOLEAN(false), count_t(count));
+        return;
+    }
+    auto& reader = state.readers[column - 1];
+    if (!reader) {
+        target.Reference(Value(LogicalType::BIGINT), count_t(count));
+        return;
+    }
+    UnifiedVectorFormat vids;
+    state.scan.data[*state.vid_index].ToUnifiedFormat(vids);
+    const auto* values = UnifiedVectorFormat::GetData<int64_t>(vids);
+    auto* out = FlatVector::GetDataMutable<int64_t>(target);
+    for (idx_t pos = 0; pos < count;) {
+        const auto start = values[vids.sel->get_index(pos)];
+        idx_t end = pos + 1;
+        while (end < count && values[vids.sel->get_index(end)] == start + static_cast<int64_t>(end - pos)) ++end;
+        ReadDegrees(*reader, start, end - pos, out + pos);
+        pos = end;
+    }
+}
+
+void ApplyFilters(DegreeScanState& state,
+                  const vector<std::pair<idx_t, unique_ptr<TableFilterState>>>& filters,
+                  SelectionVector& selection, idx_t count, idx_t& selected) {
+    for (const auto& filter : filters) {
+        if (!selected) break;
+        ColumnSegment::FilterSelection(selection, state.scan.data[filter.first], *filter.second, count, selected);
+    }
+}
+
+unique_ptr<NodeStatistics> DegreeCardinality(ClientContext&, const FunctionData* bind_data) {
+    const auto count = bind_data->Cast<DegreeBindData>().vertex_count;
+    return make_uniq<NodeStatistics>(count, count);
+}
+
+}  // namespace
+
 unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindInput& input,
                                       vector<LogicalType>& return_types, vector<Identifier>& names) {
-    bool time_logging = GraphArSettings::is_time_logging(context);
+    const bool time_logging = GraphArSettings::is_time_logging(context);
 
     ScopedTimer t("Bind");
 
@@ -42,7 +117,6 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
     const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
 
     auto bind_data = make_uniq<DegreeBindData>();
-    bind_data->file_path = file_path;
 
     auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
     if (maybe_graph_info.has_error()) {
@@ -64,7 +138,7 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
     if (!src_vertex_info) {
         throw BinderException("Source vertex type not found");
     }
-    bind_data->vertex_count = GetCountClass::GetCount(src_vertex_info, prefix);
+    bind_data->vertex_count = GraphArCounts(src_vertex_info, prefix).VertexCount();
 
     return_types.push_back(LogicalType::BIGINT);
     names.push_back(Identifier(GID_COLUMN_INTERNAL));
@@ -73,7 +147,7 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
     return_types.push_back(LogicalType::BIGINT);
     names.push_back("in_degree");
 
-    usage_analytics::EmitGraphOperationEvent(context, "degree", bind_data->file_path);
+    usage_analytics::EmitGraphOperationEvent(context, "degree", file_path);
 
     DUCKDB_GRAPHAR_LOG_DEBUG("Degree::Bind finish");
     if (time_logging) {
@@ -82,312 +156,125 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
 
     return bind_data;
 }
-//-------------------------------------------------------------------
-// GetOffsetColumn
-//-------------------------------------------------------------------
-std::shared_ptr<arrow::ChunkedArray> Degree::GetOffsetColumn(DegreeGlobalState& state,
-                                                             graphar::AdjListType adj_list_type, graphar::IdType vid) {
-    graphar::IdType chunk_size;
-    if (adj_list_type == graphar::AdjListType::ordered_by_source) {
-        chunk_size = state.edge_info->GetSrcChunkSize();
-    } else {
-        chunk_size = state.edge_info->GetDstChunkSize();
-    }
-    graphar::IdType chunk_index = vid / chunk_size;
 
-    DegreeOffsetCache& cache =
-        (adj_list_type == graphar::AdjListType::ordered_by_source) ? state.src_cache : state.dst_cache;
-    if (cache.chunk_index == chunk_index && cache.column) {
-        return cache.column;
+unique_ptr<GlobalTableFunctionState> Degree::InitGlobal(ClientContext& context, TableFunctionInitInput& input) {
+    const auto& bind = input.bind_data->Cast<DegreeBindData>();
+    auto spec = graphar_scan::BuildScanSpec(input, 1);
+    auto state = make_uniq<DegreeScanState>();
+    state->domain = std::move(spec.domains[0]);
+    state->domain.Intersect(graphar_scan::VidRanges({{0, bind.vertex_count}}));
+    if (state->domain.Empty()) return state;
+    state->position = state->domain.Ranges().front().first;
+    state->columns = std::move(spec.predicate_columns);
+    state->predicate_count = state->columns.size();
+    for (auto col : spec.output_columns) {
+        state->output_mapping.push_back(graphar_scan::AddColumn(state->columns, col));
     }
-
-    auto offset_file_result = state.edge_info->GetAdjListOffsetFilePath(chunk_index, adj_list_type);
-    if (offset_file_result.has_error()) {
-        throw IOException("Failed to get adj list offset file path for chunk %lld: %s", (long long)chunk_index,
-                          offset_file_result.error().message());
+    for (auto col : state->columns) {
+        if (col == 1 && bind.has_src) {
+            state->readers[0] = std::make_unique<OffsetReader>(bind.edge_info, bind.graph_info->GetPrefix(),
+                                                               graphar::AdjListType::ordered_by_source);
+        } else if (col == 2 && bind.has_dst) {
+            state->readers[1] = std::make_unique<OffsetReader>(bind.edge_info, bind.graph_info->GetPrefix(),
+                                                               graphar::AdjListType::ordered_by_dest);
+        }
     }
-    auto offset_file_path = offset_file_result.value();
-
-    std::string out_prefix;
-    auto fs_result = graphar::FileSystemFromUriOrPath(state.prefix, &out_prefix);
-    if (fs_result.has_error()) {
-        throw IOException("Failed to open file system for prefix %s: %s", state.prefix, fs_result.error().message());
+    if (state->readers[0] || state->readers[1] ||
+        std::find(state->columns.begin(), state->columns.end(), 0) != state->columns.end()) {
+        state->vid_index = graphar_scan::AddColumn(state->columns, 0);
     }
-    auto fs = fs_result.value();
-
-    auto adjacent_list = state.edge_info->GetAdjacentList(adj_list_type);
-    auto file_type = adjacent_list->GetFileType();
-    std::string path = out_prefix + offset_file_path;
-    DUCKDB_GRAPHAR_LOG_DEBUG("Opening offset file: " + path);
-    auto table_result = fs->ReadFileToTable(path, file_type);
-    if (table_result.has_error()) {
-        throw IOException("Failed to read offset file %s: %s", path, table_result.error().message());
+    vector<LogicalType> types;
+    for (auto col : state->columns) {
+        types.push_back(col == COLUMN_IDENTIFIER_EMPTY ? LogicalType::BOOLEAN : LogicalType::BIGINT);
     }
-    auto table = table_result.value();
-
-    cache.chunk_index = chunk_index;
-    cache.column = table->column(0);
-    return cache.column;
+    state->scan.Initialize(context, types);
+    for (const auto& filter : spec.native_filters) {
+        auto& filters = state->columns[filter.column] == 0 ? state->vid_filters : state->filters;
+        filters.emplace_back(filter.column, TableFilterState::Initialize(context, *filter.filter));
+    }
+    state->predicate = std::move(spec.multi_filter);
+    if (state->predicate) {
+        state->executor = make_uniq<ExpressionExecutor>(context, *state->predicate);
+        state->predicate_selection.Initialize(STANDARD_VECTOR_SIZE);
+    }
+    return state;
 }
-//-------------------------------------------------------------------
-// DiffOffsets
-//-------------------------------------------------------------------
-std::vector<int64_t> Degree::DiffOffsets(const std::shared_ptr<arrow::ChunkedArray>& column, int64_t local_start,
-                                         int64_t local_end) {
-    std::vector<int64_t> result;
-    result.reserve(local_end - local_start);
 
-    // Slice includes one extra offset element (offset[local_end]) so that the
-    // degree of the last vertex in the slice can be computed.
-    auto slice = column->Slice(local_start, (local_end - local_start) + 1);
-
-    // The offset column is a CSR cumulative-count array. Degree of vertex i is
-    // offset[i+1] - offset[i]. `prev` must be carried across arrow-chunk
-    // boundaries within a single column so that the value at a boundary is not
-    // dropped and the diff remains cumulative-global correct.
-    int64_t prev = 0;
-    bool have_prev = false;
-    for (const auto& chunk : slice->chunks()) {
-        auto arr = std::static_pointer_cast<arrow::Int64Array>(chunk);
-        const auto* raw = arr->raw_values();
-        for (int64_t i = 0; i < arr->length(); ++i) {
-            if (have_prev) {
-                result.push_back(raw[i] - prev);
-            }
-            prev = raw[i];
-            have_prev = true;
-        }
-    }
-    return result;
-}
-//-------------------------------------------------------------------
-// ReadDegrees
-//-------------------------------------------------------------------
-std::vector<int64_t> Degree::ReadDegrees(DegreeGlobalState& state, graphar::AdjListType adj_list_type,
-                                         graphar::IdType start, graphar::IdType end) {
-    if (start >= end) {
-        return {};
-    }
-    graphar::IdType chunk_size;
-    if (adj_list_type == graphar::AdjListType::ordered_by_source) {
-        chunk_size = state.edge_info->GetSrcChunkSize();
-    } else {
-        chunk_size = state.edge_info->GetDstChunkSize();
-    }
-
-    std::vector<int64_t> result;
-    result.reserve(end - start);
-
-    graphar::IdType first_chunk = start / chunk_size;
-    graphar::IdType last_chunk = (end - 1) / chunk_size;
-    for (graphar::IdType c = first_chunk; c <= last_chunk; ++c) {
-        auto column = GetOffsetColumn(state, adj_list_type, c * chunk_size);
-        graphar::IdType local_start = start - c * chunk_size;
-        if (local_start < 0) {
-            local_start = 0;
-        }
-        graphar::IdType local_end = end - c * chunk_size;
-        if (local_end > chunk_size) {
-            local_end = chunk_size;
-        }
-        if (local_end <= local_start) {
-            continue;
-        }
-        auto degrees = DiffOffsets(column, local_start, local_end);
-        result.insert(result.end(), degrees.begin(), degrees.end());
-    }
-    return result;
-}
-//-------------------------------------------------------------------
-// State Init
-//-------------------------------------------------------------------
-unique_ptr<GlobalTableFunctionState> DegreeGlobalTableFunctionState::Init(ClientContext& context,
-                                                                          TableFunctionInitInput& input) {
-    auto& bind_data = input.bind_data->Cast<DegreeBindData>();
-
-    auto gstate = DegreeGlobalState();
-    gstate.edge_info = bind_data.edge_info;
-    gstate.prefix = bind_data.graph_info->GetPrefix();
-    gstate.vertex_count = bind_data.vertex_count;
-    gstate.has_src = bind_data.has_src;
-    gstate.has_dst = bind_data.has_dst;
-
-    // Build projection: output column i maps to logical column projection[i].
-    if (input.column_ids.empty() || (input.column_ids.size() == 1 && input.column_ids[0] == COLUMN_IDENTIFIER_ROW_ID)) {
-        gstate.projection.push_back(0);
-    } else {
-        for (const auto& col : input.column_ids) {
-            gstate.projection.push_back(col);
-        }
-    }
-
-    for (const auto& proj : gstate.projection) {
-        if (proj == 1) {
-            gstate.read_src = gstate.has_src;
-        } else if (proj == 2) {
-            gstate.read_dst = gstate.has_dst;
-        }
-    }
-
-    if (bind_data.vid_ranges.empty()) {
-        if (bind_data.filter_pushed) {
-            gstate.ranges.push_back({0, 0});
-        } else {
-            gstate.ranges.push_back({0, bind_data.vertex_count});
-        }
-    } else {
-        for (const auto& r : bind_data.vid_ranges) {
-            if (r.first >= 0 && r.first < bind_data.vertex_count) {
-                gstate.ranges.push_back(r);
-            }
-        }
-        if (gstate.ranges.empty()) {
-            gstate.ranges.push_back({0, 0});
-        }
-    }
-    gstate.iter = gstate.ranges.front().first;
-
-    auto state = make_uniq<DegreeGlobalTableFunctionState>();
-    state->state = std::move(gstate);
-    return std::move(state);
-}
-//-------------------------------------------------------------------
-// Execute
-//-------------------------------------------------------------------
 void Degree::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    bool time_logging = GraphArSettings::is_time_logging(context);
-
-    ScopedTimer t("Execute");
-
-    DUCKDB_GRAPHAR_LOG_TRACE("Degree::Execute");
-
-    DegreeGlobalState& gstate = input.global_state->Cast<DegreeGlobalTableFunctionState>().GetState();
-
-    // Projection indices within output (or -1 if a logical column is absent).
-    int64_t proj_vid = -1, proj_out = -1, proj_in = -1;
-    for (idx_t i = 0; i < gstate.projection.size(); ++i) {
-        if (gstate.projection[i] == 0) {
-            proj_vid = i;
-        } else if (gstate.projection[i] == 1) {
-            proj_out = i;
-        } else if (gstate.projection[i] == 2) {
-            proj_in = i;
-        }
-    }
-
-    // Flat-vector write targets. A column whose adj-list type is unavailable is
-    // present but all-NULL; we keep a null flag for that case instead of a data
-    // pointer.
-    int64_t *data_vid = nullptr, *data_out = nullptr, *data_in = nullptr;
-    if (proj_vid >= 0) {
-        data_vid = FlatVector::GetDataMutable<int64_t>(output.data[proj_vid]);
-    }
-    if (proj_out >= 0 && gstate.read_src) {
-        data_out = FlatVector::GetDataMutable<int64_t>(output.data[proj_out]);
-    }
-    if (proj_in >= 0 && gstate.read_dst) {
-        data_in = FlatVector::GetDataMutable<int64_t>(output.data[proj_in]);
-    }
-
-    idx_t written = 0;
-    while (written < STANDARD_VECTOR_SIZE) {
-        if (gstate.cur_range >= gstate.ranges.size()) {
-            break;
-        }
-        const auto& range = gstate.ranges[gstate.cur_range];
-        if (gstate.iter >= range.second) {
-            gstate.cur_range++;
-            if (gstate.cur_range < gstate.ranges.size()) {
-                gstate.iter = gstate.ranges[gstate.cur_range].first;
+    const bool time_logging = GraphArSettings::is_time_logging(context);
+    ScopedTimer timer("Execute");
+    auto& state = input.global_state->Cast<DegreeScanState>();
+    const auto& ranges = state.domain.Ranges();
+    while (state.range_index < ranges.size()) {
+        context.InterruptCheck();
+        state.scan.Reset();
+        idx_t count = 0;
+        while (count < STANDARD_VECTOR_SIZE && state.range_index < ranges.size()) {
+            const auto& range = ranges[state.range_index];
+            const auto start = state.position;
+            const auto size = std::min<idx_t>(STANDARD_VECTOR_SIZE - count, range.second - start);
+            if (state.vid_index) {
+                auto* values = FlatVector::GetDataMutable<int64_t>(state.scan.data[*state.vid_index]) + count;
+                std::iota(values, values + size, start);
             }
-            continue;
-        }
-        idx_t n = std::min((idx_t)(STANDARD_VECTOR_SIZE - written), (idx_t)(range.second - gstate.iter));
-
-        std::vector<int64_t> out_degs;
-        std::vector<int64_t> in_degs;
-        if (gstate.read_src) {
-            out_degs = ReadDegrees(gstate, graphar::AdjListType::ordered_by_source, gstate.iter, gstate.iter + n);
-        }
-        if (gstate.read_dst) {
-            in_degs = ReadDegrees(gstate, graphar::AdjListType::ordered_by_dest, gstate.iter, gstate.iter + n);
-        }
-
-        for (idx_t i = 0; i < n; ++i) {
-            const idx_t row = written + i;
-            if (data_vid) {
-                data_vid[row] = static_cast<int64_t>(gstate.iter + i);
-            }
-            if (data_out) {
-                data_out[row] = out_degs[i];
-            } else if (proj_out >= 0) {
-                FlatVector::SetNull(output.data[proj_out], row, true);
-            }
-            if (data_in) {
-                data_in[row] = in_degs[i];
-            } else if (proj_in >= 0) {
-                FlatVector::SetNull(output.data[proj_in], row, true);
+            count += size;
+            state.position += size;
+            if (state.position == range.second && ++state.range_index < ranges.size()) {
+                state.position = ranges[state.range_index].first;
             }
         }
-
-        written += n;
-        gstate.iter += n;
-    }
-
-    output.SetChildCardinality(written);
-    gstate.chunk_count++;
-
-    DUCKDB_GRAPHAR_LOG_DEBUG("Degree::Execute wrote " + std::to_string(written) + " rows");
-    if (time_logging) {
-        t.print();
-    }
-}
-//-------------------------------------------------------------------
-// PushdownComplexFilter
-//-------------------------------------------------------------------
-void Degree::PushdownComplexFilter(ClientContext& context, LogicalGet& get, FunctionData* bind_data,
-                                   vector<unique_ptr<Expression>>& filters) {
-    DUCKDB_GRAPHAR_LOG_TRACE("Degree::PushdownComplexFilter");
-    if (!bind_data) {
-        throw InternalException("Bind data is nullptr");
-    }
-    auto degree_bind_data = dynamic_cast<DegreeBindData*>(bind_data);
-    if (!degree_bind_data) {
-        throw InternalException("Degree bind data cast failed");
-    }
-    if (!degree_bind_data->vid_ranges.empty()) {
+        state.scan.SetChildCardinality(count);
+        idx_t selected = count;
+        SelectionVector vid_selection;
+        ApplyFilters(state, state.vid_filters, vid_selection, count, selected);
+        if (!selected) continue;
+        if (selected != count) {
+            state.scan.data[*state.vid_index].Slice(vid_selection, selected);
+            count = selected;
+            state.scan.SetChildCardinality(count);
+        }
+        for (idx_t i = 0; i < state.predicate_count; ++i) ReadColumn(state, i, count);
+        SelectionVector selection;
+        ApplyFilters(state, state.filters, selection, count, selected);
+        const SelectionVector* result = &selection;
+        if (selected && state.executor) {
+            selected = state.executor->SelectExpression(state.scan, state.predicate_selection,
+                                                        selected == count ? nullptr : &selection, selected);
+            result = &state.predicate_selection;
+        }
+        if (!selected) continue;
+        if (selected != count) {
+            for (idx_t i = 0; i < state.predicate_count; ++i) state.scan.data[i].Slice(*result, selected);
+            if (state.vid_index && *state.vid_index >= state.predicate_count) {
+                state.scan.data[*state.vid_index].Slice(*result, selected);
+            }
+            state.scan.SetChildCardinality(selected);
+        }
+        for (idx_t i = state.predicate_count; i < state.columns.size(); ++i) ReadColumn(state, i, selected);
+        for (idx_t i = 0; i < state.output_mapping.size(); ++i) {
+            output.data[i].Reference(state.scan.data[state.output_mapping[i]]);
+        }
+        output.SetChildCardinality(selected);
+        if (time_logging) timer.print();
         return;
     }
-
-    auto validate = [](const std::string& col, const Value& val) -> bool { return col == GID_COLUMN_INTERNAL; };
-
-    auto pushdown = ExtractVidFilterPushdown(context, filters, validate);
-    if (pushdown.consumed) {
-        degree_bind_data->filter_pushed = true;
-        for (const auto& vid : pushdown.vids) {
-            if (0 <= vid && vid < degree_bind_data->vertex_count) {
-                degree_bind_data->vid_ranges.push_back({vid, vid + 1});
-            }
-        }
-    }
+    output.SetChildCardinality(0);
+    if (time_logging) timer.print();
 }
-//-------------------------------------------------------------------
-// GetFunction
-//-------------------------------------------------------------------
+
 TableFunction Degree::GetFunction() {
-    TableFunction degree(Identifier("degree"), {LogicalType::VARCHAR}, Execute, Bind);
-    degree.init_global = DegreeGlobalTableFunctionState::Init;
-
-    degree.filter_pushdown = false;
+    TableFunction degree(Identifier("degree"), {LogicalType::VARCHAR}, Execute, Bind, InitGlobal);
+    degree.cardinality = DegreeCardinality;
+    degree.filter_pushdown = true;
+    degree.filter_prune = true;
     degree.projection_pushdown = true;
-    degree.pushdown_complex_filter = Degree::PushdownComplexFilter;
-
+    degree.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     degree.GetSignature().AddKeywordOnly("src", LogicalType::VARCHAR);
     degree.GetSignature().AddKeywordOnly("dst", LogicalType::VARCHAR);
     degree.GetSignature().AddKeywordOnly("type", LogicalType::VARCHAR);
-
     return degree;
 }
 
 void Degree::Register(ExtensionLoader& loader) { loader.RegisterFunction(GetFunction()); }
+
 }  // namespace duckdb

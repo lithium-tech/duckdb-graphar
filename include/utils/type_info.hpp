@@ -21,22 +21,6 @@ static const graphar::PropertyGroupVector& GetPropertyGroups(TypeInfoPtr& type_i
                       type_info);
 }
 
-static std::string GetVertexTypeName(TypeInfoPtr& type_info, const std::string& column_name) {
-    return std::visit(
-        [&](auto& t) {
-            if constexpr (requires { t->GetSrcType(); }) {
-                if (column_name == SRC_GID_COLUMN) {
-                    return t->GetSrcType();
-                } else {
-                    return t->GetDstType();
-                }
-            } else {
-                return t->GetType();
-            }
-        },
-        type_info);
-}
-
 // Counts belong to a read-only GraphAr snapshot, not to a process-wide path cache.
 class GraphArCounts {
 public:
@@ -67,13 +51,6 @@ private:
     CountEntry vertices;
     std::optional<int64_t> total;
     std::map<graphar::AdjListType, LayoutCounts> layouts;
-};
-
-class GetCountClass {
-public:
-    static int64_t GetCount(const TypeInfoPtr& type_info, const std::string& graph_prefix) {
-        return GraphArCounts(type_info, graph_prefix).VertexCount();
-    }
 };
 
 }  // namespace duckdb

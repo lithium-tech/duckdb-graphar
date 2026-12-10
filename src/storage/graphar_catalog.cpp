@@ -8,7 +8,7 @@
 #include "utils/pua_init.hpp"
 
 #include <duckdb/catalog/catalog_search_path.hpp>
-#include <duckdb/common/exception/transaction_exception.hpp>
+#include <duckdb/common/exception/catalog_exception.hpp>
 #include <duckdb/common/identifier.hpp>
 #include <duckdb/parser/parsed_data/create_schema_info.hpp>
 #include <duckdb/parser/parsed_data/create_table_info.hpp>
@@ -23,12 +23,10 @@ GraphArCatalog::GraphArCatalog(AttachedDatabase& db_p, const std::string& path_,
                                const std::string& database_name)
     : Catalog(db_p),
       path(path_),
-      graph_info(graph_info_),
-      client_data(ClientData::Get(context)),
-      database_name(database_name) {
+      graph_info(graph_info_) {
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArCatalog::GraphArCatalog");
     CatalogSearchEntry entry(Identifier(database_name), Identifier("main"));
-    client_data.catalog_search_path->Set({entry}, CatalogSetPathType::SET_DIRECTLY);
+    ClientData::Get(context).catalog_search_path->Set({entry}, CatalogSetPathType::SET_DIRECTLY);
     usage_analytics::EnsureInitialized(context);
     auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
     const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
@@ -65,10 +63,15 @@ void GraphArCatalog::ScanSchemas(ClientContext& context, std::function<void(Sche
 optional_ptr<SchemaCatalogEntry> GraphArCatalog::LookupSchema(CatalogTransaction transaction,
                                                               const EntryLookupInfo& schema_lookup,
                                                               OnEntryNotFound if_not_found) {
-    return main_schema.get();
+    const auto& name = schema_lookup.GetEntryIdentifier();
+    if (name.empty() || name == main_schema->name) return main_schema.get();
+    if (if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
+        throw CatalogException::MissingEntry(schema_lookup, string());
+    }
+    return nullptr;
 }
 
-bool GraphArCatalog::InMemory() { return in_memory; }
+bool GraphArCatalog::InMemory() { return true; }
 
 string GraphArCatalog::GetDBPath() { return path; }
 

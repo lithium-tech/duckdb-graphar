@@ -119,16 +119,7 @@ TableFunctionSet ReadHopFiltered::GetFunctions() {
 
     return read_hop_filtered;
 }
-//-------------------------------------------------------------------
-// GetScanFunction
-//-------------------------------------------------------------------
-TableFunction ReadHopFiltered::GetScanFunction() {
-    TableFunction read_hop("", {}, Execute, BindEdgeCatalog);
-    SetEdgeCatalogTableFunctionParams(read_hop);
-    read_hop.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
 
-    return read_hop;
-}
 unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext& context,
                                                                   TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<ReadHopFilteredBindData>();

@@ -2,6 +2,7 @@
 
 #include "readers/adjacency_frontier.hpp"
 #include "readers/native_parquet_scan.hpp"
+#include "readers/scan_spec.hpp"
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
 
@@ -45,27 +46,9 @@ struct GroupProjection {
     std::string sql;
 };
 
-inline idx_t AddColumn(vector<column_t>& columns, column_t column) {
-    const auto it = std::find(columns.begin(), columns.end(), column);
-    if (it != columns.end()) {
-        return it - columns.begin();
-    }
-    columns.push_back(column);
-    return columns.size() - 1;
-}
-
-inline virtual_column_map_t ScanVirtualColumns(ClientContext&, optional_ptr<FunctionData>) {
-    return {{COLUMN_IDENTIFIER_EMPTY, TableColumn(Identifier(""), LogicalType::BOOLEAN)}};
-}
-
 class GraphScanLayout {
 public:
     enum class AcquireResult { TASK, BLOCKED, FINISHED };
-    struct NativeFilter {
-        idx_t column;
-        // Owned by PhysicalTableScan for the lifetime of the scan state.
-        const TableFilter* filter;
-    };
 
     GraphScanLayout(ClientContext& context, const std::shared_ptr<graphar::EdgeInfo>& info,
                     const std::string& graph_prefix, graphar::AdjListType layout, const vector<LogicalType>& types,
@@ -381,7 +364,7 @@ public:
                 configured->ThrowIfError();
             }
             vector<Value> parameters{Value(global.prefix + relative_path.value()), Value::BIGINT(start),
-                                     Value::BIGINT(group.file_type == graphar::FileType::CSV ? end - start : end)};
+                                     Value::BIGINT(end - start)};
             auto submitted = connection->Submit(group.sql, parameters);
             submitted->ThrowIfError();
             stream = make_uniq<QueryResultStream<>>(std::move(submitted));

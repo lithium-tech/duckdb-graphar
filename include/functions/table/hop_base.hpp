@@ -117,14 +117,17 @@ public:
         bind_data.schema_name = schema.name.GetIdentifierName();
 
         auto& tables = schema.tables;
-        auto table_info = tables.GetTableInfo(context, schema, bind_data.table_name);
-        if (!table_info) {
+        auto entry = tables.GetEntry(
+            context, EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(bind_data.table_name))));
+        if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
             throw BinderException("Table %s not found", bind_data.table_name);
         }
-        if (table_info->GetType() != GraphArTableType::Edge) {
+        const auto& type_info = entry->Cast<GraphArTableEntry>().GetReadBindData().GetTypeInfo();
+        const auto* edge_info = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&type_info);
+        if (!edge_info) {
             throw BinderException("Table %s is not an edge table", bind_data.table_name);
         }
-        bind_data.edge_info = std::get<std::shared_ptr<graphar::EdgeInfo>>(table_info->GetTypeInfo());
+        bind_data.edge_info = *edge_info;
 
         DUCKDB_GRAPHAR_LOG_DEBUG("HopBase using edge table: " + bind_data.GetFullTableName());
     }

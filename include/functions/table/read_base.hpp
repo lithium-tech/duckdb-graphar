@@ -7,7 +7,6 @@
 #include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 #include "utils/type_info.hpp"
-#include "utils/vid_filter.hpp"
 
 #include <arrow/c/bridge.h>
 
@@ -61,6 +60,16 @@ struct ColumnStats {
     Value min_val;
     Value max_val;
     bool is_nullable = true;
+
+    unique_ptr<BaseStatistics> ToStatistics(const LogicalType& type) const {
+        auto stats = BaseStatistics::CreateUnknown(type);
+        if (has_min_max && type.IsNumeric()) {
+            NumericStats::SetMin(stats, min_val);
+            NumericStats::SetMax(stats, max_val);
+        }
+        if (!is_nullable) stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+        return stats.ToUnique();
+    }
 };
 
 class ReadBindData : public TableFunctionData {
@@ -73,14 +82,20 @@ public:
         return graph_info == other.graph_info && type_info == other.type_info &&
                flatten_prop_names == other.flatten_prop_names && flatten_prop_types == other.flatten_prop_types;
     }
-    vector<std::string> GetParams() { return params; }
     const vector<std::string>& GetFlattenPropNames() const { return flatten_prop_names; }
     const vector<std::string>& GetFlattenPropTypes() const { return flatten_prop_types; }
     const std::shared_ptr<graphar::GraphInfo>& GetGraphInfo() const { return graph_info; }
     const std::unordered_map<std::string, ColumnStats>& GetStatsMap() const { return stats_map; }
 
     const std::shared_ptr<GraphArCounts>& GetCounts() const { return counts; }
-    void SetCounts(std::shared_ptr<GraphArCounts> value) { counts = std::move(value); }
+    const TypeInfoPtr& GetTypeInfo() const { return type_info; }
+
+    unique_ptr<BaseStatistics> GetStatistics(column_t column_index) const {
+        if (column_index >= flatten_prop_types.size()) return nullptr;
+        auto type = GraphArFunctions::graphArT2duckT(flatten_prop_types[column_index]);
+        auto it = stats_map.find(flatten_prop_names[column_index]);
+        return it == stats_map.end() ? BaseStatistics::CreateUnknown(type).ToUnique() : it->second.ToStatistics(type);
+    }
 
     virtual std::string GetTableName() const { return table_name_; }
     void SetTableName(std::string table_name) { this->table_name_ = std::move(table_name); }
@@ -328,37 +343,9 @@ public:
         return ReadFinal::Bind(context, input, return_types, names);
     }
 
-    static unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, const FunctionData* bind_data,
+    static unique_ptr<BaseStatistics> GetStatistics(ClientContext&, const FunctionData* bind_data,
                                                     column_t column_index) {
-        DUCKDB_GRAPHAR_LOG_TRACE("ReadBase::GetStatistics");
-        auto& read_bind_data = bind_data->Cast<ReadBindData>();
-        if (column_index < 0 || column_index >= read_bind_data.GetFlattenPropTypes().size()) {
-            return nullptr;
-        }
-
-        auto duck_type = GraphArFunctions::graphArT2duckT(read_bind_data.GetFlattenPropTypes()[column_index]);
-        auto column_name = read_bind_data.GetFlattenPropNames()[column_index];
-
-        auto& stats_map = read_bind_data.GetStatsMap();
-        if (stats_map.find(column_name) == stats_map.end()) {
-            return BaseStatistics::CreateUnknown(duck_type).ToUnique();
-        }
-
-        auto& c_stats = stats_map.at(column_name);
-        auto stats = BaseStatistics::CreateUnknown(duck_type);
-
-        if (c_stats.has_min_max && duck_type.IsNumeric()) {
-            stats = NumericStats::CreateEmpty(duck_type);
-            NumericStats::SetMin(stats, c_stats.min_val);
-            NumericStats::SetMax(stats, c_stats.max_val);
-        }
-
-        // 2. Apply explicit nullability marker
-        if (!c_stats.is_nullable) {
-            stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
-        }
-
-        return stats.ToUnique();
+        return bind_data->Cast<ReadBindData>().GetStatistics(column_index);
     }
 
     static void EmitScanEvent(ClientContext& context, const ReadBindData& bind_data) {
@@ -384,7 +371,6 @@ public:
 
     static void Register(ExtensionLoader& loader) { loader.RegisterFunction(ReadFinal::GetFunction()); }
     static TableFunction GetFunction() { return ReadFinal::GetFunction(); }
-    static TableFunction GetScanFunction() { return ReadFinal::GetScanFunction(); }
     static std::string GetFunctionName() { return ReadFinal::GetFunctionName(); }
 };
 }  // namespace duckdb

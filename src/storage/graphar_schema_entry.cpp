@@ -2,18 +2,15 @@
 
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_table_entry.hpp"
-#include "storage/graphar_transaction.hpp"
 #include "utils/global_log_manager.hpp"
 
 #include <duckdb/common/unordered_set.hpp>
 #include <duckdb/parser/constraints/list.hpp>
-#include <duckdb/parser/expression/columnref_expression.hpp>
 #include <duckdb/parser/parsed_data/alter_info.hpp>
 #include <duckdb/parser/parsed_data/alter_table_info.hpp>
 #include <duckdb/parser/parsed_data/create_index_info.hpp>
 #include <duckdb/parser/parsed_data/create_view_info.hpp>
 #include <duckdb/parser/parsed_data/drop_info.hpp>
-#include <duckdb/parser/parsed_expression_iterator.hpp>
 #include <duckdb/parser/tokens.hpp>
 #include <duckdb/planner/parsed_data/bound_create_table_info.hpp>
 
@@ -23,13 +20,6 @@ namespace duckdb {
 
 GraphArSchemaEntry::GraphArSchemaEntry(Catalog& catalog, CreateSchemaInfo& info)
     : SchemaCatalogEntry(catalog, info), tables(*this) {}
-
-GraphArTransaction& GetGraphArTransaction(CatalogTransaction transaction) {
-    if (!transaction.transaction) {
-        throw InternalException("No transaction!?");
-    }
-    return transaction.transaction->Cast<GraphArTransaction>();
-}
 
 optional_ptr<CatalogEntry> GraphArSchemaEntry::CreateTable(CatalogTransaction transaction, BoundCreateTableInfo& info) {
     throw NotImplementedException("GraphArSchemaEntry::CreateTable");
@@ -44,26 +34,14 @@ optional_ptr<CatalogEntry> GraphArSchemaEntry::CreateFunction(CatalogTransaction
     throw NotImplementedException("GraphArSchemaEntry::CreateFunction");
 }
 
-void GraphArUnqualifyColumnRef(ParsedExpression& expr) {
-    if (expr.GetExpressionType() == ExpressionType::COLUMN_REF) {
-        auto& colref = expr.Cast<ColumnRefExpression>();
-        auto name = std::move(colref.ColumnNamesMutable().back());
-        colref.ColumnNamesMutable() = {std::move(name)};
-        return;
-    }
-    ParsedExpressionIterator::EnumerateChildren(expr, GraphArUnqualifyColumnRef);
-}
-
 optional_ptr<CatalogEntry> GraphArSchemaEntry::CreateIndex(CatalogTransaction transaction, CreateIndexInfo& info,
                                                            TableCatalogEntry& table) {
     throw NotImplementedException("GraphArSchemaEntry::CreateIndex");
 }
 
-string GetUCCreateView(CreateViewInfo& info) { throw NotImplementedException("Get Create View"); }
-
 optional_ptr<CatalogEntry> GraphArSchemaEntry::CreateView(CatalogTransaction transaction, CreateViewInfo& info) {
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArSchemaEntry::CreateView");
-    return tables.CreateNewEntry(transaction.GetContext(), catalog, *this, info);
+    return tables.CreateNewEntry(info);
 }
 
 optional_ptr<CatalogEntry> GraphArSchemaEntry::CreateType(CatalogTransaction transaction, CreateTypeInfo& info) {
@@ -115,7 +93,7 @@ void GraphArSchemaEntry::Scan(ClientContext& context, CatalogType type,
     if (!CatalogTypeIsSupported(type)) {
         return;
     }
-    GetCatalogSet(type).Scan(context, callback);
+    tables.Scan(context, callback);
 }
 
 void GraphArSchemaEntry::Scan(CatalogType type, const std::function<void(CatalogEntry&)>& callback) {
@@ -130,17 +108,7 @@ optional_ptr<CatalogEntry> GraphArSchemaEntry::LookupEntry(CatalogTransaction tr
         return nullptr;
     }
     auto& context = transaction.GetContext();
-    return GetCatalogSet(type).GetEntry(context, lookup_info);
-}
-
-GraphArCatalogSet& GraphArSchemaEntry::GetCatalogSet(CatalogType type) {
-    switch (type) {
-        case CatalogType::TABLE_ENTRY:
-        case CatalogType::VIEW_ENTRY:
-            return tables;
-        default:
-            throw InternalException("Type not supported for GetCatalogSet");
-    }
+    return tables.GetEntry(context, lookup_info);
 }
 
 }  // namespace duckdb

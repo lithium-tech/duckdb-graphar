@@ -1,41 +1,38 @@
-
 #pragma once
 
-#include "storage/graphar_catalog_set.hpp"
 #include "storage/graphar_table_entry.hpp"
-#include "storage/graphar_table_information.hpp"
 
-#include <duckdb/catalog/catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/view_catalog_entry.hpp>
-#include <duckdb/parser/parsed_data/create_table_info.hpp>
-#include <duckdb/parser/parsed_data/create_view_info.hpp>
+#include <duckdb/common/case_insensitive_map.hpp>
+
+#include <graphar/graph_info.h>
+
+#include <mutex>
 
 namespace duckdb {
 
-class GraphArTableSet : public GraphArCatalogSet {
-public:
-    explicit GraphArTableSet(GraphArSchemaEntry& schema) : GraphArCatalogSet(schema) {}
+class GraphArCatalog;
+class GraphArSchemaEntry;
 
+class GraphArTableSet {
 public:
-    optional_ptr<GraphArTableInformation> GetTableInfo(ClientContext& context, GraphArSchemaEntry& schema,
-                                                       const string& table_name);
-    optional_ptr<CatalogEntry> GetEntry(ClientContext& context, const EntryLookupInfo& lookup) override;
-    void Scan(ClientContext& context, const std::function<void(CatalogEntry&)>& callback) override;
-    optional_ptr<CatalogEntry> CreateNewEntry(ClientContext& context, Catalog& catalog, GraphArSchemaEntry& schema,
-                                              CreateTableInfo& info);
-    optional_ptr<CatalogEntry> CreateNewEntry(ClientContext& context, Catalog& catalog, GraphArSchemaEntry& schema,
-                                              CreateViewInfo& info);
-    void LoadEntries(ClientContext& context);
-    void FillEntry(ClientContext& context, GraphArTableInformation& table);
+    explicit GraphArTableSet(GraphArSchemaEntry& schema);
 
-    template <typename InfoVector>
-    std::enable_if_t<std::is_same_v<InfoVector, graphar::VertexInfoVector> ||
-                         std::is_same_v<InfoVector, graphar::EdgeInfoVector>,
-                     void>
-    CreateTables(GraphArCatalog& graphar_catalog, const InfoVector& infos, GraphArTableType type);
+    optional_ptr<CatalogEntry> GetEntry(ClientContext& context, const EntryLookupInfo& lookup);
+    void Scan(ClientContext& context, const std::function<void(CatalogEntry&)>& callback);
+    optional_ptr<CatalogEntry> CreateNewEntry(CreateViewInfo& info);
 
 private:
-    case_insensitive_map_t<shared_ptr<GraphArTableInformation>> table_entries;
+    using TableEntries = case_insensitive_map_t<unique_ptr<GraphArTableEntry>>;
+
+    void LoadEntries();
+    template <typename InfoVector>
+    void CreateTables(GraphArCatalog& catalog, const InfoVector& infos, TableEntries& entries);
+
+    GraphArSchemaEntry& schema;
+    std::mutex entry_lock;
+    bool loaded = false;
+    TableEntries table_entries;
     case_insensitive_map_t<shared_ptr<ViewCatalogEntry>> view_entries;
 };
 

@@ -32,8 +32,7 @@ static unique_ptr<Catalog> GraphArAttach(optional_ptr<StorageExtensionInfo> stor
 static unique_ptr<TransactionManager> GraphArCreateTransactionManager(optional_ptr<StorageExtensionInfo> storage_info,
                                                                       AttachedDatabase& db, Catalog& catalog) {
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArCreateTransactionManager");
-    auto& graphar_catalog = catalog.Cast<GraphArCatalog>();
-    return make_uniq<GraphArTransactionManager>(db, graphar_catalog);
+    return make_uniq<GraphArTransactionManager>(db);
 }
 
 GraphArStorageExtension::GraphArStorageExtension() {

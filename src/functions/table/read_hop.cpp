@@ -100,15 +100,7 @@ TableFunctionSet ReadHop::GetFunctions() {
 
     return read_hop;
 }
-//-------------------------------------------------------------------
-// GetScanFunction
-//-------------------------------------------------------------------
-TableFunction ReadHop::GetScanFunction() {
-    TableFunction read_hop("", {}, Execute, BindEdgeCatalog);
-    SetEdgeCatalogTableFunctionParams(read_hop);
-    read_hop.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
-    return read_hop;
-}
+
 //-------------------------------------------------------------------
 // Init
 //-------------------------------------------------------------------

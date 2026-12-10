@@ -56,8 +56,6 @@ public:
     bool InMemory() override;
     string GetDBPath() override;
 
-    const std::string& GetPath() const { return path; }
-
     const std::shared_ptr<graphar::GraphInfo> GetGraphInfo() const { return graph_info; }
 
 private:
@@ -66,10 +64,7 @@ private:
 private:
     std::string path;
     std::shared_ptr<graphar::GraphInfo> graph_info;
-    ClientData& client_data;
-    std::string database_name;
     unique_ptr<GraphArSchemaEntry> main_schema;
-    bool in_memory = true;
 };
 
 }  // namespace duckdb

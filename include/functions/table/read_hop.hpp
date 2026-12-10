@@ -35,7 +35,6 @@ public:
                                                unique_ptr<ReadHopBindData> bind_data, vector<LogicalType>& return_types,
                                                vector<Identifier>& names);
     static TableFunctionSet GetFunctions();
-    static TableFunction GetScanFunction();
     static void Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output);
     static unique_ptr<GlobalTableFunctionState> InitWrapper(ClientContext& context, TableFunctionInitInput& input);
     static unique_ptr<LocalTableFunctionState> InitLocalWrapper(ExecutionContext& context,

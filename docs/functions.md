@@ -203,9 +203,10 @@ The function returns one row per vertex with three columns:
 
 Use a same-type relationship when requesting both degree columns: the result
 is indexed by the source vertex type's VID domain. Recognized constant VID
-filters (equality, `IN`, and `list_contains`) restrict the requested vertex
-ranges, although a touched offset file may still be read in full. Projection
-pushdown avoids computing unrequested degree columns.
+filters restrict the requested vertex ranges, although a touched offset file
+may still be read in full. DuckDB evaluates the pushed predicates over the
+resulting vectors. Projection pushdown avoids computing degree columns not
+needed by the query.
 
 #### Examples
 ```sql

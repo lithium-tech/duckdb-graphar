@@ -5,9 +5,6 @@
 #include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
 
 namespace duckdb {
-class GraphArTransaction;
-class GraphArTableEntry;
-
 class GraphArSchemaEntry : public SchemaCatalogEntry {
 public:
     GraphArSchemaEntry(Catalog& catalog, CreateSchemaInfo& info);
@@ -32,17 +29,6 @@ public:
     void Scan(CatalogType type, const std::function<void(CatalogEntry&)>& callback) override;
     void DropEntry(ClientContext& context, DropInfo& info) override;
     optional_ptr<CatalogEntry> LookupEntry(CatalogTransaction transaction, const EntryLookupInfo& lookup_info) override;
-
-private:
-    void AlterTable(GraphArTransaction& transaction, RenameTableInfo& info);
-    void AlterTable(GraphArTransaction& transaction, RenameColumnInfo& info);
-    void AlterTable(GraphArTransaction& transaction, AddColumnInfo& info);
-    void AlterTable(GraphArTransaction& transaction, RemoveColumnInfo& info);
-
-    void TryDropEntry(ClientContext& context, CatalogType catalog_type, const string& name);
-
-private:
-    GraphArCatalogSet& GetCatalogSet(CatalogType type);
 
 public:
     GraphArTableSet tables;

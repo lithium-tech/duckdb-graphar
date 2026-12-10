@@ -8,6 +8,7 @@
 
 #include <duckdb.hpp>
 #include <duckdb/catalog/catalog.hpp>
+#include <duckdb/common/exception/catalog_exception.hpp>
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/main/database_manager.hpp>
 #include <duckdb/main/extension_helper.hpp>
@@ -15,6 +16,9 @@
 #include <duckdb/parser/parsed_data/create_schema_info.hpp>
 #include <duckdb/parser/parsed_data/drop_info.hpp>
 #include <duckdb/planner/parsed_data/bound_create_table_info.hpp>
+
+#include <barrier>
+#include <future>
 
 using namespace duckdb;
 
@@ -96,9 +100,45 @@ TEST_CASE("Test GraphArSchemaEntry exposes graph tables", "[graphar_schema]") {
     schema.Scan(*con.context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
         if (entry.name == "Person") {
             found = true;
+            REQUIRE(&entry.Cast<TableCatalogEntry>().ParentSchema() == &schema);
         }
     });
     REQUIRE(found);
 
     con.Commit();
+}
+
+TEST_CASE("GraphAr catalog supports read transaction rollback and rejects unknown schemas", "[graphar_schema]") {
+    DuckDB db(nullptr);
+    Connection con(db);
+    auto &schema = AttachAndGetMainSchema(db, con, "data/snap-musae-github/graphar/Git.graph.yaml");
+    auto &catalog = schema.ParentCatalog();
+    auto transaction = catalog.GetCatalogTransaction(*con.context);
+    EntryLookupInfo lookup(CatalogType::SCHEMA_ENTRY, QualifiedName("missing"));
+    REQUIRE_FALSE(catalog.LookupSchema(transaction, lookup, OnEntryNotFound::RETURN_NULL));
+    REQUIRE_THROWS_AS(catalog.LookupSchema(transaction, lookup, OnEntryNotFound::THROW_EXCEPTION), CatalogException);
+
+    con.Query("SELECT count(*) FROM test_db.main.Person")->ThrowIfError();
+    REQUIRE_NOTHROW(con.Rollback());
+    auto missing = con.Query("SELECT count(*) FROM test_db.missing.Person");
+    REQUIRE(missing->HasError());
+    con.Query("SELECT count(*) FROM test_db.main.Person")->ThrowIfError();
+}
+
+TEST_CASE("GraphAr catalog supports concurrent first table lookups", "[graphar_schema]") {
+    DuckDB db(nullptr);
+    Connection attach(db);
+    attach.Query("ATTACH 'data/snap-musae-github/graphar/Git.graph.yaml' AS test_db (TYPE duckdb_graphar)")->ThrowIfError();
+    Connection first(db), second(db);
+    std::barrier gate(2);
+    auto read = [&](Connection &con) {
+        gate.arrive_and_wait();
+        auto result = con.Query("SELECT count(*) FROM test_db.main.Person");
+        result->ThrowIfError();
+        return result->GetValue(0, 0).GetValue<int64_t>();
+    };
+    auto first_result = std::async(std::launch::async, [&] { return read(first); });
+    const auto second_result = read(second);
+    REQUIRE(first_result.get() == 37700);
+    REQUIRE(second_result == 37700);
 }

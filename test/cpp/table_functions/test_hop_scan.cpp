@@ -352,11 +352,21 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
             REQUIRE(metadata->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() > 1);
             REQUIRE(metadata->template Collection<>().GetValue(1, 0).template GetValue<int64_t>() == row_group_size);
         };
+        rewrite(edge->GetAdjListOffsetFilePath(0, adjacency).value(), 2);
         rewrite(edge->GetAdjListFilePath(0, 0, adjacency).value(), 256, true);
         const auto& groups = edge->GetPropertyGroups();
         rewrite(edge->GetPropertyFilePath(groups[0], adjacency, 0, 0).value(), 512);
         rewrite(edge->GetPropertyFilePath(groups[1], adjacency, 0, 0).value(), 1024);
     }
+    const auto degree_args = "('" + path + "', src='Person', type='knows', dst='Person')";
+    auto degrees = this->conn.Query(
+        "WITH got AS (SELECT * FROM degree" + degree_args + "), wanted(vid,o,i) AS (VALUES (0," +
+        std::to_string(n) + ",0),(1," + std::to_string(n) + ",0),(2," + std::to_string(n) +
+        ",0),(3,1," + std::to_string(2 * n) + "),(4,0," + std::to_string(n + 1) + ")) "
+        "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
+        "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))");
+    degrees->ThrowIfError();
+    REQUIRE(degrees->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == 0);
     this->conn.ForceParallelism();
     auto setup = this->conn.Query("SET threads=4");
     REQUIRE_FALSE(setup->HasError());
