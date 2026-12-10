@@ -135,7 +135,7 @@ TEST_CASE("GraphAr catalog supports concurrent first table lookups", "[graphar_s
         gate.arrive_and_wait();
         auto result = con.Query("SELECT count(*) FROM test_db.main.Person");
         result->ThrowIfError();
-        return result->GetValue(0, 0).GetValue<int64_t>();
+        return result->Collection().GetValue(0, 0).GetValue<int64_t>();
     };
     auto first_result = std::async(std::launch::async, [&] { return read(first); });
     const auto second_result = read(second);
