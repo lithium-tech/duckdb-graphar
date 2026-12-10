@@ -1,5 +1,6 @@
 #pragma once
 #include "duckdb.hpp"
+#include <duckdb/main/extension_helper.hpp>
 
 #include <arrow/api.h>
 #include <arrow/compute/api.h>
@@ -439,7 +440,10 @@ protected:
 
 public:
     BasicGrapharFixture()
-        : tmp_folder(std::filesystem::temp_directory_path() / "duckdb_graphar/data/"), db(nullptr), conn(db) {};
+        : tmp_folder(std::filesystem::temp_directory_path() / "duckdb_graphar/data/"), db(nullptr), conn(db) {
+        REQUIRE(duckdb::ExtensionHelper::LoadExtension(db, "core_functions") ==
+                duckdb::ExtensionLoadResult::LOADED_EXTENSION);
+    }
     ~BasicGrapharFixture() {
         // Clean up temporary graph folders created during the test. We use the
         // non-throwing std::filesystem overloads (std::error_code) so that a

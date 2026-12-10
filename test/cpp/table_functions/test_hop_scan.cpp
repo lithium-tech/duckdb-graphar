@@ -54,7 +54,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
     setup = this->conn.Query("ATTACH '" + path + "' AS edge_scan_graph (TYPE duckdb_graphar)");
     REQUIRE_FALSE(setup->HasError());
     setup = this->conn.Query("CREATE TABLE selected_vids AS SELECT unnest([0::BIGINT,4,5,4,NULL]) AS vid");
-    REQUIRE_FALSE(setup->HasError());
+    setup->ThrowIfError();
     const std::string edge_table = "edge_scan_graph.main.Person_knows_Person";
     auto check_edges = [&](const std::string& actual, const std::string& expected) {
         const auto sql = "WITH got AS (" + actual + "), wanted AS (" + expected +
@@ -205,6 +205,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
     auto null_vid = this->conn.Query("SELECT * FROM two_hop('" + path +
                                      "', src='Person', type='knows', dst='Person', vids=[NULL::BIGINT])");
     REQUIRE(null_vid->HasError());
+    REQUIRE(null_vid->GetError().find("GraphAr VID cannot be NULL") != std::string::npos);
     // -4 / 4 collides with the unopened-chunk sentinel; -4 % 4 is 0.
     auto negative_vid =
         this->conn.Query("SELECT * FROM two_hop('" + path + "', src='Person', type='knows', dst='Person', vid=-4)");
@@ -368,7 +369,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
         auto setup = this->conn.Query(std::string("SET graphar_internal_reader_type='") + mode + "'");
         REQUIRE_FALSE(setup->HasError());
         auto result = this->conn.Query("SELECT count(*) FROM two_hop" + args);
-        REQUIRE_FALSE(result->HasError());
+        result->ThrowIfError();
         REQUIRE(result->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == 2 * n + 1);
 
         const auto topology_sql = "WITH got AS (SELECT _graphArSrcIndex s,_graphArDstIndex d,count(*) c "
