@@ -11,9 +11,8 @@
 #include <duckdb/execution/expression_executor.hpp>
 #include <duckdb/storage/statistics/node_statistics.hpp>
 
-#include <optional>
-
 #include <numeric>
+#include <optional>
 
 namespace duckdb {
 namespace {
@@ -87,8 +86,7 @@ void ReadColumn(DegreeScanState& state, idx_t index, idx_t count) {
     }
 }
 
-void ApplyFilters(DegreeScanState& state,
-                  const vector<std::pair<idx_t, unique_ptr<TableFilterState>>>& filters,
+void ApplyFilters(DegreeScanState& state, const vector<std::pair<idx_t, unique_ptr<TableFilterState>>>& filters,
                   SelectionVector& selection, idx_t count, idx_t& selected) {
     for (const auto& filter : filters) {
         if (!selected) break;

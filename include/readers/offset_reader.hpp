@@ -5,15 +5,15 @@
 #include <arrow/api.h>
 #include <arrow/chunk_resolver.h>
 
-#include <algorithm>
-#include <memory>
-#include <optional>
-#include <utility>
-
 #include <duckdb/common/exception.hpp>
 
 #include <graphar/api/info.h>
 #include <graphar/filesystem.h>
+
+#include <algorithm>
+#include <memory>
+#include <optional>
+#include <utility>
 
 namespace duckdb {
 

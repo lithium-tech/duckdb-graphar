@@ -43,7 +43,8 @@ void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& in
             create_info.tags["type"] = "edge";
             ReadEdges::SetBindData(catalog.GetGraphInfo(), info, bind_data);
         }
-        bind_data->SetTableName(catalog.GetName().GetIdentifierName() + "." + schema.name.GetIdentifierName() + "." + name);
+        bind_data->SetTableName(catalog.GetName().GetIdentifierName() + "." + schema.name.GetIdentifierName() + "." +
+                                name);
         vector<ColumnDefinition> columns;
         for (idx_t i = 0; i < bind_data->GetFlattenPropNames().size(); ++i) {
             columns.emplace_back(Identifier(bind_data->GetFlattenPropNames()[i]),

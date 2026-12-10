@@ -21,9 +21,7 @@ namespace duckdb {
 GraphArCatalog::GraphArCatalog(AttachedDatabase& db_p, const std::string& path_,
                                std::shared_ptr<graphar::GraphInfo>& graph_info_, ClientContext& context,
                                const std::string& database_name)
-    : Catalog(db_p),
-      path(path_),
-      graph_info(graph_info_) {
+    : Catalog(db_p), path(path_), graph_info(graph_info_) {
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArCatalog::GraphArCatalog");
     CatalogSearchEntry entry(Identifier(database_name), Identifier("main"));
     ClientData::Get(context).catalog_search_path->Set({entry}, CatalogSetPathType::SET_DIRECTLY);

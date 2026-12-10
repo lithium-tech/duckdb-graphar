@@ -10,7 +10,9 @@ namespace duckdb {
 
 GraphArTableEntry::GraphArTableEntry(Catalog& catalog, SchemaCatalogEntry& schema, CreateTableInfo& info,
                                      unique_ptr<ReadBindData> bind_data)
-    : TableCatalogEntry(catalog, schema, info), columns(std::move(info.columns)), read_bind_data(std::move(bind_data)) {}
+    : TableCatalogEntry(catalog, schema, info),
+      columns(std::move(info.columns)),
+      read_bind_data(std::move(bind_data)) {}
 
 GraphArTableEntry::~GraphArTableEntry() = default;
 
@@ -40,7 +42,7 @@ TableStorageInfo GraphArTableEntry::GetStorageInfo(ClientContext&) {
 }
 
 void GraphArTableEntry::BindUpdateConstraints(Binder&, LogicalGet&, LogicalProjection&, LogicalUpdate&,
-                                             ClientContext&) {
+                                              ClientContext&) {
     throw NotImplementedException("GraphArTableEntry::BindUpdateConstraints");
 }
 

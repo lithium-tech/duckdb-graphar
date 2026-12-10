@@ -18,9 +18,9 @@
 #include <duckdb/planner/filter/table_filter_functions.hpp>
 #include <duckdb/planner/table_filter_set.hpp>
 #include <duckdb/planner/table_filter_state.hpp>
-#include <duckdb/storage/table/column_segment.hpp>
 #include <duckdb/storage/statistics/base_statistics.hpp>
 #include <duckdb/storage/statistics/numeric_stats.hpp>
+#include <duckdb/storage/table/column_segment.hpp>
 
 #include <graphar/graph_info.h>
 
