@@ -64,15 +64,13 @@ unique_ptr<FunctionData> ReadHop::FinishBind(ClientContext& context, TableFuncti
     auto graph_info = bind_data->graph_info;
     auto edge_info = bind_data->edge_info;
     unique_ptr<ReadBindData> base_bind_data = std::move(bind_data);
-    ReadBase::SetBindData(graph_info, edge_info, base_bind_data, GetFunctionName(),
-                          {SRC_GID_COLUMN, DST_GID_COLUMN});
+    ReadBase::SetBindData(graph_info, edge_info, base_bind_data, GetFunctionName(), {SRC_GID_COLUMN, DST_GID_COLUMN});
     bind_data.reset(static_cast<ReadHopBindData*>(base_bind_data.release()));
 
     names = StringsToIdentifiers(bind_data->GetFlattenPropNames());
     const auto& fpt = bind_data->GetFlattenPropTypes();
     std::transform(fpt.begin(), fpt.end(), std::back_inserter(return_types),
                    [](const auto& return_type) { return GraphArFunctions::graphArT2duckT(return_type); });
-
 
     return std::move(bind_data);
 }
@@ -119,9 +117,9 @@ unique_ptr<GlobalTableFunctionState> ReadHop::InitWrapper(ClientContext& context
     EmitScanEvent(context, bind);
     vector<LogicalType> types;
     for (const auto& type : bind.GetFlattenPropTypes()) types.push_back(GraphArFunctions::graphArT2duckT(type));
-    return make_uniq<graphar_scan::HopScanGlobal>(context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(),
-                                                  bind.Adjacency(), bind.vids, bind.excluded_vids, types,
-                                                  bind.GetFlattenPropNames(), input.column_ids, vector<column_t>{}, nullptr);
+    return make_uniq<graphar_scan::HopScanGlobal>(
+        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.vids, bind.excluded_vids,
+        types, bind.GetFlattenPropNames(), input.column_ids, vector<column_t>{}, nullptr);
 }
 
 unique_ptr<LocalTableFunctionState> ReadHop::InitLocalWrapper(ExecutionContext& context, TableFunctionInitInput&,

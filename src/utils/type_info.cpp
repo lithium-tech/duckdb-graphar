@@ -1,6 +1,7 @@
 #include "utils/type_info.hpp"
 
 #include <graphar/reader_util.h>
+
 #include <limits>
 
 namespace duckdb {
@@ -14,7 +15,8 @@ int64_t ReadCount(graphar::Result<graphar::IdType> result) {
 
 int64_t GraphArCounts::VertexCount() {
     std::call_once(vertices.once, [&] {
-        const auto count = ReadCount(graphar::util::GetVertexNum(prefix, std::get<std::shared_ptr<graphar::VertexInfo>>(info)));
+        const auto count =
+            ReadCount(graphar::util::GetVertexNum(prefix, std::get<std::shared_ptr<graphar::VertexInfo>>(info)));
         std::lock_guard<std::mutex> guard(lock);
         vertices.value = count;
         total = count;
@@ -32,7 +34,8 @@ int64_t GraphArCounts::VertexCount(graphar::AdjListType adjacency) {
         const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(info);
         const auto size = adjacency == graphar::AdjListType::ordered_by_source ||
                                   adjacency == graphar::AdjListType::unordered_by_source
-                              ? edge->GetSrcChunkSize() : edge->GetDstChunkSize();
+                              ? edge->GetSrcChunkSize()
+                              : edge->GetDstChunkSize();
         if (size <= 0) throw IOException("Invalid GraphAr chunk size");
         const auto count = ReadCount(graphar::util::GetVertexNum(prefix, edge, adjacency));
         std::lock_guard<std::mutex> guard(lock);
@@ -55,9 +58,11 @@ int64_t GraphArCounts::EdgeCount(graphar::AdjListType adjacency, int64_t chunk) 
         entry = it->second;
     }
     std::call_once(entry->once, [&] {
-        const auto count = ReadCount(graphar::util::GetEdgeNum(prefix, std::get<std::shared_ptr<graphar::EdgeInfo>>(info), adjacency, chunk));
+        const auto count = ReadCount(
+            graphar::util::GetEdgeNum(prefix, std::get<std::shared_ptr<graphar::EdgeInfo>>(info), adjacency, chunk));
         std::lock_guard<std::mutex> guard(lock);
-        if (count > std::numeric_limits<int64_t>::max() - layout->rows) throw IOException("GraphAr edge count exceeds BIGINT");
+        if (count > std::numeric_limits<int64_t>::max() - layout->rows)
+            throw IOException("GraphAr edge count exceeds BIGINT");
         entry->value = count;
         layout->rows += count;
         if (++layout->loaded == layout->partitions) total = layout->rows;
@@ -79,7 +84,8 @@ std::optional<int64_t> GraphArCounts::KnownOrSinglePartitionTotal() {
         const auto count = VertexCount(adjacency);
         const auto size = adjacency == graphar::AdjListType::ordered_by_source ||
                                   adjacency == graphar::AdjListType::unordered_by_source
-                              ? edge->GetSrcChunkSize() : edge->GetDstChunkSize();
+                              ? edge->GetSrcChunkSize()
+                              : edge->GetDstChunkSize();
         if (count == 0) return 0;
         if (count <= size) return EdgeCount(adjacency, 0);
         break;

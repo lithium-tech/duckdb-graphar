@@ -301,7 +301,7 @@ public:
                         const std::string& graph_prefix, const vector<LogicalType>& types,
                         const vector<std::string>& names, const std::shared_ptr<GraphArCounts>& counts, ScanSpec spec)
         : GraphScanLayout(context, info, graph_prefix, spec.adjacency, types, names, spec.output_columns,
-                         spec.predicate_columns, spec.multi_filter.get(), false) {
+                          spec.predicate_columns, spec.multi_filter.get(), false) {
         SetNativeFilters(std::move(spec.native_filters));
         if (spec.domains[0].Empty() || spec.domains[1].Empty()) return;
         const auto vertex_chunk_size = IsSourceLayout(adjacency) ? info->GetSrcChunkSize() : info->GetDstChunkSize();
@@ -312,7 +312,8 @@ public:
         VidMembershipPruner membership(context, spec.membership[endpoint]);
         if (domain.IsFull() && membership.Empty()) {
             const auto partitions = vertex_count / vertex_chunk_size + (vertex_count % vertex_chunk_size != 0);
-            full_scan.emplace(partitions, groups.empty() ? VidRanges::limit : edge_chunk_size, context.db->NumberOfThreads(), CanSplitFile());
+            full_scan.emplace(partitions, groups.empty() ? VidRanges::limit : edge_chunk_size,
+                              context.db->NumberOfThreads(), CanSplitFile());
             full_counts = counts;
             max_threads = partitions ? context.db->NumberOfThreads() : 1;
             return;
@@ -379,15 +380,21 @@ public:
     }
     idx_t MaxThreads() const override { return max_threads; }
 
-    AcquireResult Acquire(ClientContext& context, ScanTask& task, bool& root_task, TableFunctionInput&, idx_t& task_id) {
+    AcquireResult Acquire(ClientContext& context, ScanTask& task, bool& root_task, TableFunctionInput&,
+                          idx_t& task_id) {
         root_task = false;
         if (full_scan) {
-            return full_scan->Next([&](int64_t chunk) {
-                       context.InterruptCheck();
-                       return full_counts->EdgeCount(adjacency, chunk);
-                   }, [&](ChunkTask physical, uint64_t workers) {
-                       return PrepareTasks(context, {std::move(physical)}, workers);
-                   }, task, task_id) ? AcquireResult::TASK : AcquireResult::FINISHED;
+            return full_scan->Next(
+                       [&](int64_t chunk) {
+                           context.InterruptCheck();
+                           return full_counts->EdgeCount(adjacency, chunk);
+                       },
+                       [&](ChunkTask physical, uint64_t workers) {
+                           return PrepareTasks(context, {std::move(physical)}, workers);
+                       },
+                       task, task_id)
+                       ? AcquireResult::TASK
+                       : AcquireResult::FINISHED;
         }
         std::lock_guard<std::mutex> guard(lock);
         if (next_task == prepared_tasks.size()) return AcquireResult::FINISHED;
@@ -411,8 +418,8 @@ public:
     VertexTableScanGlobal(ClientContext& context, const std::shared_ptr<graphar::VertexInfo>& info,
                           const std::string& graph_prefix, const vector<LogicalType>& types,
                           const vector<std::string>& names, const std::shared_ptr<GraphArCounts>& counts, ScanSpec spec)
-        : GraphScanLayout(context, info, graph_prefix, types, names, spec.output_columns,
-                          spec.predicate_columns, spec.multi_filter.get()) {
+        : GraphScanLayout(context, info, graph_prefix, types, names, spec.output_columns, spec.predicate_columns,
+                          spec.multi_filter.get()) {
         SetNativeFilters(std::move(spec.native_filters));
         if (spec.domains[0].Empty()) return;
         vertex_count = counts->VertexCount();
@@ -420,19 +427,21 @@ public:
         if (spec.domains[0].IsFull() && membership.Empty()) {
             const auto partitions = vertex_count / vertex_chunk_size + (vertex_count % vertex_chunk_size != 0);
             full_scan.emplace(partitions, vertex_chunk_size, context.db->NumberOfThreads(), CanSplitFile());
-            max_threads = CanSplitFile() && partitions ? context.db->NumberOfThreads() :
-                std::max<idx_t>(1, std::min<idx_t>(partitions, context.db->NumberOfThreads()));
+            max_threads = CanSplitFile() && partitions
+                              ? context.db->NumberOfThreads()
+                              : std::max<idx_t>(1, std::min<idx_t>(partitions, context.db->NumberOfThreads()));
             return;
         }
         std::vector<ChunkTask> tasks;
-        spec.domains[0].ForEachChunk(vertex_count, vertex_chunk_size,
-            [&](int64_t chunk, const std::vector<RowRange>& ranges) {
+        spec.domains[0].ForEachChunk(
+            vertex_count, vertex_chunk_size, [&](int64_t chunk, const std::vector<RowRange>& ranges) {
                 context.InterruptCheck();
                 const auto base = chunk * vertex_chunk_size;
                 std::vector<RowRange> selected;
                 for (const auto& range : ranges) {
                     if (membership.CheckRange(context, base + range.first, base + range.second) !=
-                        FilterPropagateResult::FILTER_ALWAYS_FALSE) selected.push_back(range);
+                        FilterPropagateResult::FILTER_ALWAYS_FALSE)
+                        selected.push_back(range);
                 }
                 if (!selected.empty()) tasks.push_back({chunk, 0, std::move(selected)});
             });
@@ -441,14 +450,20 @@ public:
     }
     idx_t MaxThreads() const override { return max_threads; }
 
-    AcquireResult Acquire(ClientContext& context, ScanTask& task, bool& root_task, TableFunctionInput&, idx_t& task_id) {
+    AcquireResult Acquire(ClientContext& context, ScanTask& task, bool& root_task, TableFunctionInput&,
+                          idx_t& task_id) {
         root_task = false;
         if (full_scan) {
-            return full_scan->Next([&](int64_t chunk) {
-                       return std::min(vertex_count - chunk * vertex_chunk_size, vertex_chunk_size);
-                   }, [&](ChunkTask physical, uint64_t workers) {
-                       return PrepareTasks(context, {std::move(physical)}, workers);
-                   }, task, task_id) ? AcquireResult::TASK : AcquireResult::FINISHED;
+            return full_scan->Next(
+                       [&](int64_t chunk) {
+                           return std::min(vertex_count - chunk * vertex_chunk_size, vertex_chunk_size);
+                       },
+                       [&](ChunkTask physical, uint64_t workers) {
+                           return PrepareTasks(context, {std::move(physical)}, workers);
+                       },
+                       task, task_id)
+                       ? AcquireResult::TASK
+                       : AcquireResult::FINISHED;
         }
         std::lock_guard<std::mutex> guard(lock);
         if (next_task == prepared_tasks.size()) return AcquireResult::FINISHED;

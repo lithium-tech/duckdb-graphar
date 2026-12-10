@@ -110,6 +110,7 @@ public:
             }
             last->Insert(id % frontier.chunk_size);
         }
+
     private:
         ChunkFrontier& frontier;
         ChunkVertices* last = nullptr;
@@ -130,6 +131,7 @@ public:
             }
             return last && last->Contains(id % frontier.chunk_size);
         }
+
     private:
         const ChunkFrontier& frontier;
         const ChunkVertices* last = nullptr;

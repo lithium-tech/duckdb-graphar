@@ -259,7 +259,8 @@ public:
         if (edge.GetSrcType() != edge.GetDstType()) {
             throw BinderException("Expecting src and dst to be the same type");
         }
-        const auto direction = IsNamedParamSet(input, "direction") ? StringValue::Get(input.named_parameters.at("direction")) : "out";
+        const auto direction =
+            IsNamedParamSet(input, "direction") ? StringValue::Get(input.named_parameters.at("direction")) : "out";
         if (direction == "in") {
             bind_data.direction_type = DirectionType::REVERSED;
         } else if (direction != "out") {

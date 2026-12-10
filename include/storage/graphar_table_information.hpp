@@ -15,7 +15,11 @@ struct GraphArTableInformation {
 public:
     GraphArTableInformation(GraphArCatalog& catalog_, unique_ptr<GraphArTableEntry> entry_, const string& name_,
                             GraphArTableType type_, TypeInfoPtr type_info_)
-        : catalog(catalog_), entry(std::move(entry_)), name(name_), type(type_), type_info(type_info_),
+        : catalog(catalog_),
+          entry(std::move(entry_)),
+          name(name_),
+          type(type_),
+          type_info(type_info_),
           counts(std::make_shared<GraphArCounts>(type_info, catalog.GetGraphInfo()->GetPrefix())) {}
 
 public:

@@ -1,6 +1,6 @@
 #include "functions/table/read_vertices.hpp"
-#include "readers/edge_table_scan.hpp"
 
+#include "readers/edge_table_scan.hpp"
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
 
@@ -102,12 +102,12 @@ unique_ptr<GlobalTableFunctionState> ReadVertices::InitScan(ClientContext& conte
     for (const auto& type : bind.flatten_prop_types) types.push_back(GraphArFunctions::graphArT2duckT(type));
     EmitScanEvent(context, bind);
     return make_uniq<graphar_scan::VertexTableScanGlobal>(context, vertex, bind.graph_info->GetPrefix(), types,
-                                                        bind.flatten_prop_names, bind.GetCounts(),
-                                                        graphar_scan::BuildScanSpec(input, 1));
+                                                          bind.flatten_prop_names, bind.GetCounts(),
+                                                          graphar_scan::BuildScanSpec(input, 1));
 }
 
 unique_ptr<LocalTableFunctionState> ReadVertices::InitScanLocal(ExecutionContext& context, TableFunctionInitInput&,
-                                                             GlobalTableFunctionState* global) {
+                                                                GlobalTableFunctionState* global) {
     return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::VertexTableScanGlobal>());
 }
 

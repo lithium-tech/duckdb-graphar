@@ -2,9 +2,6 @@
 
 #include "readers/adjacency_ranges.hpp"
 
-#include <memory>
-#include <optional>
-
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp>
 #include <duckdb/common/multi_file/table_function_multi_file.hpp>
@@ -18,6 +15,9 @@
 #include <duckdb/planner/table_filter_set.hpp>
 #include <duckdb/storage/statistics/base_statistics.hpp>
 #include <duckdb/storage/storage_index.hpp>
+
+#include <memory>
+#include <optional>
 
 namespace duckdb::graphar_scan {
 
@@ -78,7 +78,8 @@ public:
         // Parquet min/max alone do not describe NaN or a conversion to another logical type.
         const auto& type = types[projection];
         if (row_groups.empty() || type != logical_type || type.IsNested() ||
-            type.InternalType() == PhysicalType::FLOAT || type.InternalType() == PhysicalType::DOUBLE) return;
+            type.InternalType() == PhysicalType::FLOAT || type.InternalType() == PhysicalType::DOUBLE)
+            return;
         if (filter.expr->IsVolatile() || filter.expr->CanThrow()) return;
         const auto selected = IntersectingRowGroups(ranges, row_groups);
         std::vector<RowRange> kept;
@@ -97,8 +98,10 @@ public:
                 }
             }
             const auto& group = row_groups[index];
-            if (!kept.empty() && kept.back().second == group.first) kept.back().second = group.second;
-            else kept.push_back(group);
+            if (!kept.empty() && kept.back().second == group.first)
+                kept.back().second = group.second;
+            else
+                kept.push_back(group);
         }
         if (!rejected) return;
         ranges = IntersectRanges(ranges, kept);
@@ -127,16 +130,19 @@ public:
         TableFilterSet filters;
         vector<MultiFileGlobalIndex> filter_indices;
         auto covered = windows;
-        auto first = std::find_if(covered.begin(), covered.end(), [&](const RowRange& range) { return range.second > start; });
+        auto first =
+            std::find_if(covered.begin(), covered.end(), [&](const RowRange& range) { return range.second > start; });
         covered.erase(covered.begin(), first);
         covered.front().first = std::max(covered.front().first, start);
         const auto groups = IntersectingRowGroups(covered, this->file->row_groups);
         const auto row_index = ProjectionIndex(this->file->columns.size());
         if (start > 0) {
-            filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(start)));
+            filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(
+                                              ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(start)));
         }
         if (this->file->row_groups.empty() || windows.back().second < this->file->row_groups.back().second) {
-            filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(windows.back().second)));
+            filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(
+                                              ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(windows.back().second)));
         }
         if (filters.HasFilter(row_index)) filter_indices.emplace_back(row_index.GetIndex());
         if (!groups.empty() && groups.size() < this->file->row_groups.size()) {
@@ -175,12 +181,11 @@ public:
         metrics.total_row_groups_to_scan += planned_groups.value_or(native_metrics.total_row_groups_to_scan);
     }
 
-    int64_t FirstRow(DataChunk& output) const {
-        return BigIntValue::Get(output.GetValue(file->columns.size(), 0));
-    }
+    int64_t FirstRow(DataChunk& output) const { return BigIntValue::Get(output.GetValue(file->columns.size(), 0)); }
 
     const std::shared_ptr<NativeParquetFile> file;
     vector<LogicalType> types;
+
 private:
     std::optional<idx_t> planned_groups;
     unique_ptr<GlobalTableFunctionState> global;

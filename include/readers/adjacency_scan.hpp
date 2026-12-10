@@ -13,8 +13,8 @@ public:
                   const vector<LogicalType>& types, const vector<std::string>& names,
                   const vector<column_t>& output_columns, const vector<column_t>& predicate_columns,
                   const Expression* filter, bool topology_only = false)
-        : GraphScanLayout(context, info, graph_prefix, adjacency, types, names,
-                         output_columns, predicate_columns, filter, true, topology_only),
+        : GraphScanLayout(context, info, graph_prefix, adjacency, types, names, output_columns, predicate_columns,
+                          filter, true, topology_only),
           roots(vertex_chunk_size),
           frontier(vertex_chunk_size) {
         if (!excluded_ids.empty()) {

@@ -53,16 +53,16 @@ public:
                         file.tasks.emplace();
                         file.tasks->emplace_back(std::move(physical));
                     } else {
-                        Load(guard, [&] { return prepare(std::move(physical), parallelism); },
-                             [&](auto prepared) { file.tasks.emplace(std::move(prepared)); });
+                        Load(
+                            guard, [&] { return prepare(std::move(physical), parallelism); },
+                            [&](auto prepared) { file.tasks.emplace(std::move(prepared)); });
                     }
                     continue;
                 }
             }
             if (next_partition < partitions && pending.size() < workers) {
                 auto& partition = pending.emplace_back(Partition{next_partition++, 0, std::nullopt});
-                Load(guard, [&] { return count(partition.chunk); },
-                     [&](int64_t rows) { partition.rows = rows; });
+                Load(guard, [&] { return count(partition.chunk); }, [&](int64_t rows) { partition.rows = rows; });
                 continue;
             }
             if (pending.empty() && files.empty() && next_partition == partitions) return false;

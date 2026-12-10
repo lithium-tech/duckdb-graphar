@@ -57,8 +57,10 @@ inline std::vector<RowRange> CoverWindows(const std::vector<RowRange>& ranges, i
         const auto length = range.second - begin;
         const auto padding = (width - length % width) % width;
         const auto end = range.second + std::min(padding, limit - range.second);
-        if (!result.empty() && result.back().second == begin) result.back().second = end;
-        else result.emplace_back(begin, end);
+        if (!result.empty() && result.back().second == begin)
+            result.back().second = end;
+        else
+            result.emplace_back(begin, end);
     }
     return result;
 }
@@ -76,8 +78,7 @@ inline std::vector<size_t> IntersectingRowGroups(const std::vector<RowRange>& ra
 }
 
 // Only shared row-group boundaries can split a task without duplicating decoding.
-inline std::vector<RowRange> CommonRowGroups(const std::vector<RowRange>& left,
-                                             const std::vector<RowRange>& right) {
+inline std::vector<RowRange> CommonRowGroups(const std::vector<RowRange>& left, const std::vector<RowRange>& right) {
     if (left.empty() || right.empty()) return {};
     std::vector<RowRange> result;
     int64_t begin = 0;
@@ -97,16 +98,17 @@ inline std::vector<RowRange> CommonRowGroups(const std::vector<RowRange>& left,
     return result;
 }
 
-inline std::vector<RowRange> IntersectRanges(const std::vector<RowRange>& left,
-                                              const std::vector<RowRange>& right) {
+inline std::vector<RowRange> IntersectRanges(const std::vector<RowRange>& left, const std::vector<RowRange>& right) {
     std::vector<RowRange> result;
     size_t i = 0, j = 0;
     while (i < left.size() && j < right.size()) {
         const auto lo = std::max(left[i].first, right[j].first);
         const auto hi = std::min(left[i].second, right[j].second);
         if (lo < hi) {
-            if (!result.empty() && result.back().second == lo) result.back().second = hi;
-            else result.emplace_back(lo, hi);
+            if (!result.empty() && result.back().second == lo)
+                result.back().second = hi;
+            else
+                result.emplace_back(lo, hi);
         }
         const auto a = left[i].second;
         const auto b = right[j].second;

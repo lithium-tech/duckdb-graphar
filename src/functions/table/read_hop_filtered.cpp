@@ -50,7 +50,8 @@ static void BindHopPredicate(ClientContext& context, TableFunctionBindInput& inp
             if (ref.Depth() != 0 || ref.Binding().table_index != table) {
                 throw BinderException("Correlated GraphAr hop predicates are not supported");
             }
-            const auto position = graphar_scan::AddColumn(bind.predicate_columns, ref.Binding().column_index.GetIndex());
+            const auto position =
+                graphar_scan::AddColumn(bind.predicate_columns, ref.Binding().column_index.GetIndex());
             slot = make_uniq<BoundReferenceExpression>(ref.GetReturnType(), position);
         });
 }
@@ -88,8 +89,7 @@ unique_ptr<FunctionData> ReadHopFiltered::FinishBind(ClientContext& context, Tab
     auto graph_info = bind_data->graph_info;
     auto edge_info = bind_data->edge_info;
     unique_ptr<ReadBindData> base_bind_data = std::move(bind_data);
-    ReadBase::SetBindData(graph_info, edge_info, base_bind_data, GetFunctionName(),
-                          {SRC_GID_COLUMN, DST_GID_COLUMN});
+    ReadBase::SetBindData(graph_info, edge_info, base_bind_data, GetFunctionName(), {SRC_GID_COLUMN, DST_GID_COLUMN});
     bind_data.reset(static_cast<ReadHopFilteredBindData*>(base_bind_data.release()));
 
     names = StringsToIdentifiers(bind_data->GetFlattenPropNames());
@@ -137,10 +137,9 @@ unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext&
     for (const auto& type : bind.GetFlattenPropTypes()) {
         types.push_back(GraphArFunctions::graphArT2duckT(type));
     }
-    return make_uniq<graphar_scan::HopScanGlobal>(context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(),
-                                                  bind.Adjacency(), bind.vids, bind.excluded_vids,
-                                                  types, bind.GetFlattenPropNames(), input.column_ids,
-                                                  bind.predicate_columns, bind.predicate.get());
+    return make_uniq<graphar_scan::HopScanGlobal>(
+        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.vids, bind.excluded_vids,
+        types, bind.GetFlattenPropNames(), input.column_ids, bind.predicate_columns, bind.predicate.get());
 }
 
 unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext& context, TableFunctionInitInput&,
