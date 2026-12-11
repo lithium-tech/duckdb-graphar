@@ -48,12 +48,8 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
     DUCKDB_GRAPHAR_LOG_DEBUG("Get type " + v_type + '\n' + "Load Graph Info and Vertex Info");
 
     auto bind_data = make_uniq<ReadBindData>();
-    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
-    auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
-    if (maybe_graph_info.has_error()) {
-        throw IOException("Failed to load graph info from path: %s", file_path);
-    }
-    auto graph_info = maybe_graph_info.value();
+    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    auto graph_info = LoadGraphInfo(file_path);
 
     auto vertex_info = graph_info->GetVertexInfo(v_type);
 
@@ -164,6 +160,7 @@ unique_ptr<BaseStatistics> ReadVertices::GetStatistics(ClientContext& context, c
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadVertices::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
+    GraphArStageScope stage(bd.timings, GraphArPoint::Cardinality, context);
     auto count = GetCountClass::GetCount(bd.type_info, bd.GetGraphInfo()->GetPrefix());
     return make_uniq<NodeStatistics>(count, count);
 }
@@ -183,6 +180,7 @@ void ReadVertices::PushdownComplexFilter(ClientContext& context, LogicalGet& get
         throw InternalException("Bind data is nullptr");
     }
     auto read_bind_data = dynamic_cast<ReadBindData*>(bind_data);
+    GraphArStageScope stage(read_bind_data->timings, GraphArPoint::PushdownFilter, context);
     for (auto& pg : read_bind_data->pgs) {
         if (pg->GetFileType() != graphar::FileType::PARQUET) {
             return;

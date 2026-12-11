@@ -4,6 +4,7 @@
 #include "readers/vids_reader.hpp"
 #include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <graphar/result.h>
 
@@ -60,6 +61,7 @@ public:
     unique_ptr<QueryResult> ReadEdgesToTable(const std::vector<column_t>& proj_columns,
                                              const std::vector<graphar::IdType>& vids) {
         auto query_string = query_string_constructor.GetQueryString(proj_columns, vids);
+        GraphArTimingScope timer(GraphArPoint::NestedQuery);
         auto query_result = conn->Query(query_string);
         if (query_result->HasError()) {
             throw std::runtime_error(query_result->GetError());

@@ -8,6 +8,7 @@
 #include "storage/graphar_transaction.hpp"
 #include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <duckdb/catalog/dependency_list.hpp>
 #include <duckdb/common/types.hpp>
@@ -107,6 +108,10 @@ void GraphArTableSet::LoadEntries(ClientContext& context) {
         return;
     }
 
+    GraphArQueryTimer timer(context, GraphArMetrics::LOAD_TABLES_METRIC);
+    // The tables are built once per catalog; this is not part of the scan
+    // that happened to trigger it.
+    GraphArTimingTarget no_target(nullptr, context);
     auto& graphar_catalog = catalog.Cast<GraphArCatalog>();
 
     CreateTables(graphar_catalog, graphar_catalog.GetGraphInfo()->GetVertexInfos(), GraphArTableType::Vertex);

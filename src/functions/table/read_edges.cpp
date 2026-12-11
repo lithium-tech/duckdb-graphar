@@ -47,13 +47,9 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
     DUCKDB_GRAPHAR_LOG_DEBUG(src_type + "--" + e_type + "->" + dst_type + "\nLoad Graph Info and Edge Info");
 
     auto bind_data = make_uniq<ReadBindData>();
-    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
+    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     DUCKDB_GRAPHAR_LOG_DEBUG("file path " + file_path);
-    auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
-    if (maybe_graph_info.has_error()) {
-        throw IOException("Failed to load graph info from path: %s", file_path);
-    }
-    auto graph_info = maybe_graph_info.value();
+    auto graph_info = LoadGraphInfo(file_path);
 
     auto edge_info = graph_info->GetEdgeInfo(src_type, e_type, dst_type);
     if (!edge_info) {
@@ -218,6 +214,7 @@ unique_ptr<BaseStatistics> ReadEdges::GetStatistics(ClientContext& context, cons
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
+    GraphArStageScope stage(bd.timings, GraphArPoint::Cardinality, context);
     auto count = GetCountClass::GetCount(bd.type_info, bd.GetGraphInfo()->GetPrefix());
     return make_uniq<NodeStatistics>(count, count);
 }
@@ -237,6 +234,7 @@ void ReadEdges::PushdownComplexFilter(ClientContext& context, LogicalGet& get, F
         throw InternalException("Bind data is nullptr");
     }
     auto read_bind_data = dynamic_cast<ReadBindData*>(bind_data);
+    GraphArStageScope stage(read_bind_data->timings, GraphArPoint::PushdownFilter, context);
     for (auto& pg : read_bind_data->pgs) {
         if (pg->GetFileType() != graphar::FileType::PARQUET) {
             return;

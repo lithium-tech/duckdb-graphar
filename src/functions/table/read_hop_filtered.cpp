@@ -22,6 +22,7 @@
 #include <graphar/fwd.h>
 
 #include <iostream>
+#include <optional>
 
 namespace duckdb {
 //-------------------------------------------------------------------
@@ -31,7 +32,7 @@ unique_ptr<FunctionData> ReadHopFiltered::BindGraphPath(ClientContext& context, 
                                                         vector<LogicalType>& return_types, vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::BindGraphPath");
     auto bind_data = make_uniq<ReadHopFilteredBindData>();
-    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
+    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
 
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
     bind_data->graph_info_path = bind_data->graph_path;
@@ -43,7 +44,7 @@ unique_ptr<FunctionData> ReadHopFiltered::BindEdgeCatalog(ClientContext& context
                                                           vector<Identifier>& names) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::BindEdgeCatalog");
     auto bind_data = make_uniq<ReadHopFilteredBindData>();
-    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
+    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -108,6 +109,7 @@ void ReadHopFiltered::PushdownComplexFilter(ClientContext& context, LogicalGet& 
         throw InternalException("Bind data is nullptr");
     }
     auto& read_bind_data = bind_data->Cast<ReadHopFilteredBindData>();
+    GraphArStageScope stage(read_bind_data.timings, GraphArPoint::PushdownFilter, context);
     for (size_t i = 0; i < filters.size(); ++i) {
         if (i) read_bind_data.query_filter += " AND ";
         read_bind_data.query_filter += filters[i]->ToString();
@@ -139,6 +141,9 @@ TableFunctionSet ReadHopFiltered::GetFunctions() {
 unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext& context,
                                                                   TableFunctionInitInput& input) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::Init");
+    auto gstate_ptr = std::make_unique<ReadHopFilteredGlobalTableFunctionState>();
+    auto& gstate = *gstate_ptr;
+    GraphArStageScope stage(gstate.timings, GraphArPoint::Init, context);
 
     auto bind_data = input.bind_data->Cast<ReadHopFilteredBindData>();
     bool dst_column_found = true;
@@ -149,10 +154,8 @@ unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext&
         input.column_ids.push_back(bind_data.dst_column_idx);
     }
 
-    auto base_gstate_ptr = Init(context, input);
-    auto& base_gstate = base_gstate_ptr->Cast<ReadBaseGlobalTableFunctionState>();
-    auto gstate_ptr = std::make_unique<ReadHopFilteredGlobalTableFunctionState>(base_gstate);
-    auto& gstate = *gstate_ptr;
+    InitState(context, input, gstate);
+    GraphArTimingScope hop_timer(GraphArPoint::HopState);
 
     gstate.column_ids = input.column_ids;
     gstate.dst_column_found = dst_column_found;
@@ -221,19 +224,22 @@ unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext&
                                                                GlobalTableFunctionState* gstate_ptr) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::InitLocal");
 
-    auto bind_data = input.bind_data->Cast<ReadHopFilteredBindData>();
+    auto& gstate = gstate_ptr->Cast<ReadHopFilteredGlobalTableFunctionState>();
+    GraphArStageScope stage(gstate.timings, GraphArPoint::InitLocal, context.client);
+    auto& bind_data = input.bind_data->Cast<ReadHopFilteredBindData>();
 
     auto lstate_ptr = make_uniq<ReadHopFilteredLocalTableFunctionState>();
     auto& lstate = *lstate_ptr;
-    auto& gstate = gstate_ptr->Cast<ReadHopFilteredGlobalTableFunctionState>();
-    GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::InitLocal);
-    gstate.init_local_count.fetch_add(1, std::memory_order_relaxed);
 
     const auto prop_types_size = gstate.prop_types.size();
     lstate.cur_chunks.resize(prop_types_size);
     lstate.readers.resize(prop_types_size);
 
+    std::optional<GraphArTimingScope> connection_timer(std::in_place, GraphArPoint::CreateConnection);
     auto conn = std::make_shared<Connection>(*context.client.db);
+    connection_timer.reset();
+
+    GraphArTimingScope readers_timer(GraphArPoint::CreateReaders);
     auto edge_reader = DuckEdgeReader::Make(conn, bind_data.GetFullTableName(), gstate.graph_info_path,
                                             gstate.edge_info, gstate.query_filter);
     if (edge_reader.has_error()) {
@@ -292,7 +298,7 @@ idx_t ReadHopFiltered::FetchRowsNum(ReadHopFilteredGlobalTableFunctionState& gst
         size_t first_reader;
         found_reader = false;
         if constexpr (notLocked) {
-            std::lock_guard<std::mutex> guard(gstate.lock);
+            GraphArTimedLock guard(gstate.lock);
 
             for (size_t i = 0; i < lstate.readers.size(); ++i) {
                 if (IsNullPtr(lstate.readers[i])) continue;
@@ -332,7 +338,7 @@ void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input,
     ReadHopFilteredGlobalTableFunctionState& gstate =
         input.global_state->Cast<ReadHopFilteredGlobalTableFunctionState>();
     ReadHopFilteredLocalTableFunctionState& lstate = input.local_state->Cast<ReadHopFilteredLocalTableFunctionState>();
-    GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::Execute);
+    GraphArStageScope stage(gstate.timings, GraphArPoint::Execute, context);
 
     std::string chunk_name = "Chunk RHF " + std::to_string(gstate.chunk_count);
     DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + ": Begin iteration");
@@ -341,7 +347,8 @@ void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input,
     DUCKDB_GRAPHAR_LOG_DEBUG(chunk_name + " num rows pred: " + std::to_string(num_rows));
 
     if (num_rows == 0) {
-        std::lock_guard<std::mutex> guard(gstate.lock);
+        GraphArTimedLock guard(gstate.lock);
+        GraphArTimingScope move_timer(GraphArPoint::MoveReaders);
         while (!gstate.vertexes.empty() && num_rows == 0) {
             num_rows = FetchRowsNum<false>(gstate, lstate);
         }
@@ -377,7 +384,8 @@ void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input,
         }
 
         if (chunk_id_set && GetResultIdx(lstate.cur_chunk_id) < gstate.next_hop_idx) {
-            std::lock_guard<std::mutex> guard(gstate.lock);  // Replace by threadsafe queue like boost
+            GraphArTimedLock guard(gstate.lock);  // Replace by threadsafe queue like boost
+            GraphArTimingScope collect_timer(GraphArPoint::CollectDst);
             for (idx_t i = 0; i < num_rows; i++) {
                 size_t v = lstate.cur_chunks[gstate.special_dst.first]
                                ->data[gstate.special_dst.second]
@@ -399,7 +407,6 @@ void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input,
 
     output.SetChildCardinality(num_rows);
     gstate.total_rows += num_rows;
-    gstate.execute_count.fetch_add(1, std::memory_order_relaxed);
     gstate.chunk_count++;
 }
 

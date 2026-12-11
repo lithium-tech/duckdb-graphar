@@ -1,11 +1,14 @@
 #include "utils/type_info.hpp"
 
+#include "utils/profile_metrics.hpp"
+
 namespace duckdb {
 
 std::unordered_map<std::string, int64_t> duckdb::GetCountClass::count_cache;
 std::mutex duckdb::GetCountClass::count_cache_mutex;
 
 int64_t GetCountClass::GetCount(const TypeInfoPtr& type_info, const std::string& graph_prefix) {
+    GraphArTimingScope timer(GraphArPoint::GetCount);
     std::lock_guard<std::mutex> lock(count_cache_mutex);
     DUCKDB_GRAPHAR_LOG_TRACE("GetCount");
     auto name = std::visit([&](auto& t) { return GraphArFunctions::GetNameFromInfo(t); }, type_info);
@@ -14,6 +17,7 @@ int64_t GetCountClass::GetCount(const TypeInfoPtr& type_info, const std::string&
     if (count_cache.find(cache_key) != count_cache.end()) {
         return count_cache[cache_key];
     }
+    GraphArTimingScope read_timer(GraphArPoint::GetCountRead);
     return count_cache[cache_key] = std::visit(
                [&graph_prefix](auto& type_info) {
                    std::string parsed_prefix;
@@ -54,11 +58,13 @@ int64_t GetCountClass::GetCount(const TypeInfoPtr& type_info, const std::string&
 }
 
 int64_t GetCountClass::GetCount(const std::string& name, const std::string& num_file_path) {
+    GraphArTimingScope timer(GraphArPoint::GetCount);
     std::lock_guard<std::mutex> lock(count_cache_mutex);
     DUCKDB_GRAPHAR_LOG_TRACE("GetCountByPrefix");
     if (count_cache.find(name) != count_cache.end()) {
         return count_cache[name];
     }
+    GraphArTimingScope read_timer(GraphArPoint::GetCountRead);
     // GAR_ASSIGN_OR_RAISE_ERROR(auto num_file_path, type_info->GetVerticesNumFilePath());
     // num_file_path = graph_prefix + "vertex_count";
     GAR_ASSIGN_OR_RAISE_ERROR(auto fs, graphar::FileSystemFromUriOrPath(num_file_path));

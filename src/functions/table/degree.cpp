@@ -39,14 +39,9 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
     const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
 
     auto bind_data = make_uniq<DegreeBindData>();
-    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
+    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     bind_data->file_path = file_path;
-
-    auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
-    if (maybe_graph_info.has_error()) {
-        throw IOException("Failed to load graph info from path: %s", file_path);
-    }
-    bind_data->graph_info = maybe_graph_info.value();
+    bind_data->graph_info = LoadGraphInfo(file_path);
 
     auto edge_info = bind_data->graph_info->GetEdgeInfo(src_type, e_type, dst_type);
     if (!edge_info) {
@@ -71,7 +66,10 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
     return_types.push_back(LogicalType::BIGINT);
     names.push_back("in_degree");
 
-    usage_analytics::EmitGraphOperationEvent(context, "degree", bind_data->file_path);
+    {
+        GraphArTimingScope analytics_timer(GraphArPoint::BindUsageAnalytics);
+        usage_analytics::EmitGraphOperationEvent(context, "degree", bind_data->file_path);
+    }
 
     DUCKDB_GRAPHAR_LOG_DEBUG("Degree::Bind finish");
 
@@ -95,6 +93,7 @@ std::shared_ptr<arrow::ChunkedArray> Degree::GetOffsetColumn(DegreeGlobalState& 
     if (cache.chunk_index == chunk_index && cache.column) {
         return cache.column;
     }
+    GraphArTimingScope timer(GraphArPoint::ReadOffsets);
 
     auto offset_file_result = state.edge_info->GetAdjListOffsetFilePath(chunk_index, adj_list_type);
     if (offset_file_result.has_error()) {
@@ -160,6 +159,7 @@ std::vector<int64_t> Degree::DiffOffsets(const std::shared_ptr<arrow::ChunkedArr
 //-------------------------------------------------------------------
 std::vector<int64_t> Degree::ReadDegrees(DegreeGlobalState& state, graphar::AdjListType adj_list_type,
                                          graphar::IdType start, graphar::IdType end) {
+    GraphArTimingScope timer(GraphArPoint::ReadDegrees);
     if (start >= end) {
         return {};
     }
@@ -201,7 +201,7 @@ unique_ptr<GlobalTableFunctionState> DegreeGlobalTableFunctionState::Init(Client
     auto& bind_data = input.bind_data->Cast<DegreeBindData>();
 
     auto state = make_uniq<DegreeGlobalTableFunctionState>();
-    GraphArTimingScope timer(state->timings, GraphArMetrics::Phase::Init);
+    GraphArStageScope stage(state->timings, GraphArPoint::Init, context);
 
     auto gstate = DegreeGlobalState();
     gstate.edge_info = bind_data.edge_info;
@@ -255,7 +255,7 @@ void Degree::Execute(ClientContext& context, TableFunctionInput& input, DataChun
     DUCKDB_GRAPHAR_LOG_TRACE("Degree::Execute");
 
     DegreeGlobalTableFunctionState& state = input.global_state->Cast<DegreeGlobalTableFunctionState>();
-    GraphArTimingScope timer(state.timings, GraphArMetrics::Phase::Execute);
+    GraphArStageScope stage(state.timings, GraphArPoint::Execute, context);
     DegreeGlobalState& gstate = state.GetState();
 
     // Projection indices within output (or -1 if a logical column is absent).
@@ -330,7 +330,6 @@ void Degree::Execute(ClientContext& context, TableFunctionInput& input, DataChun
     }
 
     output.SetChildCardinality(written);
-    state.execute_count.fetch_add(1, std::memory_order_relaxed);
     gstate.chunk_count++;
 
     DUCKDB_GRAPHAR_LOG_DEBUG("Degree::Execute wrote " + std::to_string(written) + " rows");
@@ -348,13 +347,18 @@ void Degree::PushdownComplexFilter(ClientContext& context, LogicalGet& get, Func
     if (!degree_bind_data) {
         throw InternalException("Degree bind data cast failed");
     }
+    GraphArStageScope stage(degree_bind_data->timings, GraphArPoint::PushdownFilter, context);
     if (!degree_bind_data->vid_ranges.empty()) {
         return;
     }
 
     auto validate = [](const std::string& col, const Value& val) -> bool { return col == GID_COLUMN_INTERNAL; };
 
-    auto pushdown = ExtractVidFilterPushdown(context, filters, validate);
+    VidFilterPushdownResult pushdown;
+    {
+        GraphArTimingScope extract_timer(GraphArPoint::ExtractVids);
+        pushdown = ExtractVidFilterPushdown(context, filters, validate);
+    }
     if (pushdown.consumed) {
         degree_bind_data->filter_pushed = true;
         for (const auto& vid : pushdown.vids) {

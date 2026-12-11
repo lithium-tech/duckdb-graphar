@@ -13,6 +13,7 @@
 #include "storage/graphar_storage.hpp"
 #include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
+#include "utils/profile_metrics.hpp"
 #include "utils/pua_init.hpp"
 
 #include <arrow/filesystem/filesystem.h>
@@ -129,6 +130,7 @@ static void LoadInternal(ExtensionLoader& loader) {
     ReadHopFiltered::Register(loader);
     GraphArInfo::Register(loader);
     ShortestPath::Register(loader);
+    GraphArRegisterMetrics(loader);
 
     StorageExtension::Register(config, "duckdb_graphar", make_shared_ptr<GraphArStorageExtension>());
 }

@@ -137,6 +137,7 @@ public:
     static void SetBindDataByEdgeTable(ClientContext& context, TableFunctionBindInput& input,
                                        HopBaseBindData& bind_data) {
         DUCKDB_GRAPHAR_LOG_TRACE("HopBase::SetDataByEdgeTable");
+        GraphArTimingScope lookup_timer(GraphArPoint::CatalogLookup);
 
         bind_data.table_name = StringValue::Get(input.inputs[0]);
 
@@ -192,6 +193,7 @@ public:
         }
         bind_data.graph_path = file_path;
 
+        GraphArTimingScope load_timer(GraphArPoint::LoadEdgeInfo);
         std::string yaml_content;
         {
             std::string no_url_path;
@@ -281,11 +283,7 @@ public:
         DUCKDB_GRAPHAR_LOG_DEBUG("HopBase looking for: " + src_type + " " + e_type + " " + dst_type + " at " +
                                  file_path);
 
-        auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
-        if (maybe_graph_info.has_error()) {
-            throw IOException("Failed to load graph info from path: %s", file_path);
-        }
-        bind_data.graph_info = maybe_graph_info.value();
+        bind_data.graph_info = LoadGraphInfo(file_path);
 
         bind_data.edge_info = bind_data.graph_info->GetEdgeInfo(src_type, e_type, dst_type);
         if (!bind_data.edge_info) {

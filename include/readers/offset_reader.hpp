@@ -1,6 +1,7 @@
 #pragma once
 
 #include "utils/global_log_manager.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <arrow/api.h>
 
@@ -40,6 +41,7 @@ public:
         graphar::IdType offset_chunk_index = vid / vertex_chunk_size;
 
         if (offset_chunk_index != current_offset_chunk_index) {
+            GraphArTimingScope timer(GraphArPoint::ReadOffsets);
             auto offset_file_path = edge_info->GetAdjListOffsetFilePath(offset_chunk_index, adj_list_type).value();
 
             std::string path = out_prefix + offset_file_path;

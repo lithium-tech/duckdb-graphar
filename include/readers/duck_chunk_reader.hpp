@@ -3,6 +3,7 @@
 
 #include "readers/base_reader.hpp"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <graphar/chunk_info_reader.h>
 #include <graphar/fwd.h>
@@ -39,6 +40,7 @@ public:
     unique_ptr<QueryResult> ReadFileToTable(const std::string& path, const std::vector<duckdb::column_t>& proj_columns,
                                             std::pair<int64_t, int64_t> range = {-1, -1}) {
         auto query_string = query_string_constructor.GetMainQueryString(proj_columns, range);
+        GraphArTimingScope timer(GraphArPoint::NestedQuery);
         auto query_result = conn->Query(query_string, Value(path));
         if (query_result->HasError()) {
             throw std::runtime_error(query_result->GetError());

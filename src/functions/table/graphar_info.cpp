@@ -13,7 +13,7 @@ unique_ptr<FunctionData> GraphArInfo::Bind(ClientContext& context, TableFunction
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArInfo::Bind");
 
     auto bind_data = make_uniq<GraphArInfoBindData>();
-    GraphArTimingScope timer(bind_data->timings, GraphArMetrics::Phase::Bind);
+    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
 
     names.emplace_back("extension_commit");
     return_types.emplace_back(GraphArFunctions::graphArT2duckT("string"));
@@ -26,8 +26,9 @@ unique_ptr<GlobalTableFunctionState> GraphArInfo::Init(ClientContext& context, T
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArInfo::Init");
 
     auto data = make_uniq<GraphArVersionData>();
-    GraphArTimingScope timer(data->timings, GraphArMetrics::Phase::Init);
+    GraphArStageScope stage(data->timings, GraphArPoint::Init, context);
 
+    GraphArTimingScope analytics_timer(GraphArPoint::InitUsageAnalytics);
     usage_analytics::EmitGraphOperationEvent(context, "graphar_info");
     return data;
 }
@@ -36,8 +37,7 @@ void GraphArInfo::Execute(ClientContext& context, TableFunctionInput& data_p, Da
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArInfo::Execute");
 
     auto& data = data_p.global_state->Cast<GraphArVersionData>();
-    GraphArTimingScope timer(data.timings, GraphArMetrics::Phase::Execute);
-    data.execute_count.fetch_add(1, std::memory_order_relaxed);
+    GraphArStageScope stage(data.timings, GraphArPoint::Execute, context);
     if (data.finished.exchange(true, std::memory_order_relaxed)) {
         return;
     }

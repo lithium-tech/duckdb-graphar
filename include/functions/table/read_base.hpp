@@ -45,6 +45,7 @@
 #include <iostream>
 #include <limits>
 #include <mini-yaml/yaml/Yaml.hpp>
+#include <optional>
 #include <sstream>
 #include <unordered_map>
 #include <variant>
@@ -86,6 +87,7 @@ ReaderPtr ConvertReader(graphar::Result<std::shared_ptr<SomeReader>> maybe_reade
 
 static graphar::GetChunkFinalResult GetChunk(ReaderPtr& reader, int64_t num_rows) {
     DUCKDB_GRAPHAR_LOG_TRACE("GetChunk");
+    GraphArTimingScope timer(GraphArPoint::GetChunk);
     return std::visit(
         [&num_rows](auto& r) -> graphar::GetChunkFinalResult {
             auto maybe_chunk = r->GetChunk(num_rows);
@@ -99,6 +101,7 @@ static graphar::GetChunkFinalResult GetChunk(ReaderPtr& reader, int64_t num_rows
 
 static void FilterByRangeVertex(BaseReaderPtr& reader, std::pair<int64_t, int64_t> vid_range,
                                 const std::string& filter_column, std::shared_ptr<graphar::VertexInfo> vertex_info) {
+    GraphArTimingScope timer(GraphArPoint::FilterByRange);
     return std::visit(
         [&](auto& r) {
             if constexpr (requires { r->FilterByRangeVertex(vid_range, filter_column, vertex_info); }) {
@@ -113,6 +116,7 @@ static void FilterByRangeVertex(BaseReaderPtr& reader, std::pair<int64_t, int64_
 static void FilterByRangeEdge(BaseReaderPtr& reader, const std::pair<int64_t, int64_t>& vid_range,
                               const std::string& filter_column, std::shared_ptr<graphar::EdgeInfo> edge_info,
                               const std::string& prefix) {
+    GraphArTimingScope timer(GraphArPoint::FilterByRange);
     return std::visit(
         [&](auto& r) {
             if constexpr (requires { r->FilterByRangeEdge(vid_range, filter_column, edge_info, prefix); }) {
@@ -133,9 +137,11 @@ static bool IsNullPtr(ReaderPtr& reader) {
 }
 
 static bool CheckIfNewFileNeeded(ReaderPtr& reader) {
+    GraphArTimingScope timer(GraphArPoint::CheckNewFile);
     return std::visit([&](auto& r) { return r->CheckIfNewFileNeeded(); }, reader);
 }
 static void AcquirePathUnderLock(ReaderPtr& reader) {
+    GraphArTimingScope timer(GraphArPoint::AcquirePath);
     std::visit([&](auto& r) { r->AcquirePathUnderLock(); }, reader);
 }
 
@@ -183,6 +189,7 @@ static void CopyVidFrom(ReaderPtr& readerSrc, ReaderPtr& readerDst) {
 }
 
 static idx_t GetRowsNum(ReaderPtr& reader) {
+    GraphArTimingScope timer(GraphArPoint::GetRowsNum);
     return std::visit([&](auto& r) { return r->GetRowsNum(); }, reader);
 }
 
@@ -298,7 +305,6 @@ public:
         global_projected_inds = gstate.global_projected_inds;
         local_projected_inds = gstate.local_projected_inds;
         id_columns_num = gstate.id_columns_num;
-        timings = gstate.timings;
     }
 
     idx_t MaxThreads() const override { return MAX_THREADS; }
@@ -342,7 +348,6 @@ public:
         file_reader = lstate_ptr.file_reader;
         cur_chunks = std::move(lstate_ptr.cur_chunks);
         cur_chunk_id = lstate_ptr.cur_chunk_id;
-        timings = lstate_ptr.timings;
     }
 
 private:
@@ -456,6 +461,7 @@ public:
                             unique_ptr<ReadBindData>& bind_data, string function_name, idx_t id_columns_num = 0,
                             idx_t pg_for_id = 0, vector<string> id_columns = {}) {
         DUCKDB_GRAPHAR_LOG_TRACE("ReadBase::SetBindData");
+        GraphArTimingScope timer(GraphArPoint::SetBindData);
 
         const auto& prefix = graph_info->GetPrefix();
         if (!prefix.starts_with("s3://") && std::filesystem::path(prefix).is_relative()) {
@@ -535,6 +541,7 @@ public:
         // 2. Parse YAML from Extra Info for statistics (Min/Max values)
         const auto& extra_info = graph_info->GetExtraInfo();
         if (extra_info.find("statistics") != extra_info.end()) {
+            GraphArTimingScope parse_timer(GraphArPoint::ParseStatistics);
             std::string table_name_key;
             if (bind_data->params.size() == 1) {
                 table_name_key = bind_data->params[0];  // Vertex: Label
@@ -630,9 +637,9 @@ public:
     static unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, const FunctionData* bind_data,
                                                     column_t column_index) {
         DUCKDB_GRAPHAR_LOG_TRACE("ReadBase::GetStatistics");
-        // GraphArQueryTimer timer(context, GraphArMetricName(ReadFinal::GetFunctionName(), "GetStatistics"));
-
         auto& read_bind_data = bind_data->Cast<ReadBindData>();
+        GraphArStageScope stage(read_bind_data.timings, GraphArPoint::Statistics, context);
+
         if (column_index < 0 || column_index >= read_bind_data.GetFlattenPropTypes().size()) {
             return nullptr;
         }
@@ -664,14 +671,19 @@ public:
 
     static unique_ptr<GlobalTableFunctionState> Init(ClientContext& context, TableFunctionInitInput& input) {
         DUCKDB_GRAPHAR_LOG_TRACE("ReadBase::Init");
+        auto gstate_ptr = make_uniq<ReadBaseGlobalTableFunctionState>();
+        GraphArStageScope stage(gstate_ptr->timings, GraphArPoint::Init, context);
+        InitState(context, input, *gstate_ptr);
+        return gstate_ptr;
+    }
 
+    //! Fills a new global state. Wrappers that use a derived state call this
+    //! inside their own stage.init scope.
+    static void InitState(ClientContext& context, TableFunctionInitInput& input,
+                          ReadBaseGlobalTableFunctionState& gstate) {
         auto& bind_data_ref = input.bind_data->Cast<ReadBindData>();
         const auto table_name = bind_data_ref.GetTableName();
         auto bind_data = input.bind_data->Cast<ReadBindData>();
-
-        auto gstate_ptr = make_uniq<ReadBaseGlobalTableFunctionState>();
-        auto& gstate = *gstate_ptr;
-        GraphArTimingScope timer(gstate.timings, GraphArMetrics::Phase::Init);
 
         DUCKDB_GRAPHAR_LOG_DEBUG("Init global state");
 
@@ -684,23 +696,26 @@ public:
         gstate.graph_info = bind_data.graph_info;
         gstate.params = bind_data.params;
 
-        boost::json::object payload;
-        payload["function"] = bind_data.function_name;
-        boost::json::array params;
-        for (const auto& param : bind_data.params) {
-            params.push_back(boost::json::value(param));
+        {
+            GraphArTimingScope analytics_timer(GraphArPoint::InitUsageAnalytics);
+            boost::json::object payload;
+            payload["function"] = bind_data.function_name;
+            boost::json::array params;
+            for (const auto& param : bind_data.params) {
+                params.push_back(boost::json::value(param));
+            }
+            payload["params"] = std::move(params);
+            if (!table_name.empty()) {
+                payload["table"] = table_name;
+            }
+            analytics::usage_analytics::AddSystemInfo(payload);
+            usage_analytics::EnsureInitialized(context);
+            auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
+            const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
+            tracker.emit(
+                analytics::usage_analytics::MakeQuerySession(process_id, usage_analytics::GetActiveQueryId(context)),
+                analytics::usage_analytics::EventCode::Event, std::move(payload));
         }
-        payload["params"] = std::move(params);
-        if (!table_name.empty()) {
-            payload["table"] = table_name;
-        }
-        analytics::usage_analytics::AddSystemInfo(payload);
-        usage_analytics::EnsureInitialized(context);
-        auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
-        const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
-        tracker.emit(
-            analytics::usage_analytics::MakeQuerySession(process_id, usage_analytics::GetActiveQueryId(context)),
-            analytics::usage_analytics::EventCode::Event, std::move(payload));
 
         const auto prop_types_size = bind_data.prop_types.size();
         vector<idx_t> columns_pref_num(prop_types_size + 1);
@@ -721,6 +736,7 @@ public:
         const bool has_filter = filter_column != "";
         const idx_t num_ranges = has_filter ? vid_ranges.size() : 1;
 
+        std::optional<GraphArTimingScope> readers_timer(std::in_place, GraphArPoint::CreateBaseReaders);
         if (gstate.column_ids.empty() ||
             gstate.column_ids.size() == 1 && gstate.column_ids[0] == COLUMN_IDENTIFIER_ROW_ID) {
             DUCKDB_GRAPHAR_LOG_DEBUG("Returning any column");
@@ -756,11 +772,13 @@ public:
                 }
             }
         }
+        readers_timer.reset();
 
         DUCKDB_GRAPHAR_LOG_DEBUG("readers num: " + std::to_string(gstate.base_readers.size()));
 
         if (has_filter) {
             DUCKDB_GRAPHAR_LOG_TRACE("Filters found");
+            GraphArTimingScope filter_timer(GraphArPoint::SetFilter);
             // The upper bound for a valid vid is the vertex count of the filtered
             // type, not the edge count. For edge tables pick the src/dst vertex type.
             const auto& prefix = bind_data.GetGraphInfo()->GetPrefix();
@@ -794,27 +812,32 @@ public:
         gstate.local_projected_inds = std::move(local_projected_inds);
 
         DUCKDB_GRAPHAR_LOG_DEBUG("::Init Done");
-
-        return gstate_ptr;
     }
 
     static unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext& context, TableFunctionInitInput& input,
                                                          GlobalTableFunctionState* gstate_ptr) {
         DUCKDB_GRAPHAR_LOG_TRACE("ReadBase::LocalInit");
-
-        auto bind_data = input.bind_data->Cast<ReadBindData>();
-
-        auto lstate_ptr = make_uniq<ReadBaseLocalTableFunctionState>();
-        auto& lstate = *lstate_ptr;
         auto& gstate = gstate_ptr->Cast<ReadBaseGlobalTableFunctionState>();
-        GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::InitLocal);
-        gstate.init_local_count.fetch_add(1, std::memory_order_relaxed);
+        GraphArStageScope stage(gstate.timings, GraphArPoint::InitLocal, context.client);
+        auto lstate_ptr = make_uniq<ReadBaseLocalTableFunctionState>();
+        InitLocalState(context, gstate, *lstate_ptr);
+        return lstate_ptr;
+    }
 
-        lstate.file_reader = std::make_shared<DuckParquetFileReader>(std::make_shared<Connection>(*context.client.db));
+    //! Fills a new local state. Wrappers that use a derived state call this
+    //! inside their own stage.init_local scope.
+    static void InitLocalState(ExecutionContext& context, ReadBaseGlobalTableFunctionState& gstate,
+                               ReadBaseLocalTableFunctionState& lstate) {
+        {
+            GraphArTimingScope connection_timer(GraphArPoint::CreateConnection);
+            lstate.file_reader =
+                std::make_shared<DuckParquetFileReader>(std::make_shared<Connection>(*context.client.db));
+        }
         const auto prop_types_size = gstate.prop_types.size();
         lstate.cur_chunks.resize(prop_types_size);
         lstate.readers.resize(prop_types_size);
 
+        GraphArTimingScope readers_timer(GraphArPoint::CreateReaders);
         for (idx_t i = 0; i < prop_types_size; ++i) {
             if (gstate.local_projected_inds[i].empty()) {
                 continue;
@@ -822,8 +845,6 @@ public:
             lstate.readers[i] = std::move(GetReader(context.client, gstate, lstate, i, gstate.filter_column));
             SelectColumns(lstate.readers[i], gstate.local_projected_inds[i]);
         }
-
-        return lstate_ptr;
     }
 
     static void Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
@@ -831,7 +852,7 @@ public:
 
         ReadBaseGlobalTableFunctionState& gstate = input.global_state->Cast<ReadBaseGlobalTableFunctionState>();
         ReadBaseLocalTableFunctionState& lstate = input.local_state->Cast<ReadBaseLocalTableFunctionState>();
-        GraphArTimingScope timer(lstate.timings, GraphArMetrics::Phase::Execute);
+        GraphArStageScope stage(gstate.timings, GraphArPoint::Execute, context);
 
         DUCKDB_GRAPHAR_LOG_DEBUG("Chunk " + std::to_string(gstate.chunk_count) + ": Begin iteration");
 
@@ -844,7 +865,7 @@ public:
         }
 
         if (needs_new_file) {
-            std::lock_guard<std::mutex> guard(gstate.lock);
+            GraphArTimedLock guard(gstate.lock);
             for (auto& reader : lstate.readers) {
                 if (IsNullPtr(reader)) continue;
                 AcquirePathUnderLock(reader);
@@ -882,7 +903,6 @@ public:
 
         output.SetChildCardinality(num_rows);
         gstate.total_rows += num_rows;
-        gstate.execute_count.fetch_add(1, std::memory_order_relaxed);
         DUCKDB_GRAPHAR_LOG_DEBUG("Size of chunk: " + std::to_string(num_rows) +
                                  " Total size: " + std::to_string(gstate.total_rows))
         gstate.chunk_count++;
@@ -891,12 +911,14 @@ public:
     template <typename ValidateFunc>
     static void PushdownComplexFilterImpl(ClientContext& context, ReadBindData& read_bind_data,
                                           vector<unique_ptr<Expression>>& filters, ValidateFunc validate_and_extract) {
-        // GraphArQueryTimer timer(context, GraphArMetricName(gstate.function_name, "PushdownComplexFilterImpl"));
-
         if (!read_bind_data.vid_ranges.empty()) {
             return;
         }
-        auto pushdown = ExtractVidFilterPushdown(context, filters, validate_and_extract);
+        VidFilterPushdownResult pushdown;
+        {
+            GraphArTimingScope extract_timer(GraphArPoint::ExtractVids);
+            pushdown = ExtractVidFilterPushdown(context, filters, validate_and_extract);
+        }
         if (pushdown.consumed) {
             read_bind_data.filter_column = pushdown.matched_column;
             int64_t vertex_num = 0;

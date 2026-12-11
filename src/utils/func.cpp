@@ -1,6 +1,7 @@
 #include "utils/func.hpp"
 
 #include "utils/global_log_manager.hpp"
+#include "utils/profile_metrics.hpp"
 #include "utils/type_info.hpp"
 
 #include <arrow/c/bridge.h>
@@ -186,8 +187,18 @@ std::string GetYamlContent(const std::string& path) {
     return content_result.value();
 }
 
+std::shared_ptr<graphar::GraphInfo> LoadGraphInfo(const std::string& path) {
+    GraphArTimingScope timer(GraphArPoint::LoadGraphInfo);
+    auto maybe_graph_info = graphar::GraphInfo::Load(path);
+    if (maybe_graph_info.has_error()) {
+        throw IOException("Failed to load graph info from path: %s", path);
+    }
+    return maybe_graph_info.value();
+}
+
 void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, const std::vector<column_t>& column_ids,
                                   ClientContext& context) {
+    GraphArTimingScope timer(GraphArPoint::ArrowToDuck);
     auto schema = table.schema();
 
     ArrowSchema c_schema;

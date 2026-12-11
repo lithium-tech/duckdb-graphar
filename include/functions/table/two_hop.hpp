@@ -29,13 +29,18 @@ public:
     TwoHopLocalTableFunctionState(const std::shared_ptr<graphar::EdgeInfo> edge_info,
                                   const std::string& edge_info_prefix, ExecutionContext& context) {
         DUCKDB_GRAPHAR_LOG_TRACE("TwoHopLocalTableFunctionState");
-        reader = make_uniq<LowEdgeReaderByVertex>(edge_info, edge_info_prefix, graphar::AdjListType::ordered_by_source);
+        {
+            GraphArTimingScope readers_timer(GraphArPoint::CreateReaders);
+            reader =
+                make_uniq<LowEdgeReaderByVertex>(edge_info, edge_info_prefix, graphar::AdjListType::ordered_by_source);
+        }
+        GraphArTimingScope connection_timer(GraphArPoint::CreateConnection);
         reader->conn = make_uniq<Connection>(*context.client.db);
     }
 
     void MoveReader(TwoHopGlobalTableFunctionState& gstate) {
         DUCKDB_GRAPHAR_LOG_TRACE("TwoHopLocalTableFunctionState::MoveReader");
-        std::lock_guard<std::mutex> lock(gstate.lock);
+        GraphArTimedLock lock(gstate.lock);
 
         DUCKDB_GRAPHAR_LOG_DEBUG(
             "TwoHopLocalTableFunctionState::MoveReader - vertexes size=" + std::to_string(gstate.vertexes.size()) +

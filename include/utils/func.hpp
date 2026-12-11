@@ -17,6 +17,7 @@
 #include <duckdb/planner/extension_callback.hpp>
 
 #include <graphar/api/arrow_reader.h>
+#include <graphar/graph_info.h>
 #include <graphar/reader_util.h>
 #include <graphar/types.h>
 
@@ -119,6 +120,10 @@ inline void PrintArrowTable(const std::shared_ptr<arrow::Table>& table, int64_t 
 }
 
 std::string GetYamlContent(const std::string& path);
+
+//! Loads the graph info YAML (and the vertex/edge YAMLs it points to), timed as
+//! bind.load_graph_info. Throws IOException on failure.
+std::shared_ptr<graphar::GraphInfo> LoadGraphInfo(const std::string& path);
 
 void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, const std::vector<column_t>& column_ids,
                                   ClientContext& context);

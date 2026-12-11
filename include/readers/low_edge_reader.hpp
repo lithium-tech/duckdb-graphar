@@ -2,12 +2,15 @@
 
 #include "readers/offset_reader.hpp"
 #include "utils/global_log_manager.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <duckdb/main/connection.hpp>
 #include <duckdb/main/query_result.hpp>
 
 #include <graphar/api/info.h>
 #include <graphar/reader_util.h>
+
+#include <optional>
 
 namespace duckdb {
 
@@ -63,8 +66,10 @@ public:
         }
 
         if (vertex_chunk_index != cached_vertex_chunk_index) {
+            std::optional<GraphArTimingScope> chunk_num_timer(std::in_place, GraphArPoint::EdgeChunkNum);
             auto maybe_edge_chunk_num =
                 graphar::util::GetEdgeChunkNum(original_prefix, edge_info, adj_list_type, vertex_chunk_index);
+            chunk_num_timer.reset();
 
             // Distinguish an error from a legitimate "no edges in this vertex
             // chunk" result (value <= 0): an error must be surfaced, not
@@ -129,7 +134,10 @@ public:
         auto count = offset.second - offset.first;
         DUCKDB_GRAPHAR_LOG_DEBUG("Executing query with " + std::to_string(paths_val.size()) + " files");
         Value path_list_val = Value::LIST(paths_val);
-        result = std::move(conn->Query(query, path_list_val, offset_in_chunk, count));
+        {
+            GraphArTimingScope query_timer(GraphArPoint::NestedQuery);
+            result = std::move(conn->Query(query, path_list_val, offset_in_chunk, count));
+        }
 
         if (result && result->HasError()) {
             throw std::runtime_error("LowEdgeReaderByVertex query failed: " + result->GetError());

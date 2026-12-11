@@ -5,6 +5,7 @@
 #include "storage/graphar_table_information.hpp"
 #include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp>
 #include <duckdb/common/multi_file/multi_file_reader.hpp>
@@ -38,6 +39,8 @@ TableFunction GraphArTableEntry::GetScanFunction(ClientContext& context, unique_
                                                  const EntryLookupInfo& lookup) {
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArTableEntry::GetScanFunction");
     auto bind_data_ = make_uniq<ReadBindData>();
+    // Bind time of a catalog table: the table function itself has no Bind.
+    GraphArTimingTarget target(&bind_data_->timings, context);
     auto tmp_table_info = table_info.lock();
     const auto graph_info = tmp_table_info->GetCatalog().GetGraphInfo();
     const auto& type_info = tmp_table_info->GetTypeInfo();

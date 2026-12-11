@@ -4,6 +4,7 @@
 #include "storage/graphar_transaction_manager.hpp"
 #include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
@@ -20,6 +21,7 @@ static unique_ptr<Catalog> GraphArAttach(optional_ptr<StorageExtensionInfo> stor
                                          AttachedDatabase& db, const string& name, AttachInfo& info,
                                          AttachOptions& attach_options) {
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArAttach");
+    GraphArQueryTimer timer(context, GraphArMetrics::ATTACH_METRIC);
     auto maybe_graph_info = graphar::GraphInfo::Load(info.path);
     if (maybe_graph_info.has_error()) {
         throw IOException("Failed to load graph info from path: %s because of %s", info.path,

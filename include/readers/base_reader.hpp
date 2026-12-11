@@ -3,6 +3,7 @@
 #include "readers/vids_reader.hpp"
 #include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <graphar/arrow/chunk_reader.h>
 #include <graphar/chunk_info_reader.h>
@@ -12,6 +13,7 @@
 
 #include <duckdb.hpp>
 #include <mutex>
+#include <optional>
 
 namespace graphar {
 
@@ -63,6 +65,9 @@ public:
     }
 
     GetChunkResult<ChunkType> GetChunk() {
+        // For arrow readers this reads the whole chunk file, for chunk-info
+        // readers it only builds the path.
+        duckdb::GraphArTimingScope timer(duckdb::GraphArPoint::GraphArGetChunk);
         std::lock_guard<std::mutex> lock(chunk_mutex);
         GetChunkResult<ChunkType> cur_result;
         if (filter_info && local_chunk_count == filter_info->total_chunks) {
@@ -136,8 +141,10 @@ public:
         }
         local_chunk_count = 0;
         const auto chunk_size = edge_info->GetChunkSize();
+        std::optional<duckdb::GraphArTimingScope> offsets_timer(std::in_place, duckdb::GraphArPoint::ReadOffsets);
         GAR_ASSIGN_OR_RAISE_ERROR(auto offset_pair, graphar::util::GetAdjListOffsetOfVertex(
                                                         edge_info, prefix, adj_list_type, vid_range.first));
+        offsets_timer.reset();
         filter_info = std::make_unique<FilterInfo>();
         if (offset_pair.first >= offset_pair.second) {
             filter_info->total_chunks = 0;
