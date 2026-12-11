@@ -4,25 +4,10 @@
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
 
-#include <arrow/c/bridge.h>
-
-#include <duckdb/common/named_parameter_map.hpp>
-#include <duckdb/function/table/arrow.hpp>
-#include <duckdb/function/table_function.hpp>
-#include <duckdb/planner/expression/bound_comparison_expression.hpp>
-#include <duckdb/planner/expression/bound_constant_expression.hpp>
-#include <duckdb/planner/expression/bound_function_expression.hpp>
-#include <duckdb/planner/expression/bound_operator_expression.hpp>
 #include <duckdb/storage/statistics/node_statistics.hpp>
 
-#include <graphar/api/arrow_reader.h>
-#include <graphar/api/high_level_reader.h>
-#include <graphar/arrow/chunk_reader.h>
-#include <graphar/expression.h>
-#include <graphar/filesystem.h>
-#include <graphar/fwd.h>
-
-#include <set>
+#include <algorithm>
+#include <iterator>
 
 namespace duckdb {
 //-------------------------------------------------------------------

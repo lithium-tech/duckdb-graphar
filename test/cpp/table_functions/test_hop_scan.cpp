@@ -1,5 +1,9 @@
 #include "basic_graphar_fixture.hpp"
+
 #include "functions/table/read_hop_filtered.hpp"
+
+#include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 #include <duckdb/common/vector_size.hpp>
 #include <duckdb/main/extension_helper.hpp>
@@ -8,11 +12,8 @@
 #include <duckdb/planner/operator/logical_get.hpp>
 
 #include <graphar/filesystem.h>
-#include <graphar/writer_util.h>
 
 #include <array>
-#include <catch2/catch_template_test_macros.hpp>
-#include <catch2/catch_test_macros.hpp>
 
 TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserves edge multisets",
                           "[two_hop][read_hop_filtered]", FILE_TYPES_FOR_TEST) {

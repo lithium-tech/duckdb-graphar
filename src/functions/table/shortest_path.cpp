@@ -5,15 +5,12 @@
 #include "storage/graphar_table_entry.hpp"
 #include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
-#include "utils/type_info.hpp"
 
-#include <duckdb/catalog/catalog.hpp>
 #include <duckdb/common/named_parameter_map.hpp>
 #include <duckdb/common/vector/flat_vector.hpp>
 #include <duckdb/parser/qualified_name.hpp>
 #include <duckdb/planner/binder.hpp>
 
-#include <graphar/graph_info.h>
 #include <graphar/high-level/graph_reader.h>
 
 #include <algorithm>

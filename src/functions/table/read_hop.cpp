@@ -1,25 +1,10 @@
 #include "functions/table/read_hop.hpp"
 
 #include "readers/adjacency_scan.hpp"
-#include "storage/graphar_catalog.hpp"
-#include "storage/graphar_schema_entry.hpp"
-#include "utils/benchmark.hpp"
 #include "utils/func.hpp"
 
-#include <arrow/c/bridge.h>
-
-#include <duckdb/common/named_parameter_map.hpp>
-#include <duckdb/function/table/arrow.hpp>
-#include <duckdb/function/table_function.hpp>
-#include <duckdb/planner/expression/bound_comparison_expression.hpp>
-
-#include <graphar/api/arrow_reader.h>
-#include <graphar/api/high_level_reader.h>
-#include <graphar/arrow/chunk_reader.h>
-#include <graphar/expression.h>
-#include <graphar/fwd.h>
-
-#include <iostream>
+#include <algorithm>
+#include <iterator>
 
 namespace duckdb {
 //-------------------------------------------------------------------

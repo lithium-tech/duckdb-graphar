@@ -1,5 +1,9 @@
 #include "utils/type_info.hpp"
 
+#include "utils/func.hpp"
+
+#include <duckdb/common/exception.hpp>
+
 #include <graphar/reader_util.h>
 
 #include <limits>

@@ -5,8 +5,6 @@
 #include <duckdb/catalog/catalog_entry/view_catalog_entry.hpp>
 #include <duckdb/common/case_insensitive_map.hpp>
 
-#include <graphar/graph_info.h>
-
 #include <mutex>
 
 namespace duckdb {

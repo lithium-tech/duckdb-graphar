@@ -3,15 +3,13 @@
 #include "functions/table/read_base.hpp"
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_schema_entry.hpp"
-#include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
 
 #include <arrow/util/uri.h>
 
-#include <duckdb/function/table_function.hpp>
+#include <duckdb/catalog/entry_lookup_info.hpp>
 
 #include <graphar/filesystem.h>
-#include <graphar/graph_info.h>
 
 #include <algorithm>
 #include <filesystem>

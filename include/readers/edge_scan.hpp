@@ -6,21 +6,24 @@
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
 
+#include <arrow/api.h>
 #include <arrow/compute/api.h>
 
+#include <duckdb/common/exception.hpp>
 #include <duckdb/common/vector_operations/vector_operations.hpp>
+#include <duckdb/execution/execution_context.hpp>
 #include <duckdb/execution/expression_executor.hpp>
-#include <duckdb/function/table_function.hpp>
 #include <duckdb/main/connection.hpp>
+#include <duckdb/main/database.hpp>
 #include <duckdb/main/query_result_stream.hpp>
-#include <duckdb/parallel/interrupt.hpp>
 #include <duckdb/parser/keyword_helper.hpp>
 #include <duckdb/planner/expression/bound_comparison_expression.hpp>
 #include <duckdb/planner/expression/bound_conjunction_expression.hpp>
 #include <duckdb/planner/table_filter_state.hpp>
 #include <duckdb/storage/table/column_segment.hpp>
 
-#include <graphar/reader_util.h>
+#include <graphar/filesystem.h>
+#include <graphar/graph_info.h>
 
 #include <algorithm>
 #include <atomic>

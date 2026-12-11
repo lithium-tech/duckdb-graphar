@@ -1,20 +1,9 @@
 #include "storage/graphar_schema_entry.hpp"
 
-#include "storage/graphar_catalog.hpp"
-#include "storage/graphar_table_entry.hpp"
 #include "utils/global_log_manager.hpp"
 
-#include <duckdb/common/unordered_set.hpp>
-#include <duckdb/parser/constraints/list.hpp>
-#include <duckdb/parser/parsed_data/alter_info.hpp>
-#include <duckdb/parser/parsed_data/alter_table_info.hpp>
-#include <duckdb/parser/parsed_data/create_index_info.hpp>
-#include <duckdb/parser/parsed_data/create_view_info.hpp>
-#include <duckdb/parser/parsed_data/drop_info.hpp>
-#include <duckdb/parser/tokens.hpp>
-#include <duckdb/planner/parsed_data/bound_create_table_info.hpp>
-
-#include <iostream>
+#include <duckdb/catalog/catalog_transaction.hpp>
+#include <duckdb/catalog/entry_lookup_info.hpp>
 
 namespace duckdb {
 

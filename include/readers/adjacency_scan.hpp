@@ -3,6 +3,10 @@
 #include "readers/edge_scan.hpp"
 #include "readers/offset_reader.hpp"
 
+#include <duckdb/parallel/interrupt.hpp>
+
+#include <graphar/reader_util.h>
+
 namespace duckdb::graphar_scan {
 
 class HopScanGlobal final : public GlobalTableFunctionState, public GraphScanLayout {

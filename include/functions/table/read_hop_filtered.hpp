@@ -3,17 +3,8 @@
 #include "functions/table/hop_base.hpp"
 #include "functions/table/read_base.hpp"
 
-#include <duckdb/common/named_parameter_map.hpp>
-#include <duckdb/function/table/arrow/arrow_duck_schema.hpp>
-#include <duckdb/function/table_function.hpp>
-#include <duckdb/main/extension/extension_loader.hpp>
-
-#include <graphar/api/high_level_reader.h>
-#include <graphar/arrow/chunk_reader.h>
-#include <graphar/graph_info.h>
-
-#include <cassert>
-#include <cxxabi.h>
+#include <duckdb/function/function_set.hpp>
+#include <duckdb/planner/expression.hpp>
 
 namespace duckdb {
 

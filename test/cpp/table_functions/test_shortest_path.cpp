@@ -1,13 +1,13 @@
 #define CATCH_CONFIG_MAIN
-#include <catch2/catch_test_macros.hpp>
-#include <catch2/catch_template_test_macros.hpp>
-#include <catch2/benchmark/catch_benchmark.hpp>
 
-#include <filesystem>
-#include <iostream>
+#include "functions/table/shortest_path.hpp"
 
 #include "table_functions_fixture.hpp"
-#include "functions/table/shortest_path.hpp"
+
+#include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <duckdb/common/vector/flat_vector.hpp>
 
 using namespace duckdb;
 using namespace graphar;

@@ -1,23 +1,20 @@
 #pragma once
+
 #include "duckdb.hpp"
 
 #include <arrow/api.h>
-#include <arrow/compute/api.h>
-#include <arrow/table.h>
+
+#include <catch2/catch_test_macros.hpp>
 
 #include <graphar/api/high_level_writer.h>
-#include <graphar/graph_info.h>
-#include <graphar/status.h>
 
 #include <atomic>
-#include <cassert>
-#include <catch2/catch_test_macros.hpp>
 #include <concepts>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
-#include <sstream>
+#include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <variant>
 
 using PropertyValue = std::variant<int32_t, int64_t, float, double, std::string, bool>;

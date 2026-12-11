@@ -1,13 +1,9 @@
-#include <catch2/catch_test_macros.hpp>
-#include <catch2/benchmark/catch_benchmark.hpp>
-
-#include "duckdb_graphar_extension.hpp"
 #include "storage/graphar_catalog.hpp"
-#include "storage/graphar_schema_entry.hpp"
-#include "storage/graphar_storage.hpp"
 
-#include <duckdb.hpp>
-#include <duckdb/catalog/catalog.hpp>
+#include "storage/graphar_schema_entry.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
 #include <duckdb/common/exception/catalog_exception.hpp>
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/main/database_manager.hpp>
@@ -18,6 +14,7 @@
 #include <duckdb/planner/parsed_data/bound_create_table_info.hpp>
 
 #include <barrier>
+#include <duckdb.hpp>
 #include <future>
 
 using namespace duckdb;

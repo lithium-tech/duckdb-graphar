@@ -1,17 +1,16 @@
 #include "utils/func.hpp"
 
+#include <arrow/api.h>
 #include <arrow/c/bridge.h>
 
-#include <duckdb/common/types.hpp>
-#include <duckdb/common/types/data_chunk.hpp>
+#include <duckdb/common/exception.hpp>
 #include <duckdb/function/table/arrow.hpp>
-#include <duckdb/function/table_function.hpp>
+#include <duckdb/function/table/arrow/arrow_type_info.hpp>
+#include <duckdb/function/table/arrow/enum/arrow_type_info_type.hpp>
 
 #include <graphar/graph_info.h>
-#include <graphar/types.h>
 
 #include <algorithm>
-#include <duckdb.hpp>
 
 namespace duckdb {
 

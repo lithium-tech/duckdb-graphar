@@ -1,15 +1,10 @@
 #pragma once
 
-#include "utils/func.hpp"
-#include "utils/global_log_manager.hpp"
-
 #include <graphar/graph_info.h>
 
 #include <map>
-#include <memory>
 #include <mutex>
 #include <optional>
-#include <unordered_map>
 #include <variant>
 
 namespace duckdb {

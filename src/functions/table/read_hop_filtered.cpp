@@ -1,7 +1,7 @@
 #include "functions/table/read_hop_filtered.hpp"
 
 #include "readers/adjacency_scan.hpp"
-#include "utils/pua_init.hpp"
+#include "utils/func.hpp"
 
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/binder.hpp>
@@ -9,6 +9,9 @@
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <duckdb/planner/expression_binder/where_binder.hpp>
 #include <duckdb/planner/expression_iterator.hpp>
+
+#include <algorithm>
+#include <iterator>
 
 namespace duckdb {
 

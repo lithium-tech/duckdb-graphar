@@ -7,8 +7,8 @@
 
 #include <duckdb/common/exception.hpp>
 
-#include <graphar/api/info.h>
 #include <graphar/filesystem.h>
+#include <graphar/graph_info.h>
 
 #include <algorithm>
 #include <memory>

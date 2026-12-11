@@ -1,9 +1,8 @@
 #include "functions/table/graphar_info.hpp"
 
 #include "utils/func.hpp"
+#include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
-
-#include <cstdint>
 
 namespace duckdb {
 

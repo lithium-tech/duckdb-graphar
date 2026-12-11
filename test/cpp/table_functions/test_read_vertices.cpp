@@ -1,13 +1,15 @@
 #define CATCH_CONFIG_MAIN
-#include <catch2/catch_test_macros.hpp>
-#include <catch2/catch_template_test_macros.hpp>
-#include <catch2/benchmark/catch_benchmark.hpp>
 
-#include <filesystem>
-#include <iostream>
+#include "functions/table/read_vertices.hpp"
 
 #include "table_functions_fixture.hpp"
-#include "functions/table/read_vertices.hpp"
+#include "utils/func.hpp"
+
+#include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <duckdb/execution/execution_context.hpp>
+#include <duckdb/parallel/thread_context.hpp>
 
 using namespace duckdb;
 using namespace graphar;

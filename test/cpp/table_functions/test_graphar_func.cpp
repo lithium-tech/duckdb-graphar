@@ -1,9 +1,11 @@
-#include "utils/func.hpp"
 #include "functions/table/read_base.hpp"
-#include "readers/offset_reader.hpp"
 
-#include <duckdb/common/exception.hpp>
+#include "readers/offset_reader.hpp"
+#include "utils/func.hpp"
+
 #include <catch2/catch_test_macros.hpp>
+
+#include <algorithm>
 
 using namespace duckdb;
 

@@ -3,14 +3,15 @@
 #include "readers/offset_reader.hpp"
 #include "readers/scan_spec.hpp"
 #include "utils/benchmark.hpp"
+#include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 #include "utils/type_info.hpp"
 
-#include <duckdb/common/named_parameter_map.hpp>
 #include <duckdb/common/vector/flat_vector.hpp>
 #include <duckdb/execution/expression_executor.hpp>
 #include <duckdb/storage/statistics/node_statistics.hpp>
 
+#include <algorithm>
 #include <numeric>
 #include <optional>
 

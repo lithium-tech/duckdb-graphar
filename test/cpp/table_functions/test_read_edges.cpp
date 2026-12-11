@@ -1,14 +1,16 @@
 #define CATCH_CONFIG_MAIN
+
 #include "functions/table/read_edges.hpp"
+
 #include "table_functions_fixture.hpp"
+#include "utils/func.hpp"
 
-#include <duckdb/main/extension_helper.hpp>
-
-#include <catch2/benchmark/catch_benchmark.hpp>
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
-#include <filesystem>
-#include <iostream>
+
+#include <duckdb/execution/execution_context.hpp>
+#include <duckdb/main/extension_helper.hpp>
+#include <duckdb/parallel/thread_context.hpp>
 
 using namespace duckdb;
 using namespace graphar;

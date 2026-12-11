@@ -1,27 +1,12 @@
 #pragma once
 
-#include "readers/offset_reader.hpp"
-#include "utils/global_log_manager.hpp"
+#include <arrow/table.h>
 
-#include <arrow/api.h>
-#include <arrow/filesystem/s3fs.h>
-#include <arrow/scalar.h>
-
-#include <duckdb/common/identifier.hpp>
 #include <duckdb/common/types.hpp>
 #include <duckdb/common/types/data_chunk.hpp>
-#include <duckdb/common/types/value.hpp>
-#include <duckdb/function/table/arrow.hpp>
-#include <duckdb/function/table/arrow/arrow_type_info.hpp>
-#include <duckdb/function/table/arrow/enum/arrow_type_info_type.hpp>
-#include <duckdb/planner/extension_callback.hpp>
+#include <duckdb/function/table/arrow/arrow_duck_schema.hpp>
 
-#include <graphar/api/arrow_reader.h>
-#include <graphar/reader_util.h>
 #include <graphar/types.h>
-
-#include <iostream>
-#include <math.h>
 
 namespace duckdb {
 

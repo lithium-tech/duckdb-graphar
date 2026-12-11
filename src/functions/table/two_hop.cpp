@@ -1,23 +1,9 @@
 #include "functions/table/two_hop.hpp"
 
-#include "functions/table/hop_base.hpp"
 #include "readers/adjacency_scan.hpp"
-#include "storage/graphar_catalog.hpp"
-#include "storage/graphar_schema_entry.hpp"
-#include "utils/benchmark.hpp"
 #include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
-
-#include <duckdb/common/named_parameter_map.hpp>
-#include <duckdb/common/vector_size.hpp>
-#include <duckdb/function/table/arrow.hpp>
-#include <duckdb/function/table_function.hpp>
-
-#include <graphar/api/high_level_reader.h>
-#include <graphar/graph_info.h>
-
-#include <iostream>
 
 namespace duckdb {
 //-------------------------------------------------------------------

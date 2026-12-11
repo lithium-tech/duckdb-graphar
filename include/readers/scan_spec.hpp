@@ -4,7 +4,6 @@
 
 #include <duckdb/common/types/data_chunk.hpp>
 #include <duckdb/common/types/value.hpp>
-#include <duckdb/common/vector_operations/vector_operations.hpp>
 #include <duckdb/function/table_function.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/planner/expression/bound_comparison_expression.hpp>
@@ -22,7 +21,9 @@
 #include <duckdb/storage/statistics/numeric_stats.hpp>
 #include <duckdb/storage/table/column_segment.hpp>
 
-#include <graphar/graph_info.h>
+#include <graphar/types.h>
+
+#include <algorithm>
 
 namespace duckdb::graphar_scan {
 

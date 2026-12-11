@@ -2,11 +2,10 @@
 
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/identifier.hpp>
-#include <duckdb/common/types.hpp>
 #include <duckdb/common/types/value.hpp>
+#include <duckdb/main/client_context.hpp>
 
 #include <chrono>
-#include <duckdb.hpp>
 #include <string>
 
 namespace duckdb {

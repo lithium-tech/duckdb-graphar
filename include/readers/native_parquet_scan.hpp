@@ -4,8 +4,10 @@
 
 #include <duckdb/catalog/catalog.hpp>
 #include <duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp>
+#include <duckdb/common/exception.hpp>
 #include <duckdb/common/multi_file/table_function_multi_file.hpp>
 #include <duckdb/common/types/data_chunk.hpp>
+#include <duckdb/execution/execution_context.hpp>
 #include <duckdb/function/partition_stats.hpp>
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/profiler/profiling_node.hpp>
@@ -16,6 +18,7 @@
 #include <duckdb/storage/statistics/base_statistics.hpp>
 #include <duckdb/storage/storage_index.hpp>
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 

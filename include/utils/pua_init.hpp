@@ -5,7 +5,6 @@
 #include "usage_analytics/usage_analytics.h"
 
 #include <duckdb/main/client_context.hpp>
-#include <duckdb/main/config.hpp>
 
 #include <mutex>
 

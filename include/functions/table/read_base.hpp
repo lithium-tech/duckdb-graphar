@@ -2,46 +2,29 @@
 
 #include "usage_analytics/system_info.h"
 #include "usage_analytics/usage_analytics.h"
-#include "utils/benchmark.hpp"
 #include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 #include "utils/type_info.hpp"
 
-#include <arrow/c/bridge.h>
+#include <boost/json/array.hpp>
 
-#include <duckdb/common/named_parameter_map.hpp>
-#include <duckdb/execution/expression_executor.hpp>
-#include <duckdb/function/table/arrow.hpp>
+#include <duckdb/common/exception.hpp>
 #include <duckdb/function/table_function.hpp>
 #include <duckdb/main/extension/extension_loader.hpp>
-#include <duckdb/planner/expression.hpp>
-#include <duckdb/planner/expression/bound_comparison_expression.hpp>
-#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
-#include <duckdb/planner/expression/bound_constant_expression.hpp>
-#include <duckdb/planner/expression/bound_function_expression.hpp>
-#include <duckdb/planner/expression/bound_operator_expression.hpp>
 #include <duckdb/storage/statistics/numeric_stats.hpp>
 
-#include <graphar/api/arrow_reader.h>
-#include <graphar/api/high_level_reader.h>
-#include <graphar/arrow/chunk_reader.h>
-#include <graphar/expression.h>
-#include <graphar/fwd.h>
-#include <graphar/graph_info.h>
-#include <graphar/reader_util.h>
+#include <mini-yaml/yaml/Yaml.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <exception>
 #include <filesystem>
-#include <iostream>
 #include <limits>
-#include <mini-yaml/yaml/Yaml.hpp>
-#include <sstream>
-#include <unordered_map>
-#include <variant>
+#include <type_traits>
+#include <utility>
 
 namespace duckdb {
 

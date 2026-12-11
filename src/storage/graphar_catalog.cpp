@@ -1,21 +1,17 @@
 #include "storage/graphar_catalog.hpp"
 
 #include "storage/graphar_schema_entry.hpp"
-#include "storage/graphar_table_entry.hpp"
-#include "storage/graphar_transaction.hpp"
 #include "usage_analytics/system_info.h"
+#include "usage_analytics/usage_analytics.h"
 #include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 
 #include <duckdb/catalog/catalog_search_path.hpp>
 #include <duckdb/common/exception/catalog_exception.hpp>
-#include <duckdb/common/identifier.hpp>
+#include <duckdb/main/client_data.hpp>
 #include <duckdb/parser/parsed_data/create_schema_info.hpp>
-#include <duckdb/parser/parsed_data/create_table_info.hpp>
+#include <duckdb/planner/logical_operator.hpp>
 #include <duckdb/storage/database_size.hpp>
-
-#include <filesystem>
-#include <iostream>
 
 namespace duckdb {
 GraphArCatalog::GraphArCatalog(AttachedDatabase& db_p, const std::string& path_,

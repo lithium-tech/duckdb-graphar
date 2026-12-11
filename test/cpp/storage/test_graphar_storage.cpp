@@ -1,10 +1,6 @@
-#include <catch2/catch_test_macros.hpp>
-#include <catch2/benchmark/catch_benchmark.hpp>
-
-#include "duckdb_graphar_extension.hpp"
 #include "storage/graphar_storage.hpp"
 
-#include <duckdb.hpp>
+#include <catch2/catch_test_macros.hpp>
 
 using namespace duckdb;
 
