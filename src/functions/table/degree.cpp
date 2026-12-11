@@ -3,6 +3,7 @@
 #include "readers/offset_reader.hpp"
 #include "readers/scan_spec.hpp"
 #include "utils/benchmark.hpp"
+#include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 #include "utils/type_info.hpp"
