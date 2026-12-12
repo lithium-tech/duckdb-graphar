@@ -1,6 +1,7 @@
 #include "functions/table/two_hop.hpp"
 
 #include "readers/adjacency_scan.hpp"
+#include "readers/scan_spec.hpp"
 #include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
@@ -82,16 +83,19 @@ TableFunctionSet TwoHop::GetFunctions() {
     TableFunction two_hop_graph_path("", {}, Execute, BindGraphPath);
     SetGraphPathTableFunctionParams(two_hop_graph_path);
     two_hop_graph_path.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    two_hop_graph_path.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     two_hop.AddFunction(two_hop_graph_path);
 
     TableFunction two_hop_edge_path("", {}, Execute, BindEdgePath);
     SetEdgePathTableFunctionParams(two_hop_edge_path);
     two_hop_edge_path.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    two_hop_edge_path.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     two_hop.AddFunction(two_hop_edge_path);
 
     TableFunction two_hop_edge_catalog("", {}, Execute, BindEdgeCatalog);
     SetEdgeCatalogTableFunctionParams(two_hop_edge_catalog);
     two_hop_edge_catalog.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    two_hop_edge_catalog.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     two_hop.AddFunction(two_hop_edge_catalog);
 
     return two_hop;

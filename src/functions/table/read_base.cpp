@@ -71,8 +71,8 @@ bool ValidateAndConvertFloatStats(const std::string& min_str, const std::string&
     return true;
 }
 
-bool ValidateAndConvertStats(const std::string& min_str, const std::string& max_str,
-                             const LogicalType& duck_type, Value& out_min, Value& out_max) {
+bool ValidateAndConvertStats(const std::string& min_str, const std::string& max_str, const LogicalType& duck_type,
+                             Value& out_min, Value& out_max) {
     if (min_str.empty() || max_str.empty()) {
         return false;
     }

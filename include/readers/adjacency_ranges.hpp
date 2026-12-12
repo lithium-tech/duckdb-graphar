@@ -10,7 +10,8 @@ namespace duckdb::graphar_scan {
 
 using RowRange = std::pair<int64_t, int64_t>;
 
-// Half-open row ranges relative to one physical edge chunk.
+// Half-open ranges within a physical chunk (vertex or edge), or a logical row partition when no files are read.
+// Logical partitions use edge_chunk only as a task subdivision index, never as a physical path.
 struct ChunkTask {
     int64_t vertex_chunk;
     int64_t edge_chunk;
@@ -25,10 +26,12 @@ inline int64_t CheckedRangeLength(int64_t begin, int64_t end) {
 }
 
 // Ranges must arrive in (vertex_chunk, offset) order.
+template <class Check>
 inline void AppendRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int64_t chunk_size, int64_t begin,
-                        int64_t end) {
+                        int64_t end, Check check) {
     auto remaining = CheckedRangeLength(begin, end);
     while (remaining > 0) {
+        check();
         const auto edge_chunk = begin / chunk_size;
         const auto local_begin = begin % chunk_size;
         const auto count = std::min(remaining, chunk_size - local_begin);
@@ -47,9 +50,31 @@ inline void AppendRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int
     }
 }
 
+inline void AppendRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int64_t chunk_size, int64_t begin,
+                        int64_t end) {
+    AppendRange(tasks, vertex_chunk, chunk_size, begin, end, [] {});
+}
+
+// Trim only after windows have been coalesced. Keep their internal gaps and batch origins.
+inline void TrimWindows(std::vector<RowRange>& windows, const std::vector<RowRange>& ranges) {
+    size_t r = 0, out = 0;
+    for (auto window : windows) {
+        while (r < ranges.size() && ranges[r].second <= window.first) ++r;
+        auto end = window.first;
+        while (r < ranges.size() && ranges[r].first < window.second) {
+            end = std::min(window.second, ranges[r].second);
+            if (ranges[r].second > window.second) break;
+            ++r;
+        }
+        if (end > window.first) windows[out++] = {window.first, end};
+    }
+    windows.resize(out);
+}
+
 // The scan processes whole vector windows, including gaps within a window.
 inline std::vector<RowRange> CoverWindows(const std::vector<RowRange>& ranges, int64_t width) {
     std::vector<RowRange> result;
+    if (ranges.empty()) return result;
     const auto limit = ranges.back().second;
     for (const auto& range : ranges) {
         const auto begin = result.empty() ? range.first : std::max(range.first, result.back().second);
@@ -62,19 +87,49 @@ inline std::vector<RowRange> CoverWindows(const std::vector<RowRange>& ranges, i
         else
             result.emplace_back(begin, end);
     }
+    TrimWindows(result, ranges);
     return result;
 }
 
-inline std::vector<size_t> IntersectingRowGroups(const std::vector<RowRange>& ranges,
-                                                 const std::vector<RowRange>& groups) {
-    std::vector<size_t> selected;
+// The visitor returns false when no further row groups are needed.
+template <class Visit>
+inline void VisitIntersectingRowGroups(const std::vector<RowRange>& ranges, const std::vector<RowRange>& groups,
+                                       int64_t start, Visit visit) {
     size_t r = 0;
-    for (size_t g = 0; g < groups.size() && r < ranges.size(); ++g) {
-        while (r < ranges.size() && ranges[r].second <= groups[g].first) ++r;
-        if (r < ranges.size() && groups[g].first < groups[g].second && ranges[r].first < groups[g].second)
-            selected.push_back(g);
+    while (r < ranges.size() && ranges[r].second <= start) ++r;
+    if (r == ranges.size() || groups.empty()) return;
+    // Row groups have ordered physical ends. Skip the prefix before the first requested row.
+    const auto first_row = std::max(ranges[r].first, start);
+    size_t g = 0;
+    if (groups.front().second <= first_row) {
+        const auto first_group = std::upper_bound(groups.begin(), groups.end(), first_row,
+                                                 [](int64_t row, const RowRange& group) { return row < group.second; });
+        g = first_group - groups.begin();
     }
+    for (; g < groups.size() && r < ranges.size(); ++g) {
+        while (r < ranges.size() && ranges[r].second <= groups[g].first) ++r;
+        if (r < ranges.size() && groups[g].first < groups[g].second &&
+            std::max(ranges[r].first, start) < groups[g].second && !visit(g))
+            return;
+    }
+}
+
+inline std::vector<size_t> IntersectingRowGroups(const std::vector<RowRange>& ranges,
+                                                 const std::vector<RowRange>& groups, int64_t start = 0) {
+    std::vector<size_t> selected;
+    VisitIntersectingRowGroups(ranges, groups, start, [&](size_t index) {
+        selected.push_back(index);
+        return true;
+    });
     return selected;
+}
+
+inline bool HasMultipleIntersectingRowGroups(const std::vector<RowRange>& ranges,
+                                              const std::vector<RowRange>& groups) {
+    if (groups.size() <= 1) return false;
+    size_t count = 0;
+    VisitIntersectingRowGroups(ranges, groups, 0, [&](size_t) { return ++count < 2; });
+    return count == 2;
 }
 
 // Only shared row-group boundaries can split a task without duplicating decoding.
@@ -119,9 +174,11 @@ inline std::vector<RowRange> IntersectRanges(const std::vector<RowRange>& left, 
 }
 
 // Split only at physical row-group boundaries, not at arbitrary row offsets.
+// An empty result means the caller retains the original task.
 inline std::vector<ChunkTask> SplitTask(const ChunkTask& task, const std::vector<RowRange>& groups, size_t workers) {
+    if (workers <= 1) return {};
     const auto selected = IntersectingRowGroups(task.ranges, groups);
-    if (selected.size() <= 1 || workers <= 1) return {task};
+    if (selected.size() <= 1) return {};
     const auto per_task = selected.size() / workers + (selected.size() % workers != 0);
     std::vector<ChunkTask> result;
     size_t r = 0;

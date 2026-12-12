@@ -1,6 +1,7 @@
 #include "functions/table/read_hop.hpp"
 
 #include "readers/adjacency_scan.hpp"
+#include "readers/scan_spec.hpp"
 #include "utils/func.hpp"
 
 #include <algorithm>
@@ -69,18 +70,21 @@ TableFunctionSet ReadHop::GetFunctions() {
     TableFunction read_hop_graph_path("", {}, Execute, BindGraphPath);
     SetGraphPathTableFunctionParams(read_hop_graph_path);
     read_hop_graph_path.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    read_hop_graph_path.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     read_hop.AddFunction(read_hop_graph_path);
 
     // Edge-path overload: read_hop(edgePath=edge.yaml, [vids|vid]).
     TableFunction read_hop_edge_path("", {}, Execute, BindEdgePath);
     SetEdgePathTableFunctionParams(read_hop_edge_path);
     read_hop_edge_path.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    read_hop_edge_path.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     read_hop.AddFunction(read_hop_edge_path);
 
     // Edge-path/catalog overload: read_hop(edge.yaml, [vids|vid]) or read_hop(table, catalog=..., [vids|vid]).
     TableFunction read_hop_edge_catalog("", {}, Execute, BindEdgeCatalog);
     SetEdgeCatalogTableFunctionParams(read_hop_edge_catalog);
     read_hop_edge_catalog.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    read_hop_edge_catalog.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     read_hop.AddFunction(read_hop_edge_catalog);
 
     return read_hop;

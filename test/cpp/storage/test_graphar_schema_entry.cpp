@@ -1,5 +1,6 @@
 #include "storage/graphar_catalog.hpp"
 
+#include "basic_graphar_fixture.hpp"
 #include "storage/graphar_schema_entry.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -10,6 +11,7 @@
 #include <duckdb/main/extension_helper.hpp>
 #include <duckdb/parser/parsed_data/create_index_info.hpp>
 #include <duckdb/parser/parsed_data/create_schema_info.hpp>
+#include <duckdb/parser/parsed_data/create_view_info.hpp>
 #include <duckdb/parser/parsed_data/drop_info.hpp>
 #include <duckdb/planner/parsed_data/bound_create_table_info.hpp>
 
@@ -138,4 +140,44 @@ TEST_CASE("GraphAr catalog supports concurrent first table lookups", "[graphar_s
     const auto second_result = read(second);
     REQUIRE(first_result.get() == 37700);
     REQUIRE(second_result == 37700);
+}
+
+TEST_CASE("GraphAr catalog refuses to shadow existing entries with views", "[graphar_schema]") {
+    DuckDB db(nullptr);
+    Connection con(db);
+    auto& schema = AttachAndGetMainSchema(db, con, "data/snap-musae-github/graphar/Git.graph.yaml");
+    auto transaction = schema.ParentCatalog().GetCatalogTransaction(*con.context);
+    CreateViewInfo info;
+    info.SetQualifiedName(QualifiedName("person"));
+    info.on_conflict = OnCreateConflict::ERROR_ON_CONFLICT;
+    REQUIRE_THROWS_AS(schema.CreateView(transaction, info), CatalogException);
+    info.on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
+    REQUIRE_FALSE(schema.CreateView(transaction, info));
+    info.on_conflict = OnCreateConflict::REPLACE_ON_CONFLICT;
+    REQUIRE_THROWS_AS(schema.CreateView(transaction, info), CatalogException);
+    con.Commit();
+    auto result = con.Query("SELECT count(*) FROM test_db.main.Person");
+    result->ThrowIfError();
+    REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 37700);
+}
+
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "GraphAr catalog rejects colliding generated table names",
+                 "[graphar_schema]") {
+    const std::vector<VertexData> vertices = {{0, {{"id", int64_t{0}}}}, {1, {{"id", int64_t{1}}}}};
+    const auto folder = CreateTestGraph(
+        "catalog_collision", {{"Person", 2, {{"id", "int64", false, true}}, vertices},
+                              {"Person_knows_Person", 2, {{"id", "int64", false, true}}, vertices}},
+        {{"Person", "knows", "Person", 2, true, {}, {{0, 1}}, 2}});
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    auto attached = conn.Query("ATTACH '" + folder + "/catalog_collision.graph.yaml' AS collision_graph (TYPE duckdb_graphar)");
+    if (attached->HasError()) {
+        REQUIRE(attached->GetError().find("Duplicate GraphAr table name") != std::string::npos);
+        return;
+    }
+    // The catalog loads lazily; a failed load must not publish a partial set of tables.
+    for (const auto* table : {"Person", "Person_knows_Person"}) {
+        auto result = conn.Query(std::string("SELECT count(*) FROM collision_graph.main.") + table);
+        REQUIRE(result->HasError());
+        REQUIRE(result->GetError().find("Duplicate GraphAr table name: Person_knows_Person") != std::string::npos);
+    }
 }

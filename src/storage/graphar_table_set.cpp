@@ -7,6 +7,7 @@
 #include "utils/func.hpp"
 
 #include <duckdb/catalog/entry_lookup_info.hpp>
+#include <duckdb/common/exception/catalog_exception.hpp>
 #include <duckdb/parser/parsed_data/create_table_info.hpp>
 #include <duckdb/parser/parsed_data/create_view_info.hpp>
 
@@ -23,9 +24,15 @@ void GraphArTableSet::Scan(ClientContext&, const std::function<void(CatalogEntry
 
 optional_ptr<CatalogEntry> GraphArTableSet::CreateNewEntry(CreateViewInfo& info) {
     std::lock_guard<std::mutex> guard(entry_lock);
-    auto view = make_shared_ptr<ViewCatalogEntry>(schema.ParentCatalog(), schema, info);
+    LoadEntries();
     const auto& view_name = info.GetViewName().GetIdentifierName();
-    view_entries[view_name] = view;
+    if (table_entries.find(view_name) != table_entries.end() || view_entries.find(view_name) != view_entries.end()) {
+        if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) return nullptr;
+        // Do not replace existing entries: this catalog does not support DROP/ALTER.
+        throw CatalogException("GraphAr catalog entry already exists: %s", view_name);
+    }
+    auto view = make_shared_ptr<ViewCatalogEntry>(schema.ParentCatalog(), schema, info);
+    view_entries.emplace(view_name, view);
     return view.get();
 }
 
@@ -34,6 +41,9 @@ void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& in
     for (const auto& info : infos) {
         CreateTableInfo create_info;
         const auto name = GraphArFunctions::GetNameFromInfo(info);
+        if (entries.find(name) != entries.end()) {
+            throw CatalogException("Duplicate GraphAr table name: %s", name);
+        }
         create_info.SetTableName(Identifier(name));
         auto bind_data = make_uniq<ReadBindData>();
         if constexpr (std::is_same_v<InfoVector, graphar::VertexInfoVector>) {
@@ -51,7 +61,7 @@ void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& in
                                  GraphArFunctions::graphArT2duckT(bind_data->GetFlattenPropTypes()[i]));
         }
         create_info.columns = ColumnList(std::move(columns));
-        entries[name] = make_uniq<GraphArTableEntry>(catalog, schema, create_info, std::move(bind_data));
+        entries.emplace(name, make_uniq<GraphArTableEntry>(catalog, schema, create_info, std::move(bind_data)));
     }
 }
 

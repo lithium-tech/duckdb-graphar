@@ -11,6 +11,7 @@
 #include <graphar/graph_info.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -27,12 +28,15 @@ public:
         }
     }
 
-    std::pair<graphar::IdType, graphar::IdType> GetOffset(graphar::IdType start) const {
-        CheckRange(start, 1);
+    std::pair<graphar::IdType, graphar::IdType> GetRange(int64_t start, int64_t count) const {
+        CheckRange(start, count);
         const auto location = resolver.Resolve(start);
         const auto& array = ArrayAt(location.chunk_index);
         const auto index = location.index_in_chunk;
-        return {array.Value(index), index + 1 < array.length() ? array.Value(index + 1) : ValueAt(start + 1)};
+        const auto begin = array.Value(index);
+        const auto end = count < array.length() - index ? array.Value(index + count) : ValueAt(start + count);
+        Degree(begin, end);
+        return {begin, end};
     }
 
     void ReadDegrees(int64_t start, int64_t count, int64_t* output) const {
@@ -45,8 +49,8 @@ public:
             const auto* values = array.raw_values() + location.index_in_chunk;
             // The final difference may span two physical Arrow arrays.
             const auto contiguous = std::min(size, available - 1);
-            for (int64_t i = 0; i < contiguous; ++i) output[i] = values[i + 1] - values[i];
-            if (contiguous < size) output[contiguous] = ValueAt(start + size) - values[contiguous];
+            ReadContiguousDegrees(values, contiguous, output);
+            if (contiguous < size) output[contiguous] = Degree(values[contiguous], ValueAt(start + size));
             start += size;
             output += size;
             count -= size;
@@ -57,8 +61,28 @@ private:
     std::shared_ptr<arrow::ChunkedArray> offsets;
     arrow::ChunkResolver resolver;
 
+    static int64_t Degree(int64_t begin, int64_t end) {
+        // Validate accessed offsets before subtraction; unvisited CSR entries are not validated.
+        if (begin < 0 || end < begin) throw IOException("Invalid GraphAr adjacency range");
+        return end - begin;
+    }
+
+    static void ReadContiguousDegrees(const int64_t* values, int64_t count, int64_t* output) {
+        // For non-negative signed offsets, a decreasing pair produces an unsigned difference with its high bit set.
+        // Reduce all sign bits and throw outside the loop to allow vectorization without signed overflow.
+        uint64_t invalid = 0;
+        for (int64_t i = 0; i < count; ++i) {
+            const auto begin = static_cast<uint64_t>(values[i]);
+            const auto end = static_cast<uint64_t>(values[i + 1]);
+            const auto difference = end - begin;
+            invalid |= begin | end | difference;
+            output[i] = static_cast<int64_t>(difference);
+        }
+        if (invalid >> 63) throw IOException("Invalid GraphAr adjacency range");
+    }
+
     void CheckRange(int64_t start, int64_t count) const {
-        if (start < 0 || start >= offsets->length() || count >= offsets->length() - start) {
+        if (start < 0 || count < 0 || start >= offsets->length() || count >= offsets->length() - start) {
             throw IOException("GraphAr vertex index outside offset chunk");
         }
     }
@@ -107,6 +131,8 @@ public:
         std::string path = out_prefix + offset_file_path;
         DUCKDB_GRAPHAR_LOG_DEBUG("Opening offset file: " + path);
 
+        current_offsets.reset();
+        current_offset_chunk_index = -1;
         auto maybe_table = fs->ReadFileToTable(path, file_type);
         if (maybe_table.has_error()) {
             throw IOException("Error reading GraphAr offsets: " + maybe_table.error().message());
@@ -121,8 +147,8 @@ public:
         DUCKDB_GRAPHAR_LOG_DEBUG("Offset table opened, chunk index: " + std::to_string(current_offset_chunk_index));
     }
 
-    std::pair<graphar::IdType, graphar::IdType> GetOffsetInCurrentTable(graphar::IdType start) const {
-        return current_offsets->GetOffset(start);
+    std::pair<graphar::IdType, graphar::IdType> GetRangeInCurrentTable(int64_t start, int64_t count) const {
+        return current_offsets->GetRange(start, count);
     }
 
     void ReadDegreesInCurrentTable(int64_t start, int64_t count, int64_t* output) const {

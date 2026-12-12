@@ -75,15 +75,15 @@ public:
         }
     }
 
-    void PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
+    bool PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
                      const ExpressionFilter& filter, std::vector<RowRange>& ranges,
                      std::vector<RowRange>& windows) const {
         // Parquet min/max alone do not describe NaN or a conversion to another logical type.
         const auto& type = types[projection];
         if (row_groups.empty() || type != logical_type || type.IsNested() ||
             type.InternalType() == PhysicalType::FLOAT || type.InternalType() == PhysicalType::DOUBLE)
-            return;
-        if (filter.expr->IsVolatile() || filter.expr->CanThrow()) return;
+            return false;
+        if (filter.expr->IsVolatile() || filter.expr->CanThrow()) return false;
         const auto selected = IntersectingRowGroups(ranges, row_groups);
         std::vector<RowRange> kept;
         bool rejected = false;
@@ -106,9 +106,10 @@ public:
             else
                 kept.push_back(group);
         }
-        if (!rejected) return;
+        if (!rejected) return false;
         ranges = IntersectRanges(ranges, kept);
         windows = IntersectRanges(windows, kept);
+        return true;
     }
 
     BoundTableFunction function;
@@ -132,12 +133,7 @@ public:
         types.push_back(LogicalType::BIGINT);
         TableFilterSet filters;
         vector<MultiFileGlobalIndex> filter_indices;
-        auto covered = windows;
-        auto first =
-            std::find_if(covered.begin(), covered.end(), [&](const RowRange& range) { return range.second > start; });
-        covered.erase(covered.begin(), first);
-        covered.front().first = std::max(covered.front().first, start);
-        const auto groups = IntersectingRowGroups(covered, this->file->row_groups);
+        const auto groups = IntersectingRowGroups(windows, this->file->row_groups, start);
         const auto row_index = ProjectionIndex(this->file->columns.size());
         if (start > 0) {
             filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(
@@ -181,7 +177,12 @@ public:
         TableFunctionGetMetricsInput input(context, file->bind_data.get(), local.get(), global.get(), native_metrics);
         file->function.get_metrics(input);
         metrics.row_groups_scanned += native_metrics.row_groups_scanned;
-        metrics.total_row_groups_to_scan += planned_groups.value_or(native_metrics.total_row_groups_to_scan);
+        const auto planned = planned_groups.value_or(native_metrics.total_row_groups_to_scan);
+        // The native planned count is cumulative, unlike the drained scanned count.
+        if (planned > reported_groups) {
+            metrics.total_row_groups_to_scan += planned - reported_groups;
+            reported_groups = planned;
+        }
     }
 
     int64_t FirstRow(DataChunk& output) const { return BigIntValue::Get(output.GetValue(file->columns.size(), 0)); }
@@ -191,6 +192,7 @@ public:
 
 private:
     std::optional<idx_t> planned_groups;
+    idx_t reported_groups = 0;
     unique_ptr<GlobalTableFunctionState> global;
     unique_ptr<LocalTableFunctionState> local;
 };

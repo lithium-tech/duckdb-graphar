@@ -117,7 +117,12 @@ This also applies to vertex counts. Full scans generate tasks incrementally;
 selective CSR plans remain batched. Counts are shared within a bound snapshot
 and within attached table metadata. GraphAr files must remain unchanged while
 the snapshot is attached or a prepared statement is in use. Reattach or rebind
-after replacing the files. Exact edge cardinality is available for an empty or single-partition layout,
+after replacing the files. Attached table names must be unique under DuckDB's
+case-insensitive name lookup. A view cannot replace an existing table or view;
+`CREATE VIEW IF NOT EXISTS` is a no-op on an existing name. Full transactional
+view DDL, including replacement and dropping, is not supported.
+
+Exact edge cardinality is available for an empty or single-partition layout,
 or once all counts of a layout have been observed. Otherwise it is unknown. Neither cardinality estimation nor catalog storage
 information forces a full count-file scan. Counts are emitted through the
 metadata-only scan, not folded into a planning-time aggregate: the pinned
@@ -199,10 +204,12 @@ The function returns one row per vertex with three columns:
 |----------------------|----------|--------------------------------------------------------|
 | `_graphArVertexIndex`| `BIGINT` | The vertex id                                          |
 | `out_degree`         | `BIGINT` | Out-degree; `NULL` if the edge has no `ordered_by_source` adj-list |
-| `in_degree`          | `BIGINT` | In-degree; `NULL` if the edge has no `ordered_by_dest` adj-list    |
+| `in_degree`          | `BIGINT` | In-degree; `NULL` if the edge has no `ordered_by_dest` adj-list or connects different vertex types |
 
-Use a same-type relationship when requesting both degree columns: the result
-is indexed by the source vertex type's VID domain. Recognized constant VID
+The result is indexed by the source vertex type's VID domain. For an edge
+connecting different vertex types, destination VIDs refer to different
+vertices, even when both domains have the same size. `in_degree` is therefore
+`NULL` for that relationship. Recognized constant VID
 filters restrict the requested vertex ranges, although a touched offset file
 may still be read in full. DuckDB evaluates the pushed predicates over the
 resulting vectors. Projection pushdown avoids computing degree columns not

@@ -43,10 +43,6 @@ public:
         HopBase::SetGraphPathFunctionParams(fun);
         SetTableFunctionParamsCommon(fun);
     }
-    static void SetEdgePathTableFunctionParams(TableFunction& fun) {
-        HopBase::SetEdgePathFunctionParams(fun);
-        SetTableFunctionParamsCommon(fun);
-    }
     static void SetEdgeCatalogTableFunctionParams(TableFunction& fun) {
         HopBase::SetEdgeCatalogFunctionParams(fun);
         SetTableFunctionParamsCommon(fun);

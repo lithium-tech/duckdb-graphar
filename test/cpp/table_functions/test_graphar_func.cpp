@@ -1,11 +1,11 @@
 #include "functions/table/read_base.hpp"
-
 #include "readers/offset_reader.hpp"
 #include "utils/func.hpp"
 
-#include <catch2/catch_test_macros.hpp>
+#include <duckdb/common/exception.hpp>
 
-#include <algorithm>
+#include <catch2/catch_test_macros.hpp>
+#include <limits>
 
 using namespace duckdb;
 
@@ -55,9 +55,48 @@ TEST_CASE("CSR offsets span physical Arrow arrays", "[graphar_func]") {
             std::vector<int64_t> degrees(count);
             chunk.ReadDegrees(start, count, degrees.data());
             REQUIRE(std::equal(degrees.begin(), degrees.end(), expected.begin() + start));
+            const auto range = chunk.GetRange(start, count);
+            int64_t total = 0;
+            for (size_t i = start; i < start + count; ++i) total += expected[i];
+            REQUIRE(range.second - range.first == total);
         }
-        auto range = chunk.GetOffset(start);
-        REQUIRE(range.second - range.first == expected[start]);
     }
-    REQUIRE_THROWS_AS(chunk.GetOffset(expected.size()), IOException);
+    REQUIRE_THROWS_AS(chunk.GetRange(expected.size(), 1), IOException);
+    REQUIRE_THROWS_AS(chunk.GetRange(0, -1), IOException);
+    REQUIRE_THROWS_AS(chunk.GetRange(-1, 1), IOException);
+    REQUIRE_THROWS_AS(chunk.GetRange(0, std::numeric_limits<int64_t>::max()), IOException);
+
+    for (const auto& values : {std::vector<int64_t>{4, 3},
+                               std::vector<int64_t>{std::numeric_limits<int64_t>::min(),
+                                                    std::numeric_limits<int64_t>::max()}}) {
+        CsrOffsetChunk invalid(std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{make_array(values)}));
+        int64_t degree;
+        REQUIRE_THROWS_AS(invalid.GetRange(0, 1), IOException);
+        REQUIRE_THROWS_AS(invalid.ReadDegrees(0, 1, &degree), IOException);
+    }
+    CsrOffsetChunk invalid_boundary(std::make_shared<arrow::ChunkedArray>(
+        arrow::ArrayVector{make_array({4}), make_array({3})}));
+    int64_t degree;
+    REQUIRE_THROWS_AS(invalid_boundary.ReadDegrees(0, 1, &degree), IOException);
+
+    const auto max = std::numeric_limits<int64_t>::max();
+    const auto min = std::numeric_limits<int64_t>::min();
+    std::vector<int64_t> large(4097);
+    for (size_t i = 0; i < large.size(); ++i) large[i] = static_cast<int64_t>(i / 3);
+    large.back() = max;
+    CsrOffsetChunk contiguous(std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{make_array(large)}));
+    std::vector<int64_t> result(large.size() - 1);
+    contiguous.ReadDegrees(0, result.size(), result.data());
+    for (size_t i = 0; i < result.size(); ++i) REQUIRE(result[i] == large[i + 1] - large[i]);
+    for (auto pos : {size_t{0}, size_t{1024}, size_t{4096}}) {
+        for (auto bad : {min, int64_t{-1}}) {
+            auto damaged = large;
+            damaged[pos] = bad;
+            CsrOffsetChunk invalid(std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{make_array(damaged)}));
+            REQUIRE_THROWS_AS(invalid.ReadDegrees(0, result.size(), result.data()), IOException);
+        }
+    }
+    large[2048] = max;
+    CsrOffsetChunk decreasing(std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{make_array(large)}));
+    REQUIRE_THROWS_AS(decreasing.ReadDegrees(0, result.size(), result.data()), IOException);
 }

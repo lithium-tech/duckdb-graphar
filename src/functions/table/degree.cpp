@@ -131,7 +131,9 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
     bind_data->edge_info = edge_info;
 
     bind_data->has_src = edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_source);
-    bind_data->has_dst = edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_dest);
+    // The result is indexed by the source VID domain, not the destination domain.
+    bind_data->has_dst = edge_info->GetSrcType() == edge_info->GetDstType() &&
+                         edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_dest);
 
     const auto prefix = bind_data->graph_info->GetPrefix();
     auto src_vertex_info = bind_data->graph_info->GetVertexInfo(edge_info->GetSrcType());

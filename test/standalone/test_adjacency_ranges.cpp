@@ -24,6 +24,51 @@
 using namespace duckdb::graphar_scan;
 using Key = std::pair<int64_t, int64_t>;
 
+static std::vector<ChunkTask> SplitOrKeep(ChunkTask task, const std::vector<RowRange>& groups, size_t workers) {
+    auto parts = SplitTask(task, groups, workers);
+    if (parts.empty()) parts.push_back(std::move(task));
+    return parts;
+}
+
+// Reference the pre-optimization physical batching, independently of CoverWindows/TrimWindows.
+static std::vector<RowRange> ReferenceWindows(const std::vector<RowRange>& ranges, int64_t width) {
+    std::vector<RowRange> windows;
+    size_t cursor = 0;
+    auto position = ranges.front().first;
+    while (cursor < ranges.size()) {
+        position = std::max(position, ranges[cursor].first);
+        const auto end = position + std::min(width, ranges.back().second - position);
+        if (!windows.empty() && windows.back().second == position)
+            windows.back().second = end;
+        else
+            windows.emplace_back(position, end);
+        SelectWindow(ranges, cursor, position, end, [](auto, auto) {});
+        position = end;
+    }
+    return windows;
+}
+
+static std::vector<std::vector<int64_t>> CandidateBatches(const std::vector<RowRange>& ranges,
+                                                          const std::vector<RowRange>& windows, int64_t width) {
+    std::vector<std::vector<int64_t>> batches;
+    if (ranges.empty()) return batches;
+    size_t r = 0, w = 0;
+    auto position = ranges.front().first;
+    while (r < ranges.size()) {
+        position = std::max(position, ranges[r].first);
+        while (w < windows.size() && windows[w].second <= position) ++w;
+        CHECK(w < windows.size() && windows[w].first <= position);
+        const auto end = position + std::min(width, windows[w].second - position);
+        auto& batch = batches.emplace_back();
+        SelectWindow(ranges, r, position, end, [&](auto lo, auto hi) {
+            for (auto i = lo; i < hi; ++i) batch.push_back(position + i);
+        });
+        CHECK(!batch.empty());
+        position = end;
+    }
+    return batches;
+}
+
 int main() {
     std::mt19937_64 random(0x47524150484152ULL);
     for (int trial = 0; trial < 4000; ++trial) {
@@ -82,10 +127,13 @@ int main() {
                 SelectWindow(task.ranges, r, pos, end, [](auto, auto) {});
                 pos = end;
             }
-            CHECK(covered_rows == expected_window_rows);
+            CHECK(std::includes(expected_window_rows.begin(), expected_window_rows.end(), covered_rows.begin(),
+                                covered_rows.end()));
+            CHECK(CandidateBatches(task.ranges, covered, width) ==
+                  CandidateBatches(task.ranges, ReferenceWindows(task.ranges, width), width));
             std::set<int64_t> split_rows;
             std::set<size_t> split_groups;
-            for (const auto& part : SplitTask(task, groups, 1 + random() % 5)) {
+            for (const auto& part : SplitOrKeep(task, groups, 1 + random() % 5)) {
                 for (const auto& range : part.ranges)
                     for (auto row = range.first; row < range.second; ++row) CHECK(split_rows.insert(row).second);
                 for (auto group : IntersectingRowGroups(CoverWindows(part.ranges, width), groups))
@@ -99,9 +147,16 @@ int main() {
                 start = end;
             }
             const auto common = CommonRowGroups(groups, other_groups);
+            CHECK(HasMultipleIntersectingRowGroups(task.ranges, groups) ==
+                  (IntersectingRowGroups(task.ranges, groups).size() > 1));
+            CHECK(HasMultipleIntersectingRowGroups(task.ranges, common) ==
+                  (IntersectingRowGroups(task.ranges, common).size() > 1));
+            if (!HasMultipleIntersectingRowGroups(task.ranges, groups)) {
+                CHECK(SplitTask(task, common, 4).empty());
+            }
             std::set<size_t> first_groups, second_groups;
             split_rows.clear();
-            for (const auto& part : SplitTask(task, common, 1 + random() % 5)) {
+            for (const auto& part : SplitOrKeep(task, common, 1 + random() % 5)) {
                 for (auto range : part.ranges)
                     for (auto row = range.first; row < range.second; ++row) CHECK(split_rows.insert(row).second);
                 for (auto group : IntersectingRowGroups(part.ranges, groups)) CHECK(first_groups.insert(group).second);
@@ -175,7 +230,7 @@ int main() {
         uint64_t id;
         while (concurrent.Next([&](int64_t) { ++calls; loaded.arrive_and_wait(); return int64_t{80}; },
                                [](ChunkTask physical, uint64_t workers) {
-                                   return SplitTask(physical, {{0, 40}, {40, 80}}, workers);
+                                   return SplitOrKeep(physical, {{0, 40}, {40, 80}}, workers);
                                }, task, id)) {
             std::lock_guard<std::mutex> guard(result_lock);
             CHECK(task_ids.emplace(id, std::make_pair(Key{task.vertex_chunk, task.edge_chunk}, task.ranges.front())).second);
@@ -210,7 +265,7 @@ int main() {
         auto prepare = [&](ChunkTask physical, uint64_t workers) {
             if (physical.edge_chunk == 0) { entered.set_value(); released.wait(); }
             else successor.set_value();
-            return SplitTask(physical, {{0, 50}, {50, 100}}, workers);
+            return SplitOrKeep(physical, {{0, 50}, {50, 100}}, workers);
         };
         auto next_task = [&] {
             ChunkTask task;
@@ -266,5 +321,124 @@ int main() {
         invalid_range_rejected = true;
     }
     CHECK(invalid_range_rejected);
+    CHECK(SplitTask({0, 0, {{0, 1}}}, {{0, 1}}, 4).empty());
+    CHECK(SplitTask({0, 0, {{0, 2}}}, {{0, 1}, {1, 2}}, 1).empty());
+    CHECK(!HasMultipleIntersectingRowGroups({}, {{0, 10}, {10, 20}}));
+    CHECK(!HasMultipleIntersectingRowGroups({{1, 2}}, {}));
+    CHECK(!HasMultipleIntersectingRowGroups({{1, 2}, {7, 9}}, {{0, 10}, {10, 20}}));
+    CHECK(HasMultipleIntersectingRowGroups({{1, 2}, {19, 20}}, {{0, 10}, {10, 20}}));
+    const std::vector<RowRange> padded_ranges{{0, 1}, {4096, 4097}};
+    const std::vector<RowRange> padded_groups{{0, 1024}, {1024, 2048}, {2048, 3072}, {3072, 4096}, {4096, 5120}};
+    CHECK(IntersectingRowGroups(ReferenceWindows(padded_ranges, 2048), padded_groups).size() == 3);
+    CHECK(IntersectingRowGroups(CoverWindows(padded_ranges, 2048), padded_groups) == std::vector<size_t>({0, 4}));
+    CHECK(IntersectingRowGroups({{0, 100}, {150, 200}}, {{0, 50}, {50, 100}, {100, 150}, {150, 200}}, 75) ==
+          std::vector<size_t>({1, 3}));
+    // Compare the physical row-group search against an independent intersection oracle.
+    // Empty row groups have no physical rows, but their indices must still be preserved.
+    const std::vector<RowRange> empty_groups{{0, 0}, {0, 5}, {5, 5}, {5, 10}, {10, 10}};
+    CHECK(IntersectingRowGroups({{0, 10}}, empty_groups, 5) == std::vector<size_t>({3}));
+    CHECK(IntersectingRowGroups({{0, 10}}, empty_groups, 10).empty());
+    CHECK(IntersectingRowGroups({}, empty_groups).empty());
+    CHECK(IntersectingRowGroups({{0, 10}}, {}).empty());
+    std::vector<RowRange> many_groups;
+    for (int64_t i = 0; i < 65536; ++i) many_groups.emplace_back(i * 16, (i + 1) * 16);
+    CHECK(IntersectingRowGroups({{65534 * 16, 65536 * 16}}, many_groups, 65535 * 16) ==
+          std::vector<size_t>({65535}));
+    CHECK(IntersectingRowGroups({{65536 * 16, 65536 * 16 + 1}}, many_groups).empty());
+    CHECK(!HasMultipleIntersectingRowGroups({{65535 * 16, 65536 * 16}}, many_groups));
+    CHECK(HasMultipleIntersectingRowGroups({{65534 * 16, 65536 * 16}}, many_groups));
+    // Use a separate seed so the existing batching regression sequence is unchanged.
+    std::mt19937_64 search_random(0x524f5747524f5550ULL);
+    for (int trial = 0; trial < 10000; ++trial) {
+        std::vector<RowRange> groups, ranges;
+        int64_t end = 0;
+        for (size_t i = 0, n = search_random() % 128; i < n; ++i) {
+            const auto next = end + static_cast<int64_t>(search_random() % 32);
+            groups.emplace_back(end, next);
+            end = next;
+        }
+        for (int64_t pos = 0; pos < end;) {
+            pos += static_cast<int64_t>(search_random() % 64);
+            if (pos >= end) break;
+            const auto next = std::min(end, pos + 1 + static_cast<int64_t>(search_random() % 16));
+            ranges.emplace_back(pos, next);
+            pos = next + 1;
+        }
+        const auto start = static_cast<int64_t>(search_random() % (end + 1));
+        std::vector<size_t> expected, unclipped;
+        for (size_t i = 0; i < groups.size(); ++i) {
+            const auto& group = groups[i];
+            for (const auto& range : ranges) {
+                if (std::max(range.first, group.first) < std::min(range.second, group.second)) {
+                    unclipped.push_back(i);
+                    break;
+                }
+            }
+            for (const auto& range : ranges) {
+                if (std::max({start, range.first, group.first}) < std::min(range.second, group.second)) {
+                    expected.push_back(i);
+                    break;
+                }
+            }
+        }
+        CHECK(IntersectingRowGroups(ranges, groups, start) == expected);
+        CHECK(IntersectingRowGroups(ranges, groups) == unclipped);
+        CHECK(HasMultipleIntersectingRowGroups(ranges, groups) == (unclipped.size() > 1));
+    }
+    std::cout << "10000 randomized physical row-group searches passed\n";
+    size_t comparisons = 0;
+    for (int trial = 0; trial < 10000; ++trial) {
+        const int64_t length = 1 + random() % 512;
+        const int64_t width = 1 + random() % 100;
+        std::vector<RowRange> ranges, groups, kept;
+        for (int64_t p = 0; p < length;) {
+            p += random() % 12;
+            if (p >= length) break;
+            const auto end = std::min(length, p + 1 + static_cast<int64_t>(random() % 30));
+            ranges.emplace_back(p, end);
+            p = end + 1;
+        }
+        if (ranges.empty()) continue;
+        for (int64_t p = 0; p < length;) {
+            const auto end = std::min(length, p + 1 + static_cast<int64_t>(random() % 40));
+            groups.emplace_back(p, end);
+            if (random() % 2) kept.emplace_back(p, end);
+            p = end;
+        }
+        const auto intersecting = std::count_if(groups.begin(), groups.end(), [&](const RowRange& group) {
+            return std::any_of(ranges.begin(), ranges.end(), [&](const RowRange& range) {
+                return range.first < group.second && group.first < range.second;
+            });
+        });
+        CHECK(HasMultipleIntersectingRowGroups(ranges, groups) == (intersecting > 1));
+        const auto before = ReferenceWindows(ranges, width);
+        const auto after = CoverWindows(ranges, width);
+        auto check = [&](const auto& candidates, const auto& original, const auto& trimmed) {
+            CHECK(CandidateBatches(candidates, original, width) == CandidateBatches(candidates, trimmed, width));
+            const auto a = IntersectingRowGroups(original, groups);
+            const auto b = IntersectingRowGroups(trimmed, groups);
+            CHECK(std::includes(a.begin(), a.end(), b.begin(), b.end()));
+            ++comparisons;
+        };
+        check(ranges, before, after);
+        // Match NativeParquetCursor's clipping without copying the window vector in production.
+        const auto start = static_cast<int64_t>(random() % length);
+        auto clipped = IntersectRanges(after, {{start, length}});
+        CHECK(IntersectingRowGroups(clipped, groups) == IntersectingRowGroups(after, groups, start));
+        const auto candidates = IntersectRanges(ranges, kept);
+        if (candidates.empty()) continue;
+        const auto orig_pruned = IntersectRanges(before, kept);
+        auto new_pruned = IntersectRanges(after, kept);
+        TrimWindows(new_pruned, candidates);
+        check(candidates, orig_pruned, new_pruned);
+        for (const auto& part : SplitOrKeep({0, 0, candidates}, groups, 1 + random() % 8)) {
+            const std::vector<RowRange> extent{{part.ranges.front().first, part.ranges.back().second}};
+            const auto orig_split = IntersectRanges(orig_pruned, extent);
+            auto new_split = IntersectRanges(new_pruned, extent);
+            TrimWindows(new_split, part.ranges);
+            check(part.ranges, orig_split, new_split);
+        }
+    }
+    std::cout << comparisons << " randomized candidate-batch and row-group comparisons passed\n";
     std::cout << "4000 randomized CSR layouts and VID domain boundary cases passed\n";
 }

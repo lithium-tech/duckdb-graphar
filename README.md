@@ -156,13 +156,11 @@ the process; changing them later has no effect.
 The extension has two test suites, both built by default: SQL end-to-end
 [SQLLogicTests](https://duckdb.org/dev/sqllogictest/intro.html) under
 `test/sql/` (run by DuckDB's `unittest` binary), and C++ unit tests (Catch2)
-under `test/cpp/` (own `unittest_graphar` binary). Run all of them, or each
-suite separately:
+under `test/cpp/` (own `unittest_graphar` binary). Run both suites explicitly:
 
 ```bash
-make test          # both suites
-make test-sql      # SQL tests (test/sql/)
-make test-unit     # C++ unit tests (test/cpp/)
+make test-sql-release   # SQL tests (test/sql/)
+make test-unit-release  # C++ unit tests (test/cpp/, including analytics)
 ```
 
 When building with CMake directly, both suites are gated by two options:
@@ -171,11 +169,12 @@ When building with CMake directly, both suites are gated by two options:
 Both default to enabled via the Makefile.
 
 The dependency-free CSR range and frontier tests under `test/standalone/`
-are registered separately with CTest. To execute them from an already built
-release tree:
+are also built when extension unit tests are enabled. Run the existing
+executables directly from an already built release tree (as CI does):
 
 ```bash
-ctest --test-dir build/release --output-on-failure -R 'graphar_(adjacency_ranges|hop_frontier)_test'
+./build/release/extension/duckdb_graphar/test/cpp/graphar_adjacency_ranges_test
+./build/release/extension/duckdb_graphar/test/cpp/graphar_hop_frontier_test
 ```
 
 These tests cover the algorithmic kernel; they do not replace the SQL and

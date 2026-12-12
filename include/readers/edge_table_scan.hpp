@@ -60,6 +60,10 @@ public:
         }
         std::vector<ChunkTask> tasks;
         std::unique_ptr<OffsetReader> offsets;
+        idx_t work = 0;
+        auto interrupt = [&] {
+            if (work++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
+        };
         domain.ForEachChunk(vertex_count, vertex_chunk_size, [&](int64_t chunk, const std::vector<RowRange>& ranges) {
             context.InterruptCheck();
             const auto base = chunk * vertex_chunk_size;
@@ -68,7 +72,7 @@ public:
                 // Unordered layouts can only prune entire vertex partitions.
                 if (membership.CheckRange(context, base, base + width) == FilterPropagateResult::FILTER_ALWAYS_FALSE)
                     return;
-                AppendRange(tasks, chunk, edge_chunk_size, 0, counts->EdgeCount(adjacency, chunk));
+                AppendRange(tasks, chunk, edge_chunk_size, 0, counts->EdgeCount(adjacency, chunk), interrupt);
                 return;
             }
             bool offsets_opened = false;
@@ -78,11 +82,11 @@ public:
                     offsets->OpenTable(base);
                     offsets_opened = true;
                 }
-                const auto first = offsets->GetOffsetInCurrentTable(lo);
-                if (hi - lo == 1) return first;
-                return {first.first, offsets->GetOffsetInCurrentTable(hi - 1).second};
+                return offsets->GetRangeInCurrentTable(lo, hi - lo);
             };
+            int64_t previous_end = 0;
             for (const auto& range : ranges) {
+                interrupt();
                 const auto check = membership.CheckRange(context, base + range.first, base + range.second);
                 if (check == FilterPropagateResult::FILTER_ALWAYS_FALSE) continue;
                 RowRange physical;
@@ -91,13 +95,20 @@ public:
                 } else {
                     physical = map_range(range.first, range.second);
                 }
+                if (physical.first < previous_end || physical.second < physical.first)
+                    throw IOException("Invalid GraphAr adjacency range order");
+                previous_end = physical.second;
                 if (check == FilterPropagateResult::NO_PRUNING_POSSIBLE &&
                     range.second - range.first < CheckedRangeLength(physical.first, physical.second)) {
                     RowRange pending{-1, -1};
+                    auto selected_end = physical.first;
                     auto flush = [&] {
                         if (pending.first < 0) return;
                         const auto selected = pending == range ? physical : map_range(pending.first, pending.second);
-                        AppendRange(tasks, chunk, edge_chunk_size, selected.first, selected.second);
+                        if (selected.first < selected_end || selected.second > physical.second)
+                            throw IOException("Invalid GraphAr adjacency range order");
+                        selected_end = selected.second;
+                        AppendRange(tasks, chunk, edge_chunk_size, selected.first, selected.second, interrupt);
                     };
                     membership.Select(context, base + range.first, base + range.second, [&](int64_t lo, int64_t hi) {
                         lo -= base;
@@ -111,10 +122,11 @@ public:
                     });
                     flush();
                 } else {
-                    AppendRange(tasks, chunk, edge_chunk_size, physical.first, physical.second);
+                    AppendRange(tasks, chunk, edge_chunk_size, physical.first, physical.second, interrupt);
                 }
             }
         });
+        offsets.reset();
         prepared_tasks = PrepareTasks(context, std::move(tasks), context.db->NumberOfThreads());
         max_threads = std::max<idx_t>(1, std::min<idx_t>(prepared_tasks.size(), context.db->NumberOfThreads()));
     }
@@ -130,7 +142,9 @@ public:
                            return full_counts->EdgeCount(adjacency, chunk);
                        },
                        [&](ChunkTask physical, uint64_t workers) {
-                           return PrepareTasks(context, {std::move(physical)}, workers);
+                           std::vector<ChunkTask> tasks;
+                           tasks.push_back(std::move(physical));
+                           return PrepareTasks(context, std::move(tasks), workers);
                        },
                        task, task_id)
                        ? AcquireResult::TASK
@@ -199,7 +213,9 @@ public:
                            return std::min(vertex_count - chunk * vertex_chunk_size, vertex_chunk_size);
                        },
                        [&](ChunkTask physical, uint64_t workers) {
-                           return PrepareTasks(context, {std::move(physical)}, workers);
+                           std::vector<ChunkTask> tasks;
+                           tasks.push_back(std::move(physical));
+                           return PrepareTasks(context, std::move(tasks), workers);
                        },
                        task, task_id)
                        ? AcquireResult::TASK

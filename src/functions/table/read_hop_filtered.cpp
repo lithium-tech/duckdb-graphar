@@ -1,6 +1,7 @@
 #include "functions/table/read_hop_filtered.hpp"
 
 #include "readers/adjacency_scan.hpp"
+#include "readers/scan_spec.hpp"
 #include "utils/func.hpp"
 
 #include <duckdb/parser/parser.hpp>
@@ -113,11 +114,13 @@ TableFunctionSet ReadHopFiltered::GetFunctions() {
     TableFunction read_hop_graph_path("", {}, Execute, BindGraphPath);
     SetGraphPathTableFunctionParams(read_hop_graph_path);
     read_hop_graph_path.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    read_hop_graph_path.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     read_hop_filtered.AddFunction(read_hop_graph_path);
 
     TableFunction read_hop_edge_catalog("", {}, Execute, BindEdgeCatalog);
     SetEdgeCatalogTableFunctionParams(read_hop_edge_catalog);
     read_hop_edge_catalog.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    read_hop_edge_catalog.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     read_hop_filtered.AddFunction(read_hop_edge_catalog);
 
     return read_hop_filtered;

@@ -7,6 +7,8 @@
 
 #include <graphar/reader_util.h>
 
+#include <limits>
+
 namespace duckdb::graphar_scan {
 
 class HopScanGlobal final : public GlobalTableFunctionState, public GraphScanLayout {
@@ -25,7 +27,9 @@ public:
             excluded = std::make_unique<ChunkFrontier>(vertex_chunk_size);
             for (auto vid : excluded_ids) excluded->Insert(vid);
             // Topology must be filtered before opening output property groups.
-            groups.front().predicate_group = true;
+            for (auto& group : groups) {
+                if (!group.property_group) group.predicate_group = true;
+            }
         }
         for (auto vid : root_ids) {
             if (!excluded || !excluded->Contains(vid)) roots.Insert(vid);
@@ -38,34 +42,88 @@ public:
         if (count.has_error()) throw IOException(count.status().message());
         vertex_count = count.value();
         offsets = std::make_unique<OffsetReader>(edge_info, prefix, adjacency);
-        tasks = Plan(context, roots);
+        tasks = Plan(context, roots, true);
         remaining_roots = tasks.size();
         max_threads = tasks.empty() ? 1 : context.db->NumberOfThreads();
-        if (tasks.empty()) first_phase = false;
+        if (tasks.empty()) {
+            first_phase = false;
+            roots = ChunkFrontier(vertex_chunk_size);
+            offsets.reset();
+        }
     }
 
     // A single root task can generate many second-hop tasks.
     idx_t MaxThreads() const override { return max_threads; }
 
-    std::vector<ScanTask> Plan(ClientContext& context, const ChunkFrontier& vids) {
+    std::vector<ScanTask> Plan(ClientContext& context, ChunkFrontier& vids, bool root_phase) {
         std::vector<ChunkTask> result;
-        int64_t current_chunk = -1;
-        idx_t planned = 0;
-        vids.ForEach([&](int64_t vid) {
-            if (planned++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
-            if (vid < 0 || vid >= vertex_count) {
-                throw IOException("Invalid GraphAr vertex index " + std::to_string(vid));
-            }
-            const auto chunk = vid / offsets->vertex_chunk_size;
-            if (chunk != current_chunk) {
-                context.InterruptCheck();
-                offsets->OpenTable(vid);
-                current_chunk = chunk;
-            }
-            const auto range = offsets->GetOffsetInCurrentTable(vid % offsets->vertex_chunk_size);
-            AppendRange(result, chunk, edge_info->GetChunkSize(), range.first, range.second);
+        const bool metadata_only = !root_phase && std::none_of(groups.begin(), groups.end(), [&](const auto& group) {
+            return GroupActive(group, false);
         });
-        return PrepareTasks(context, std::move(result), context.db->NumberOfThreads());
+        const auto width = static_cast<uint64_t>(vertex_chunk_size);
+        const auto edge_chunk_size = edge_info->GetChunkSize();
+        idx_t work = 0;
+        auto check = [&] {
+            if (work++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
+        };
+        auto plan_chunk = [&](uint64_t chunk, const ChunkVertices& vertices) {
+            context.InterruptCheck();
+            // VID input is signed, but frontier coordinates are unsigned (including invalid negative IDs).
+            const auto base = chunk * width;
+            const auto domain = static_cast<uint64_t>(std::max<int64_t>(0, vertex_count));
+            const auto available = base < domain ? std::min(width, domain - base) : 0;
+            bool opened = false;
+            int64_t rows = 0;
+            int64_t previous_end = 0;
+            vertices.ForEachRange([&](uint64_t begin, uint64_t end) {
+                check();
+                if (end > available) {
+                    const auto invalid = static_cast<int64_t>(base + std::max(begin, available));
+                    throw IOException("Invalid GraphAr vertex index " + std::to_string(invalid));
+                }
+                if (!opened) {
+                    offsets->OpenTable(static_cast<int64_t>(base));
+                    opened = true;
+                }
+                const auto range = offsets->GetRangeInCurrentTable(static_cast<int64_t>(begin),
+                                                                   static_cast<int64_t>(end - begin));
+                if (range.first < previous_end) throw IOException("Invalid GraphAr adjacency range order");
+                previous_end = range.second;
+                if (metadata_only) {
+                    const auto count = CheckedRangeLength(range.first, range.second);
+                    if (count > std::numeric_limits<int64_t>::max() - rows)
+                        throw IOException("GraphAr adjacency cardinality overflow");
+                    rows += count;
+                } else {
+                    AppendRange(result, static_cast<int64_t>(chunk), edge_chunk_size, range.first, range.second, check);
+                }
+            }, check);
+            // No physical coordinates are observed when all groups are inactive, even with a row predicate.
+            if (rows) result.push_back({static_cast<int64_t>(chunk), 0, {{0, rows}}});
+        };
+        if (root_phase) {
+            vids.ForEachChunk(plan_chunk);
+        } else {
+            vids.ConsumeChunks(plan_chunk);
+            offsets.reset();
+        }
+        const auto workers = context.db->NumberOfThreads();
+        if (metadata_only && !result.empty()) {
+            const auto parallelism = workers / result.size();
+            if (parallelism > 1) {
+                std::vector<ChunkTask> split;
+                for (const auto& task : result) {
+                    check();
+                    const auto rows = task.ranges.front().second;
+                    // Retain partition-level parallelism without creating one task per physical file.
+                    const auto threads = static_cast<int64_t>(std::min<uint64_t>(parallelism, rows));
+                    const auto per_task = rows / threads + (rows % threads != 0);
+                    AppendRange(split, task.vertex_chunk, per_task, 0, rows, check);
+                }
+                result = std::move(split);
+            }
+        }
+        return PrepareTasks(context, std::move(result), workers, root_phase);
     }
 
     AcquireResult Acquire(ClientContext&, ScanTask& task, bool& root_task, TableFunctionInput& input, idx_t& task_id) {
@@ -92,11 +150,9 @@ public:
         // The last root worker owns the frontier until phase two is published.
         guard.unlock();
         frontier.Exclude(roots);
-        // DuckDB cancels parked tasks if planning throws.
-        auto next = Plan(context, frontier);
-        frontier = ChunkFrontier(vertex_chunk_size);
         roots = ChunkFrontier(vertex_chunk_size);
-        offsets.reset();
+        // DuckDB cancels parked tasks if planning throws.
+        auto next = Plan(context, frontier, false);
         guard.lock();
         tasks = std::move(next);
         next_task = 0;

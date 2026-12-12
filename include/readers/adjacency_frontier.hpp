@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace duckdb::graphar_scan {
@@ -28,12 +29,33 @@ public:
         return bits.empty() ? sparse.contains(index) : (bits[index / 64] & (uint64_t{1} << (index % 64))) != 0;
     }
 
-    void Erase(uint64_t index) {
+    bool Empty() const {
+        return bits.empty() ? sparse.empty() : std::none_of(bits.begin(), bits.end(), [](auto word) { return word != 0; });
+    }
+
+    bool Exclude(const ChunkVertices& other) {
         if (bits.empty()) {
-            sparse.erase(index);
+            if (other.bits.empty() && other.sparse.size() < sparse.size()) {
+                for (auto index : other.sparse) sparse.erase(index);
+            } else {
+                for (auto it = sparse.begin(); it != sparse.end();) {
+                    if (other.Contains(*it))
+                        it = sparse.erase(it);
+                    else
+                        ++it;
+                }
+            }
+        } else if (other.bits.empty()) {
+            for (auto index : other.sparse) bits[index / 64] &= ~(uint64_t{1} << (index % 64));
         } else {
-            bits[index / 64] &= ~(uint64_t{1} << (index % 64));
+            uint64_t remaining = 0;
+            for (size_t i = 0; i < bits.size(); ++i) {
+                bits[i] &= ~other.bits[i];
+                remaining |= bits[i];
+            }
+            return remaining != 0;
         }
+        return !Empty();
     }
 
     void Merge(ChunkVertices&& other) {
@@ -44,27 +66,49 @@ public:
             } else {
                 for (auto index : other.sparse) Insert(index);
             }
+        } else if (bits.empty()) {
+            bits = std::move(other.bits);
+            for (auto index : sparse) Insert(index);
+            std::unordered_set<uint64_t>().swap(sparse);
         } else {
-            if (bits.empty()) MakeDense();
             for (size_t i = 0; i < bits.size(); ++i) bits[i] |= other.bits[i];
         }
     }
 
-    template <class Emit>
-    void ForEach(Emit emit) const {
+    template <class Emit, class Check>
+    void ForEachRange(Emit emit, Check check) const {
+        uint64_t begin = 0, end = 0;
+        auto append = [&](uint64_t lo, uint64_t hi) {
+            if (begin != end && end != lo) {
+                emit(begin, end);
+                begin = lo;
+            } else if (begin == end) {
+                begin = lo;
+            }
+            end = hi;
+        };
         if (bits.empty()) {
             std::vector<uint64_t> sorted(sparse.begin(), sparse.end());
             std::sort(sorted.begin(), sorted.end());
-            for (auto index : sorted) emit(index);
+            for (auto index : sorted) {
+                check();
+                append(index, index + 1);
+            }
         } else {
             for (size_t i = 0; i < bits.size(); ++i) {
+                check();
                 auto word = bits[i];
                 while (word) {
-                    emit(static_cast<uint64_t>(i) * 64 + std::countr_zero(word));
-                    word &= word - 1;
+                    const auto first = std::countr_zero(word);
+                    const auto length = std::countr_one(word >> first);
+                    const auto base = static_cast<uint64_t>(i) * 64;
+                    append(base + first, base + first + length);
+                    const auto next = first + length;
+                    word = next == 64 ? 0 : (word & (~uint64_t{0} << next));
                 }
             }
         }
+        if (begin != end) emit(begin, end);
     }
 
 private:
@@ -148,16 +192,28 @@ public:
     }
 
     void Exclude(const ChunkFrontier& other) {
+        if (this == &other) {
+            chunks.clear();
+            return;
+        }
         for (const auto& [chunk, vertices] : other.chunks) {
             const auto it = chunks.find(chunk);
-            if (it != chunks.end()) vertices.ForEach([&](uint64_t index) { it->second.Erase(index); });
+            if (it != chunks.end() && !it->second.Exclude(vertices)) chunks.erase(it);
         }
     }
 
     template <class Emit>
-    void ForEach(Emit emit) const {
-        for (const auto& [chunk, vertices] : chunks) {
-            vertices.ForEach([&](uint64_t index) { emit(static_cast<int64_t>(chunk * chunk_size + index)); });
+    void ForEachChunk(Emit emit) const {
+        for (const auto& [chunk, vertices] : chunks) emit(chunk, vertices);
+    }
+
+    // No Inserter or Membership may outlive a consumed entry.
+    template <class Emit>
+    void ConsumeChunks(Emit emit) {
+        while (!chunks.empty()) {
+            const auto it = chunks.begin();
+            emit(it->first, std::as_const(it->second));
+            chunks.erase(it);
         }
     }
 

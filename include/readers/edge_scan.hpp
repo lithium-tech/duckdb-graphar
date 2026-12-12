@@ -46,6 +46,7 @@ struct GroupProjection {
     std::vector<std::pair<idx_t, unique_ptr<ExpressionFilter>>> traversal_filters;
     bool use_duck = false;
     bool predicate_group = false;
+    bool frontier_only = false;
     std::string sql;
 };
 
@@ -130,10 +131,18 @@ public:
         return file;
     }
 
-    bool CanSplitFile() const {
-        return !groups.empty() && std::all_of(groups.begin(), groups.end(), [](const GroupProjection& group) {
-            return group.use_duck && group.file_type == graphar::FileType::PARQUET;
-        });
+    bool GroupActive(const GroupProjection& group, bool root_task) const {
+        return root_task || !group.frontier_only || excluded != nullptr;
+    }
+
+    bool CanSplitFile(bool root_task = false) const {
+        bool active = false;
+        for (const auto& group : groups) {
+            if (!GroupActive(group, root_task)) continue;
+            active = true;
+            if (!group.use_duck || group.file_type != graphar::FileType::PARQUET) return false;
+        }
+        return active;
     }
 
     std::shared_ptr<NativeParquetFile> GetParquet(ClientContext& context, ScanTask& task, idx_t index) const {
@@ -143,12 +152,13 @@ public:
         return file;
     }
 
-    void PruneTask(ClientContext& context, ScanTask& task) const {
+    void PruneTask(ClientContext& context, ScanTask& task, bool root_task) const {
         if (!task.scan_windows.empty()) return;
         task.scan_windows = CoverWindows(task.ranges, STANDARD_VECTOR_SIZE);
+        bool pruned = false;
         for (idx_t i = 0; i < groups.size() && !task.ranges.empty(); ++i) {
             const auto& group = groups[i];
-            if (!group.use_duck || group.file_type != graphar::FileType::PARQUET ||
+            if (!GroupActive(group, root_task) || !group.use_duck || group.file_type != graphar::FileType::PARQUET ||
                 (group.filter_indices.empty() && group.traversal_filters.empty()))
                 continue;
             auto file = GetParquet(context, task, i);
@@ -157,42 +167,63 @@ public:
                 const auto projection = std::find(group.destinations.begin(), group.destinations.end(), native.column) -
                                         group.destinations.begin();
                 const auto& filter = ExpressionFilter::GetExpressionFilter(*native.filter, "GraphAr Parquet pruning");
-                file->PruneRanges(context, projection, scan_types[native.column], filter, task.ranges,
-                                  task.scan_windows);
+                pruned |= file->PruneRanges(context, projection, scan_types[native.column], filter, task.ranges,
+                                            task.scan_windows);
                 if (task.ranges.empty()) break;
             }
             for (const auto& filter : group.traversal_filters) {
                 if (task.ranges.empty()) break;
-                file->PruneRanges(context, filter.first, scan_types[group.destinations[filter.first]], *filter.second,
-                                  task.ranges, task.scan_windows);
+                pruned |= file->PruneRanges(context, filter.first, scan_types[group.destinations[filter.first]],
+                                            *filter.second, task.ranges, task.scan_windows);
             }
         }
-        if (!task.ranges.empty()) {
-            task.scan_windows =
-                IntersectRanges(task.scan_windows, {{task.ranges.front().first, task.ranges.back().second}});
-        }
+        if (pruned) TrimWindows(task.scan_windows, task.ranges);
     }
 
-    std::vector<ScanTask> PrepareTasks(ClientContext& context, std::vector<ChunkTask> tasks, idx_t workers) const {
+    std::vector<ScanTask> PrepareTasks(ClientContext& context, std::vector<ChunkTask> tasks, idx_t workers,
+                                       bool root_task = false) const {
         std::vector<ScanTask> result;
         const auto parallelism = tasks.empty() ? 1 : workers / tasks.size();
+        const bool split_files = parallelism > 1 && CanSplitFile(root_task);
         for (auto& physical : tasks) {
+            context.InterruptCheck();
             ScanTask task(std::move(physical));
-            if (CanSplitFile() && parallelism > 1) {
-                PruneTask(context, task);
+            if (task.ranges.empty()) continue;
+            // A single candidate row cannot benefit from splitting; leave pruning to the scan worker.
+            if (split_files && task.ranges.back().second - task.ranges.front().first > 1) {
+                PruneTask(context, task, root_task);
                 if (task.ranges.empty()) continue;
-                auto boundaries = GetParquet(context, task, 0)->row_groups;
-                for (idx_t i = 1; i < groups.size() && boundaries.size() > 1; ++i) {
-                    boundaries = CommonRowGroups(boundaries, GetParquet(context, task, i)->row_groups);
+                std::vector<RowRange> common;
+                const std::vector<RowRange>* boundaries = nullptr;
+                bool can_split = task.ranges.back().second - task.ranges.front().first > 1;
+                // Already opened predicate files may rule out splitting without more metadata I/O.
+                for (bool opened : {true, false}) {
+                    for (idx_t i = 0; can_split && i < groups.size(); ++i) {
+                        if (!GroupActive(groups[i], root_task)) continue;
+                        const bool has_file = !task.parquet_files.empty() && task.parquet_files[i] != nullptr;
+                        if (has_file != opened) continue;
+                        const auto& file_groups = GetParquet(context, task, i)->row_groups;
+                        // Borrow the first file's boundaries; the task retains its Parquet bind data.
+                        if (!boundaries) {
+                            boundaries = &file_groups;
+                        } else {
+                            common = CommonRowGroups(*boundaries, file_groups);
+                            boundaries = &common;
+                        }
+                        // Intersecting boundaries can only coarsen the partition of a valid physical chunk.
+                        can_split = HasMultipleIntersectingRowGroups(task.ranges, *boundaries);
+                    }
                 }
-                auto parts = SplitTask(task, boundaries, parallelism);
-                if (parts.size() > 1) {
+                auto parts = can_split && boundaries ? SplitTask(task, *boundaries, parallelism)
+                                                     : std::vector<ChunkTask>{};
+                if (!parts.empty()) {
                     for (auto& part : parts) {
                         result.emplace_back(std::move(part));
                         auto& split = result.back();
                         split.parquet_files = task.parquet_files;
                         split.scan_windows = IntersectRanges(
                             task.scan_windows, {{split.ranges.front().first, split.ranges.back().second}});
+                        TrimWindows(split.scan_windows, split.ranges);
                     }
                     continue;
                 }
@@ -239,6 +270,8 @@ public:
     std::atomic<idx_t> profiled_row_groups_to_scan{0};
 
 private:
+    std::optional<idx_t> frontier_column;
+
     void AddTraversalFilters(const Expression& expression) {
         if (expression.GetExpressionType() == ExpressionType::CONJUNCTION_AND) {
             for (const auto& child : expression.Cast<BoundConjunctionExpression>().GetChildren())
@@ -279,7 +312,9 @@ private:
         for (auto col : output_columns) output_mapping.push_back(AddColumn(scan_columns, col));
         if (need_frontier) {
             const column_t next_column = adjacency == graphar::AdjListType::ordered_by_dest ? 0 : 1;
+            const auto prior_columns = scan_columns.size();
             next_vertex_index = AddColumn(scan_columns, next_column);
+            if (next_vertex_index == prior_columns) frontier_column = next_vertex_index;
         }
         for (idx_t i = 0; i < scan_columns.size(); ++i) {
             const auto col = scan_columns[i];
@@ -319,6 +354,8 @@ private:
             }
         }
         if (group.columns.empty()) return;
+        group.frontier_only = frontier_column && group.destinations.size() == 1 &&
+                              group.destinations.front() == *frontier_column;
         // two_hop historically supported DuckDB CSV scans as well.
         group.use_duck = topology_only && file_type == graphar::FileType::CSV &&
                                  GraphArSettings::internal_reader_type(context) == "duckdb"
@@ -550,14 +587,15 @@ public:
                     }
                     return;
                 }
-                global.PruneTask(context, task);
+                global.PruneTask(context, task, root_task);
                 if (task.ranges.empty()) {
-                    global.Complete(context, root_task, neighbors);
+                    FinishTask(context, global);
                     continue;
                 }
                 // Parked workers need no vector buffers or expression executor.
-                if (scan.ColumnCount() == 0) {
+                if (!initialized) {
                     scan.Initialize(context, global.scan_types);
+                    initialized = true;
                     candidate_selection.Initialize(STANDARD_VECTOR_SIZE);
                     if (global.excluded) mask_selection.Initialize(STANDARD_VECTOR_SIZE);
                     for (const auto& filter : global.native_filters) {
@@ -575,12 +613,7 @@ public:
                 position = task.ranges.front().first;
             }
             if (range_index == task.ranges.size()) {
-                for (auto& cursor : cursors) {
-                    if (cursor) cursor->GetMetrics(context, metrics);
-                    cursor.reset();
-                }
-                global.Complete(context, root_task, neighbors);
-                has_task = false;
+                FinishTask(context, global);
                 continue;
             }
             // Do not evaluate predicates outside the CSR selection.
@@ -626,7 +659,7 @@ public:
                 }
                 for (idx_t i = 0; i < global.groups.size() && selected; ++i) {
                     const auto& group = global.groups[i];
-                    if (!group.predicate_group) continue;
+                    if (!global.GroupActive(group, root_task) || !group.predicate_group) continue;
                     read_group(i);
                     if (global.excluded && !group.property_group) {
                         UnifiedVectorFormat endpoints;
@@ -667,14 +700,15 @@ public:
                     if (global.empty_index) scan.data[*global.empty_index].Slice(*selection, selected);
                     if (has_filters) {
                         for (const auto& group : global.groups) {
-                            if (group.predicate_group) {
+                            if (global.GroupActive(group, root_task) && group.predicate_group) {
                                 for (auto col : group.destinations) scan.data[col].Slice(*selection, selected);
                             }
                         }
                     }
                 }
                 for (idx_t i = 0; i < global.groups.size(); ++i) {
-                    if (!has_filters || !global.groups[i].predicate_group) {
+                    const auto& group = global.groups[i];
+                    if (global.GroupActive(group, root_task) && (!has_filters || !group.predicate_group)) {
                         read_group(i, selected == count ? nullptr : selection, selected);
                     }
                 }
@@ -730,6 +764,18 @@ public:
     }
 
 private:
+    template <class Global>
+    void FinishTask(ClientContext& context, Global& global) {
+        for (auto& cursor : cursors) {
+            if (cursor) cursor->GetMetrics(context, metrics);
+        }
+        if (initialized) scan.Reset();
+        for (auto& cursor : cursors) cursor.reset();
+        task = ScanTask{};
+        has_task = false;
+        global.Complete(context, root_task, neighbors);
+    }
+
     ExecutionContext execution;
     GraphScanLayout& layout;
     std::string layout_name;
@@ -742,6 +788,7 @@ private:
     std::vector<std::unique_ptr<GroupCursor>> cursors;
     ScanTask task;
     idx_t task_id = 0;
+    bool initialized = false;
     bool has_task = false;
     bool root_task = false;
     int64_t position = 0;

@@ -33,7 +33,7 @@ void GraphArInfo::Execute(ClientContext& context, TableFunctionInput& data_p, Da
 #ifdef EXTENSION_GIT_COMMIT_HASH
     output.data[0].SetValue(0, Value(EXTENSION_GIT_COMMIT_HASH));
 #else
-    output.data[0].SetValue(0, Value(GraphArFunctions::graphArT2duckT("string"));
+    output.data[0].SetValue(0, Value(GraphArFunctions::graphArT2duckT("string")));
 #endif
 
 #ifdef EXTENSION_BUILD_TIMESTAMP

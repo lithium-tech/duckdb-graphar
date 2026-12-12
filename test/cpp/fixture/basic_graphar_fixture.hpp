@@ -240,10 +240,12 @@ protected:
 
     std::string CreateTestGraph(const std::string& graph_name, const std::vector<VerticesSchema>& vertices_list,
                                 const std::vector<EdgesSchema>& edges_list) {
+        const auto parent = tmp_folder / GetFileTypeName();
+        std::filesystem::create_directories(parent);
         std::filesystem::path graph_folder;
         do {
-            graph_folder = tmp_folder / GetFileTypeName() / (std::to_string(num_graph++) + "_" + graph_name);
-        } while (std::filesystem::exists(graph_folder));
+            graph_folder = parent / (std::to_string(num_graph++) + "_" + graph_name);
+        } while (!std::filesystem::create_directory(graph_folder));
 
         graph_folders.push_back(graph_folder);
         const std::string output_path = graph_folder.string() + "/";
@@ -339,7 +341,6 @@ protected:
         // edges_list
         for (auto ind_e = 0; ind_e < edges_list.size(); ++ind_e) {
             const auto& edges_schema = edges_list[ind_e];
-            auto num_vertices = edges_schema.num_vertices;
 
             // Build an Arrow table holding the edge properties. In the new
             // GraphAr EdgesBuilder API, edges carry only (src, dst, row) and the
@@ -402,6 +403,13 @@ protected:
             auto prop_table = arrow::Table::Make(prop_schema_ptr, prop_arrays, edges_schema.edges.size());
 
             for (const auto& adjacent_type : edges_schema.adjacency_types) {
+                const bool by_source = adjacent_type == graphar::AdjListType::ordered_by_source ||
+                                       adjacent_type == graphar::AdjListType::unordered_by_source;
+                // Heterogeneous destination layouts use their own vertex domain.
+                auto num_vertices = edges_schema.num_vertices;
+                if (!by_source && edges_schema.src_type != edges_schema.dst_type) {
+                    num_vertices = static_cast<graphar::IdType>(type_schema.at(edges_schema.dst_type)->vertices.size());
+                }
                 auto e_builder =
                     graphar::builder::EdgesBuilder::Make(edges_infos[ind_e], output_path, adjacent_type, num_vertices)
                         .value();
@@ -414,10 +422,8 @@ protected:
                     ++row;
                 }
                 // Dump() writes one partition; even zero-degree vertices need offsets.
-                const auto vertex_chunk_size = (adjacent_type == graphar::AdjListType::ordered_by_source ||
-                                                adjacent_type == graphar::AdjListType::unordered_by_source)
-                                                   ? edges_infos[ind_e]->GetSrcChunkSize()
-                                                   : edges_infos[ind_e]->GetDstChunkSize();
+                const auto vertex_chunk_size = by_source ? edges_infos[ind_e]->GetSrcChunkSize()
+                                                        : edges_infos[ind_e]->GetDstChunkSize();
                 const auto chunk_count = num_vertices / vertex_chunk_size + (num_vertices % vertex_chunk_size != 0);
                 for (int chunk = 0; chunk < chunk_count; ++chunk) {
                     auto dump_st = e_builder->Dump(chunk, prop_table);
