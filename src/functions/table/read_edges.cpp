@@ -14,7 +14,7 @@ namespace duckdb {
 // GetBindData
 //-------------------------------------------------------------------
 void ReadEdges::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
-                            std::shared_ptr<graphar::EdgeInfo> edge_info, unique_ptr<ReadBindData>& bind_data) {
+                            std::shared_ptr<graphar::EdgeInfo> edge_info, ReadBindData& bind_data) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::SetBindData");
     if (edge_info->GetSrcChunkSize() <= 0 || edge_info->GetDstChunkSize() <= 0 || edge_info->GetChunkSize() <= 0) {
         throw BinderException("Invalid GraphAr chunk size");
@@ -54,7 +54,7 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
 
     DUCKDB_GRAPHAR_LOG_DEBUG("Fill bind data");
 
-    SetBindData(graph_info, edge_info, bind_data);
+    SetBindData(graph_info, edge_info, *bind_data);
     bind_data->SetTableName(file_path);
 
     names = StringsToIdentifiers(bind_data->flatten_prop_names);
@@ -68,13 +68,6 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
     }
 
     return bind_data;
-}
-//-------------------------------------------------------------------
-// GetStatistics
-//-------------------------------------------------------------------
-unique_ptr<BaseStatistics> ReadEdges::GetStatistics(ClientContext& context, const FunctionData* bind_data,
-                                                    column_t column_index) {
-    return ReadBase<ReadEdges>::GetStatistics(context, bind_data, column_index);
 }
 //-------------------------------------------------------------------
 // Cardinality

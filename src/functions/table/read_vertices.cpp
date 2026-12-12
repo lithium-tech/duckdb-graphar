@@ -14,7 +14,7 @@ namespace duckdb {
 // GetBindData
 //-------------------------------------------------------------------
 void ReadVertices::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
-                               std::shared_ptr<graphar::VertexInfo> vertex_info, unique_ptr<ReadBindData>& bind_data) {
+                               std::shared_ptr<graphar::VertexInfo> vertex_info, ReadBindData& bind_data) {
     DUCKDB_GRAPHAR_LOG_TRACE("ReadVertices::SetBindData");
     if (vertex_info->GetChunkSize() <= 0) throw BinderException("Invalid GraphAr chunk size");
     ReadBase::SetBindData(graph_info, vertex_info, bind_data, GetFunctionName(), {GID_COLUMN_INTERNAL});
@@ -50,7 +50,7 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
 
     DUCKDB_GRAPHAR_LOG_DEBUG("Fill bind data");
 
-    SetBindData(graph_info, vertex_info, bind_data);
+    SetBindData(graph_info, vertex_info, *bind_data);
     bind_data->SetTableName(file_path);
 
     names = StringsToIdentifiers(bind_data->flatten_prop_names);
@@ -64,13 +64,6 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
     }
 
     return bind_data;
-}
-//-------------------------------------------------------------------
-// GetStatistics
-//-------------------------------------------------------------------
-unique_ptr<BaseStatistics> ReadVertices::GetStatistics(ClientContext& context, const FunctionData* bind_data,
-                                                       column_t column_index) {
-    return ReadBase<ReadVertices>::GetStatistics(context, bind_data, column_index);
 }
 //-------------------------------------------------------------------
 // Cardinality

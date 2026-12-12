@@ -19,14 +19,12 @@ const std::vector<graphar::AdjListType> all_adj_list_types = {
 
 struct GraphArFunctions {
     static LogicalType graphArT2duckT(const std::string& name);
-
-    template <typename Info>
-    static std::string GetNameFromInfo(const Info& info);
 };
 
 // Reuse the physical schema mapping across table slices.
 void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& schema, ClientContext& context);
-void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, const std::vector<column_t>& column_ids,
+// Convert the requested leading columns of an already projected table.
+void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, idx_t column_count,
                                   ClientContext& context, const ArrowTableSchema& schema);
 
 }  // namespace duckdb

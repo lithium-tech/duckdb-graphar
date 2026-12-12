@@ -95,11 +95,11 @@ public:
                 } else {
                     physical = map_range(range.first, range.second);
                 }
-                if (physical.first < previous_end || physical.second < physical.first)
-                    throw IOException("Invalid GraphAr adjacency range order");
+                // CSR mapping and EdgeCount already validate the range length.
+                if (physical.first < previous_end) throw IOException("Invalid GraphAr adjacency range order");
                 previous_end = physical.second;
                 if (check == FilterPropagateResult::NO_PRUNING_POSSIBLE &&
-                    range.second - range.first < CheckedRangeLength(physical.first, physical.second)) {
+                    range.second - range.first < physical.second - physical.first) {
                     RowRange pending{-1, -1};
                     auto selected_end = physical.first;
                     auto flush = [&] {

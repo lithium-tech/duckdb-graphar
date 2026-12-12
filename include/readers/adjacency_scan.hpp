@@ -7,7 +7,6 @@
 
 #include <graphar/reader_util.h>
 
-#include <limits>
 #include <stdexcept>
 
 namespace duckdb::graphar_scan {
@@ -53,6 +52,12 @@ public:
         }
     }
 
+    static void SetCommonParameters(TableFunction& fun) {
+        fun.projection_pushdown = true;
+        fun.get_metrics = GraphScanLocal::GetMetrics;
+        fun.get_virtual_columns = ScanVirtualColumns;
+    }
+
     // A single root task can generate many second-hop tasks.
     idx_t MaxThreads() const override { return max_threads; }
 
@@ -92,10 +97,8 @@ public:
                     if (range.first < previous_end) throw IOException("Invalid GraphAr adjacency range order");
                     previous_end = range.second;
                     if (metadata_only) {
-                        const auto count = CheckedRangeLength(range.first, range.second);
-                        if (count > std::numeric_limits<int64_t>::max() - rows)
-                            throw IOException("GraphAr adjacency cardinality overflow");
-                        rows += count;
+                        // Disjoint, validated ranges in one partition sum to at most the last offset.
+                        rows += range.second - range.first;
                     } else {
                         AppendRange(result, static_cast<int64_t>(chunk), edge_chunk_size, range.first, range.second,
                                     check);
@@ -172,7 +175,5 @@ private:
     std::unique_ptr<OffsetReader> offsets;
     vector<InterruptState> waiting;
 };
-
-using HopScanLocal = GraphScanLocal;
 
 }  // namespace duckdb::graphar_scan

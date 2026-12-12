@@ -166,8 +166,7 @@ public:
                 const auto& native = native_filters[j];
                 const auto projection = std::find(group.destinations.begin(), group.destinations.end(), native.column) -
                                         group.destinations.begin();
-                const auto& filter = ExpressionFilter::GetExpressionFilter(*native.filter, "GraphAr Parquet pruning");
-                pruned |= file->PruneRanges(context, projection, scan_types[native.column], filter, task.ranges,
+                pruned |= file->PruneRanges(context, projection, scan_types[native.column], *native.filter, task.ranges,
                                             task.scan_windows);
                 if (task.ranges.empty()) break;
             }
@@ -214,8 +213,8 @@ public:
                         can_split = HasMultipleIntersectingRowGroups(task.ranges, *boundaries);
                     }
                 }
-                auto parts =
-                    can_split && boundaries ? SplitTask(task, *boundaries, parallelism) : std::vector<ChunkTask>{};
+                // CanSplitFile guarantees an active group, so a splittable task has boundaries.
+                auto parts = can_split ? SplitTask(task, *boundaries, parallelism) : std::vector<ChunkTask>{};
                 if (!parts.empty()) {
                     for (auto& part : parts) {
                         result.emplace_back(std::move(part));
@@ -434,7 +433,6 @@ public:
                 }
                 arrow_types.push_back(std::move(type));
             }
-            for (idx_t i = 0; i < group.columns.size(); ++i) arrow_columns.push_back(i);
         }
     }
 
@@ -472,7 +470,7 @@ public:
                 arrow_schema_initialized = true;
             }
             converted.Reset();
-            ConvertArrowTableToDataChunk(*window, converted, arrow_columns, context, arrow_schema);
+            ConvertArrowTableToDataChunk(*window, converted, group.columns.size(), context, arrow_schema);
             Reference(context, target, converted, 0, selected, nullptr, selected);
             return;
         }
@@ -558,7 +556,6 @@ private:
     ArrowTableSchema arrow_schema;
     bool arrow_schema_initialized = false;
     std::vector<std::shared_ptr<arrow::DataType>> arrow_types;
-    std::vector<column_t> arrow_columns;
     DataChunk converted;
 };
 

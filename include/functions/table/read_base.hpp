@@ -103,7 +103,7 @@ template <typename ReadFinal>
 class ReadBase {
 public:
     static void SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info, TypeInfoPtr type_info,
-                            unique_ptr<ReadBindData>& bind_data, string function_name, vector<string> id_columns) {
+                            ReadBindData& bind_data, string function_name, vector<string> id_columns) {
         DUCKDB_GRAPHAR_LOG_TRACE("ReadBase::SetBindData");
         const auto& prefix = graph_info->GetPrefix();
         if (!prefix.starts_with("s3://") && std::filesystem::path(prefix).is_relative()) {
@@ -113,57 +113,49 @@ public:
         }
         const auto& groups = GetPropertyGroups(type_info);
         vector<std::string> names = id_columns;
-        bind_data->flatten_prop_types.assign(names.size(), "int64");
+        bind_data.flatten_prop_types.assign(names.size(), "int64");
         for (const auto& group : groups) {
             for (const auto& property : group->GetProperties()) {
                 names.push_back(property.name);
                 auto type = property.type->ToTypeName();
                 if (property.cardinality != graphar::Cardinality::SINGLE) type = "list<" + type + ">";
-                bind_data->flatten_prop_types.push_back(std::move(type));
+                bind_data.flatten_prop_types.push_back(std::move(type));
             }
         }
         DUCKDB_GRAPHAR_LOG_DEBUG("Bind data filled");
 
-        bind_data->function_name = function_name;
-        bind_data->flatten_prop_names = std::move(names);
-        bind_data->type_info = type_info;
-        bind_data->counts = std::make_shared<GraphArCounts>(type_info, prefix);
+        bind_data.function_name = function_name;
+        bind_data.flatten_prop_names = std::move(names);
+        bind_data.type_info = type_info;
+        bind_data.counts = std::make_shared<GraphArCounts>(type_info, prefix);
         if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info)) {
-            auto vertex_info = *std::get_if<std::shared_ptr<graphar::VertexInfo>>(&type_info);
-            bind_data->params = {vertex_info->GetType()};
+            const auto& vertex_info = std::get<std::shared_ptr<graphar::VertexInfo>>(type_info);
+            bind_data.params = {vertex_info->GetType()};
         } else {
-            auto edge_info = *std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&type_info);
-            bind_data->params = {edge_info->GetSrcType(), edge_info->GetEdgeType(), edge_info->GetDstType()};
+            const auto& edge_info = std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info);
+            bind_data.params = {edge_info->GetSrcType(), edge_info->GetEdgeType(), edge_info->GetDstType()};
         }
 
-        bind_data->graph_info = graph_info;
+        bind_data.graph_info = graph_info;
 
         // 1. Evaluate Nullability for all collected columns
-        for (const auto& col_name : bind_data->flatten_prop_names) {
+        for (const auto& col_name : bind_data.flatten_prop_names) {
             ColumnStats c_stats;
             // ID columns are never null
             if (std::find(id_columns.begin(), id_columns.end(), col_name) != id_columns.end()) {
                 c_stats.is_nullable = false;
+            } else if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info)) {
+                c_stats.is_nullable =
+                    std::get<std::shared_ptr<graphar::VertexInfo>>(type_info)->IsNullableKey(col_name);
             } else {
-                if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info)) {
-                    auto v_info = std::get<std::shared_ptr<graphar::VertexInfo>>(type_info);
-                    c_stats.is_nullable = v_info->IsNullableKey(col_name);
-                } else if (std::holds_alternative<std::shared_ptr<graphar::EdgeInfo>>(type_info)) {
-                    auto e_info = std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info);
-                    c_stats.is_nullable = e_info->IsNullableKey(col_name);
-                }
+                c_stats.is_nullable = std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info)->IsNullableKey(col_name);
             }
-            bind_data->stats_map[col_name] = c_stats;
+            bind_data.stats_map[col_name] = c_stats;
         }
 
-        bind_data->LoadStatistics();
+        bind_data.LoadStatistics();
 
         DUCKDB_GRAPHAR_LOG_TRACE("ReadBase::SetBindData finished");
-    }
-
-    static unique_ptr<FunctionData> Bind(ClientContext& context, TableFunctionBindInput& input,
-                                         vector<LogicalType>& return_types, vector<Identifier>& names) {
-        return ReadFinal::Bind(context, input, return_types, names);
     }
 
     static unique_ptr<BaseStatistics> GetStatistics(ClientContext&, const FunctionData* bind_data,
@@ -193,7 +185,5 @@ public:
     }
 
     static void Register(ExtensionLoader& loader) { loader.RegisterFunction(ReadFinal::GetFunction()); }
-    static TableFunction GetFunction() { return ReadFinal::GetFunction(); }
-    static std::string GetFunctionName() { return ReadFinal::GetFunctionName(); }
 };
 }  // namespace duckdb

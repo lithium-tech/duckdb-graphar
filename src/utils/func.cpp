@@ -8,8 +8,6 @@
 #include <duckdb/function/table/arrow/arrow_type_info.hpp>
 #include <duckdb/function/table/arrow/enum/arrow_type_info_type.hpp>
 
-#include <graphar/graph_info.h>
-
 #include <algorithm>
 
 namespace duckdb {
@@ -34,21 +32,6 @@ LogicalType GraphArFunctions::graphArT2duckT(const std::string& name) {
     throw NotImplementedException("Unsupported type for conversion to duck: " + name);
 }
 
-template <typename Info>
-std::string GraphArFunctions::GetNameFromInfo(const Info& info) {
-    throw InternalException("Unsupported info");
-}
-
-template <>
-std::string GraphArFunctions::GetNameFromInfo(const std::shared_ptr<graphar::VertexInfo>& info) {
-    return info->GetType();
-}
-
-template <>
-std::string GraphArFunctions::GetNameFromInfo(const std::shared_ptr<graphar::EdgeInfo>& info) {
-    return info->GetSrcType() + "_" + info->GetEdgeType() + "_" + info->GetDstType();
-}
-
 void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& schema, ClientContext& context) {
     ArrowSchemaWrapper c_schema;
     if (auto status = arrow::ExportSchema(*table.schema(), &c_schema.arrow_schema); !status.ok()) {
@@ -57,12 +40,12 @@ void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& sch
     ArrowTableFunction::PopulateArrowTableSchema(context, schema, c_schema.arrow_schema);
 }
 
-void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, const std::vector<column_t>& column_ids,
+void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, idx_t column_count,
                                   ClientContext& context, const ArrowTableSchema& schema) {
     if (output.ColumnCount() == 0) {
         vector<LogicalType> types;
-        types.reserve(column_ids.size());
-        for (auto col : column_ids) {
+        types.reserve(column_count);
+        for (idx_t col = 0; col < column_count; ++col) {
             types.emplace_back(schema.GetColumns().at(col)->GetDuckType(true));
         }
         output.Initialize(context, types, std::max<idx_t>(STANDARD_VECTOR_SIZE, table.num_rows()));
@@ -71,9 +54,9 @@ void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, 
     const auto num_rows = table.num_rows();
     output.SetChildCardinality(num_rows);
     if (num_rows == 0) return;
-    for (idx_t col_idx = 0; col_idx < column_ids.size(); ++col_idx) {
-        const auto& arrow_type = *schema.GetColumns().at(column_ids[col_idx]);
-        const auto& column = table.column(column_ids[col_idx]);
+    for (idx_t col_idx = 0; col_idx < column_count; ++col_idx) {
+        const auto& arrow_type = *schema.GetColumns().at(col_idx);
+        const auto& column = table.column(col_idx);
 
         std::shared_ptr<arrow::Array> array;
         if (column->num_chunks() == 1) {

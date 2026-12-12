@@ -12,6 +12,13 @@
 #include <duckdb/parser/parsed_data/create_view_info.hpp>
 
 namespace duckdb {
+namespace {
+std::string GetNameFromInfo(const std::shared_ptr<graphar::VertexInfo>& info) { return info->GetType(); }
+
+std::string GetNameFromInfo(const std::shared_ptr<graphar::EdgeInfo>& info) {
+    return info->GetSrcType() + "_" + info->GetEdgeType() + "_" + info->GetDstType();
+}
+}  // namespace
 
 GraphArTableSet::GraphArTableSet(GraphArSchemaEntry& schema) : schema(schema) {}
 
@@ -40,7 +47,7 @@ template <typename InfoVector>
 void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& infos, TableEntries& entries) {
     for (const auto& info : infos) {
         CreateTableInfo create_info;
-        const auto name = GraphArFunctions::GetNameFromInfo(info);
+        const auto name = GetNameFromInfo(info);
         if (entries.find(name) != entries.end()) {
             throw CatalogException("Duplicate GraphAr table name: %s", name);
         }
@@ -48,10 +55,10 @@ void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& in
         auto bind_data = make_uniq<ReadBindData>();
         if constexpr (std::is_same_v<InfoVector, graphar::VertexInfoVector>) {
             create_info.tags["type"] = "vertex";
-            ReadVertices::SetBindData(catalog.GetGraphInfo(), info, bind_data);
+            ReadVertices::SetBindData(catalog.GetGraphInfo(), info, *bind_data);
         } else {
             create_info.tags["type"] = "edge";
-            ReadEdges::SetBindData(catalog.GetGraphInfo(), info, bind_data);
+            ReadEdges::SetBindData(catalog.GetGraphInfo(), info, *bind_data);
         }
         bind_data->SetTableName(catalog.GetName().GetIdentifierName() + "." + schema.name.GetIdentifierName() + "." +
                                 name);

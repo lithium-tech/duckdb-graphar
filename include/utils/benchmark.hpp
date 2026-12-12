@@ -23,17 +23,11 @@ public:
 };
 
 struct GraphArSettings {
-    template <typename T>
-    static T get(const ClientContext& context, const std::string& name) {
+    static bool is_time_logging(const ClientContext& context) {
         Value result;
-        (void)context.TryGetCurrentSetting(Identifier(name), result);
-        if (!result.IsNull()) {
-            return !result.IsNull() && result.GetValue<T>();
-        }
-        return T();
+        (void)context.TryGetCurrentSetting(Identifier("graphar_time_logging"), result);
+        return !result.IsNull() && result.GetValue<bool>();
     }
-
-    static bool is_time_logging(const ClientContext& context) { return get<bool>(context, "graphar_time_logging"); }
 
     // Whether duckdb-graphar should read data files with DuckDB's own parquet
     // reader, or with Arrow's reader. "auto" (default) uses DuckDB for parquet

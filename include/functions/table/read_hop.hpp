@@ -31,12 +31,7 @@ public:
                                                                 TableFunctionInitInput& input,
                                                                 GlobalTableFunctionState* gstate_ptr);
 
-    static void SetTableFunctionParamsCommon(TableFunction& fun) {
-        fun.init_global = InitWrapper;
-        fun.init_local = InitLocalWrapper;
-        fun.filter_pushdown = false;
-        fun.projection_pushdown = true;
-    }
+    static void SetTableFunctionParamsCommon(TableFunction& fun);
     static void SetGraphPathTableFunctionParams(TableFunction& fun) {
         SetTableFunctionParamsCommon(fun);
         HopBase::SetGraphPathFunctionParams(fun);

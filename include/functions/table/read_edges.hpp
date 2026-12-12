@@ -6,12 +6,10 @@ namespace duckdb {
 class ReadEdges : public ReadBase<ReadEdges> {
 public:
     static void SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
-                            std::shared_ptr<graphar::EdgeInfo> edge_info, unique_ptr<ReadBindData>& bind_data);
+                            std::shared_ptr<graphar::EdgeInfo> edge_info, ReadBindData& bind_data);
     static unique_ptr<FunctionData> Bind(ClientContext& context, TableFunctionBindInput& input,
                                          vector<LogicalType>& return_types, vector<Identifier>& names);
 
-    static unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, const FunctionData* bind_data,
-                                                    column_t column_index);
     static unique_ptr<NodeStatistics> Cardinality(ClientContext& context, const FunctionData* bind_data);
 
     static unique_ptr<GlobalTableFunctionState> InitScan(ClientContext& context, TableFunctionInitInput& input);

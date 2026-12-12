@@ -32,13 +32,7 @@ public:
     static unique_ptr<GlobalTableFunctionState> InitWrapper(ClientContext& context, TableFunctionInitInput& input);
     static unique_ptr<LocalTableFunctionState> InitLocal(ExecutionContext& context, TableFunctionInitInput& input,
                                                          GlobalTableFunctionState* gstate_ptr);
-    static void SetTableFunctionParamsCommon(TableFunction& fun) {
-        fun.init_global = InitWrapper;
-        fun.init_local = InitLocal;
-        fun.filter_pushdown = false;
-        fun.projection_pushdown = true;
-        fun.GetSignature().AddKeywordOnly("edge_filter", LogicalType::VARCHAR, Value());
-    }
+    static void SetTableFunctionParamsCommon(TableFunction& fun);
     static void SetGraphPathTableFunctionParams(TableFunction& fun) {
         HopBase::SetGraphPathFunctionParams(fun);
         SetTableFunctionParamsCommon(fun);

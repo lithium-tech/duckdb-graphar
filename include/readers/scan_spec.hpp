@@ -43,7 +43,7 @@ inline virtual_column_map_t ScanVirtualColumns(ClientContext&, optional_ptr<Func
 struct NativeFilter {
     idx_t column;
     // Owned by PhysicalTableScan for the lifetime of the scan state.
-    const TableFilter* filter;
+    const ExpressionFilter* filter;
 };
 
 // VID pruning must be conservative; required filters still run on the generated rows.

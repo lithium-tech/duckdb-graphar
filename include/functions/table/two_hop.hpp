@@ -31,11 +31,7 @@ public:
     static void Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output);
 
     static TableFunctionSet GetFunctions();
-    static void SetTableFunctionParamsCommon(TableFunction& fun) {
-        fun.init_global = Init;
-        fun.init_local = InitLocal;
-        fun.projection_pushdown = true;
-    }
+    static void SetTableFunctionParamsCommon(TableFunction& fun);
     static void SetGraphPathTableFunctionParams(TableFunction& fun) {
         SetTableFunctionParamsCommon(fun);
         HopBase::SetGraphPathFunctionParams(fun);

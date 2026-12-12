@@ -47,11 +47,8 @@ unique_ptr<FunctionData> ReadHop::FinishBind(ClientContext& context, TableFuncti
 
     HopBase::SetTwoHopBindData(input, *bind_data);
 
-    auto graph_info = bind_data->graph_info;
-    auto edge_info = bind_data->edge_info;
-    unique_ptr<ReadBindData> base_bind_data = std::move(bind_data);
-    ReadBase::SetBindData(graph_info, edge_info, base_bind_data, GetFunctionName(), {SRC_GID_COLUMN, DST_GID_COLUMN});
-    bind_data.reset(static_cast<ReadHopBindData*>(base_bind_data.release()));
+    ReadBase::SetBindData(bind_data->graph_info, bind_data->edge_info, *bind_data, GetFunctionName(),
+                          {SRC_GID_COLUMN, DST_GID_COLUMN});
 
     names = StringsToIdentifiers(bind_data->GetFlattenPropNames());
     const auto& fpt = bind_data->GetFlattenPropTypes();
@@ -63,28 +60,30 @@ unique_ptr<FunctionData> ReadHop::FinishBind(ClientContext& context, TableFuncti
 //-------------------------------------------------------------------
 // GetFunction
 //-------------------------------------------------------------------
+
+void ReadHop::SetTableFunctionParamsCommon(TableFunction& fun) {
+    fun.init_global = InitWrapper;
+    fun.init_local = InitLocalWrapper;
+    graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+    fun.filter_pushdown = false;
+}
+
 TableFunctionSet ReadHop::GetFunctions() {
     TableFunctionSet read_hop((Identifier(GetFunctionName())));
 
     // Graph-path overload: read_hop(path.yaml, src=..., dst=..., type=..., [vids|vid]).
     TableFunction read_hop_graph_path("", {}, Execute, BindGraphPath);
     SetGraphPathTableFunctionParams(read_hop_graph_path);
-    read_hop_graph_path.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
-    read_hop_graph_path.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     read_hop.AddFunction(read_hop_graph_path);
 
     // Edge-path overload: read_hop(edgePath=edge.yaml, [vids|vid]).
     TableFunction read_hop_edge_path("", {}, Execute, BindEdgePath);
     SetEdgePathTableFunctionParams(read_hop_edge_path);
-    read_hop_edge_path.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
-    read_hop_edge_path.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     read_hop.AddFunction(read_hop_edge_path);
 
     // Edge-path/catalog overload: read_hop(edge.yaml, [vids|vid]) or read_hop(table, catalog=..., [vids|vid]).
     TableFunction read_hop_edge_catalog("", {}, Execute, BindEdgeCatalog);
     SetEdgeCatalogTableFunctionParams(read_hop_edge_catalog);
-    read_hop_edge_catalog.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
-    read_hop_edge_catalog.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     read_hop.AddFunction(read_hop_edge_catalog);
 
     return read_hop;
@@ -105,11 +104,11 @@ unique_ptr<GlobalTableFunctionState> ReadHop::InitWrapper(ClientContext& context
 
 unique_ptr<LocalTableFunctionState> ReadHop::InitLocalWrapper(ExecutionContext& context, TableFunctionInitInput&,
                                                               GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::HopScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
+    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
 }
 
 void ReadHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.local_state->Cast<graphar_scan::HopScanLocal>().Execute(
+    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(
         context, input.global_state->Cast<graphar_scan::HopScanGlobal>(), input, output);
 }
 

@@ -65,37 +65,38 @@ unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableF
         vector<std::string>{SRC_GID_COLUMN, DST_GID_COLUMN}, input.column_ids, vector<column_t>{}, nullptr, true);
 }
 
-unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext& context, TableFunctionInitInput&,
-                                                      GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::HopScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
-}
-
-void TwoHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.local_state->Cast<graphar_scan::HopScanLocal>().Execute(
-        context, input.global_state->Cast<graphar_scan::HopScanGlobal>(), input, output);
-}
 //-------------------------------------------------------------------
 // GetFunction
 //-------------------------------------------------------------------
+unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext& context, TableFunctionInitInput&,
+                                                      GlobalTableFunctionState* global) {
+    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
+}
+
+void TwoHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
+    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(
+        context, input.global_state->Cast<graphar_scan::HopScanGlobal>(), input, output);
+}
+
+void TwoHop::SetTableFunctionParamsCommon(TableFunction& fun) {
+    fun.init_global = Init;
+    fun.init_local = InitLocal;
+    graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+}
+
 TableFunctionSet TwoHop::GetFunctions() {
     TableFunctionSet two_hop((Identifier(GetFunctionName())));
 
     TableFunction two_hop_graph_path("", {}, Execute, BindGraphPath);
     SetGraphPathTableFunctionParams(two_hop_graph_path);
-    two_hop_graph_path.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
-    two_hop_graph_path.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     two_hop.AddFunction(two_hop_graph_path);
 
     TableFunction two_hop_edge_path("", {}, Execute, BindEdgePath);
     SetEdgePathTableFunctionParams(two_hop_edge_path);
-    two_hop_edge_path.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
-    two_hop_edge_path.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     two_hop.AddFunction(two_hop_edge_path);
 
     TableFunction two_hop_edge_catalog("", {}, Execute, BindEdgeCatalog);
     SetEdgeCatalogTableFunctionParams(two_hop_edge_catalog);
-    two_hop_edge_catalog.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
-    two_hop_edge_catalog.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     two_hop.AddFunction(two_hop_edge_catalog);
 
     return two_hop;

@@ -90,11 +90,8 @@ unique_ptr<FunctionData> ReadHopFiltered::FinishBind(ClientContext& context, Tab
 
     HopBase::SetTwoHopBindData(input, *bind_data);
 
-    auto graph_info = bind_data->graph_info;
-    auto edge_info = bind_data->edge_info;
-    unique_ptr<ReadBindData> base_bind_data = std::move(bind_data);
-    ReadBase::SetBindData(graph_info, edge_info, base_bind_data, GetFunctionName(), {SRC_GID_COLUMN, DST_GID_COLUMN});
-    bind_data.reset(static_cast<ReadHopFilteredBindData*>(base_bind_data.release()));
+    ReadBase::SetBindData(bind_data->graph_info, bind_data->edge_info, *bind_data, GetFunctionName(),
+                          {SRC_GID_COLUMN, DST_GID_COLUMN});
 
     names = StringsToIdentifiers(bind_data->GetFlattenPropNames());
     const auto& fpt = bind_data->GetFlattenPropTypes();
@@ -108,19 +105,24 @@ unique_ptr<FunctionData> ReadHopFiltered::FinishBind(ClientContext& context, Tab
 //-------------------------------------------------------------------
 // GetFunction
 //-------------------------------------------------------------------
+
+void ReadHopFiltered::SetTableFunctionParamsCommon(TableFunction& fun) {
+    fun.init_global = InitWrapper;
+    fun.init_local = InitLocal;
+    graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+    fun.filter_pushdown = false;
+    fun.GetSignature().AddKeywordOnly("edge_filter", LogicalType::VARCHAR, Value());
+}
+
 TableFunctionSet ReadHopFiltered::GetFunctions() {
     TableFunctionSet read_hop_filtered((Identifier(GetFunctionName())));
 
     TableFunction read_hop_graph_path("", {}, Execute, BindGraphPath);
     SetGraphPathTableFunctionParams(read_hop_graph_path);
-    read_hop_graph_path.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
-    read_hop_graph_path.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     read_hop_filtered.AddFunction(read_hop_graph_path);
 
     TableFunction read_hop_edge_catalog("", {}, Execute, BindEdgeCatalog);
     SetEdgeCatalogTableFunctionParams(read_hop_edge_catalog);
-    read_hop_edge_catalog.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
-    read_hop_edge_catalog.get_virtual_columns = graphar_scan::ScanVirtualColumns;
     read_hop_filtered.AddFunction(read_hop_edge_catalog);
 
     return read_hop_filtered;
@@ -141,11 +143,11 @@ unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext&
 
 unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext& context, TableFunctionInitInput&,
                                                                GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::HopScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
+    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
 }
 
 void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.local_state->Cast<graphar_scan::HopScanLocal>().Execute(
+    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(
         context, input.global_state->Cast<graphar_scan::HopScanGlobal>(), input, output);
 }
 

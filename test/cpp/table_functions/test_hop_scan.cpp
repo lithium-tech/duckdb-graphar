@@ -946,7 +946,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
         // A predicate file already opened by PruneTask must be considered before unopened topology and output files.
         auto filter =
             ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(0));
-        layout.SetNativeFilters({{0, filter.get()}});
+        layout.SetNativeFilters({{0, &ExpressionFilter::GetExpressionFilter(*filter, "GraphAr scan")}});
         auto pruned = layout.PrepareTasks(context, {{0, 0, {{0, 2}}}}, 4, true);
         REQUIRE(pruned.size() == 1);
         REQUIRE(pruned.front().ranges == std::vector<RowRange>({{0, 2}}));
