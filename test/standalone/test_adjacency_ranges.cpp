@@ -12,6 +12,7 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <thread>
 
 #define CHECK(condition)                                        \
@@ -67,7 +68,72 @@ static std::vector<std::vector<int64_t>> CandidateBatches(const std::vector<RowR
     return batches;
 }
 
+static void CheckLogicalBalance(const std::vector<int64_t>& rows, size_t workers) {
+    std::vector<ChunkTask> tasks;
+    int64_t total = 0;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i]) tasks.push_back({static_cast<int64_t>(i), 0, {{0, rows[i]}}});
+        total += rows[i];
+    }
+    const auto partitions = tasks.size();
+    SplitLogicalTasks(tasks, workers, [] {});
+    if (!total) {
+        CHECK(tasks.empty());
+        return;
+    }
+    const auto threads = static_cast<int64_t>(std::min<uint64_t>(workers, total));
+    const auto target = total / threads + (total % threads != 0);
+    std::vector<int64_t> seen(rows.size(), 0), next_chunk(rows.size(), 0);
+    int64_t previous_partition = -1;
+    for (const auto& task : tasks) {
+        CHECK(task.vertex_chunk >= previous_partition);
+        CHECK(task.vertex_chunk >= 0 && static_cast<size_t>(task.vertex_chunk) < rows.size());
+        const auto i = static_cast<size_t>(task.vertex_chunk);
+        CHECK(task.edge_chunk == next_chunk[i]++);
+        CHECK(task.ranges.size() == 1);
+        CHECK(task.ranges.front().first == 0);
+        const auto count = task.ranges.front().second;
+        CHECK(count == std::min(target, rows[i] - seen[i]));
+        CHECK(count > 0);
+        seen[i] += count;
+        previous_partition = task.vertex_chunk;
+    }
+    CHECK(seen == rows);
+    CHECK(tasks.size() <= partitions + workers - 1);
+}
+
 int main() {
+    // Logical tasks have no file boundaries. A heavy partition must split even if all workers have tasks.
+    CheckLogicalBalance({6000000, 40000, 40000, 40000}, 4);
+    CheckLogicalBalance({40000, 40000, 40000, 6000000}, 4);
+    CheckLogicalBalance({6000000, 40000, 40000, 40000}, 1);
+    CheckLogicalBalance({1, 0, 0, 1}, 32);
+    CheckLogicalBalance({0, 0}, 4);
+    CheckLogicalBalance({}, 4);
+    CheckLogicalBalance({6000000}, 32);
+    CheckLogicalBalance({100, 100, 100, 100}, 4);
+    CheckLogicalBalance({std::numeric_limits<int64_t>::max() - 10, 10}, 32);
+    for (size_t workers : {1, 4}) {
+        std::vector<ChunkTask> tasks{{0, 0, {{0, std::numeric_limits<int64_t>::max()}}}, {1, 0, {{0, 1}}}};
+        bool overflow = false;
+        try {
+            SplitLogicalTasks(tasks, workers, [] {});
+        } catch (const std::overflow_error& e) {
+            overflow = true;
+            CHECK(std::string(e.what()) == "GraphAr adjacency cardinality overflow");
+        }
+        CHECK(overflow);
+        CHECK(tasks.size() == 2);
+        CHECK(tasks[0].ranges == std::vector<RowRange>({{0, std::numeric_limits<int64_t>::max()}}));
+        CHECK(tasks[1].ranges == std::vector<RowRange>({{0, 1}}));
+    }
+    std::mt19937_64 balance_random(0x4c4f474943414cULL);
+    for (int trial = 0; trial < 10000; ++trial) {
+        std::vector<int64_t> rows(1 + balance_random() % 128);
+        for (auto& count : rows) count = static_cast<int64_t>(balance_random() % 6000001);
+        CheckLogicalBalance(rows, 1 + balance_random() % 64);
+    }
+    std::cout << "10000 randomized logical partition layouts and boundary cases passed\n";
     std::mt19937_64 random(0x47524150484152ULL);
     for (int trial = 0; trial < 4000; ++trial) {
         const int64_t chunk_size = 1 + random() % 64;

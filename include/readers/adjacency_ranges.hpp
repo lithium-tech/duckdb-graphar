@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -53,6 +54,38 @@ inline void AppendRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int
 inline void AppendRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int64_t chunk_size, int64_t begin,
                         int64_t end) {
     AppendRange(tasks, vertex_chunk, chunk_size, begin, end, [] {});
+}
+
+// Balance non-empty logical partitions (one [0, rows) range each), without physical file boundaries.
+template <class Check>
+inline void SplitLogicalTasks(std::vector<ChunkTask>& tasks, size_t workers, Check check) {
+    if (tasks.empty()) return;
+    int64_t total_rows = 0;
+    int64_t largest = 0;
+    for (const auto& task : tasks) {
+        check();
+        const auto rows = task.ranges.front().second;
+        if (rows > std::numeric_limits<int64_t>::max() - total_rows)
+            throw std::overflow_error("GraphAr adjacency cardinality overflow");
+        total_rows += rows;
+        largest = std::max(largest, rows);
+    }
+    if (workers <= 1) return;
+    const auto threads = static_cast<int64_t>(std::min<uint64_t>(workers, total_rows));
+    const auto per_task = total_rows / threads + (total_rows % threads != 0);
+    if (largest <= per_task) return;
+
+    std::vector<ChunkTask> split;
+    split.reserve(tasks.size());
+    for (auto& task : tasks) {
+        check();
+        const auto rows = task.ranges.front().second;
+        if (rows <= per_task)
+            split.push_back(std::move(task));
+        else
+            AppendRange(split, task.vertex_chunk, per_task, 0, rows, check);
+    }
+    tasks = std::move(split);
 }
 
 // Trim only after windows have been coalesced. Keep their internal gaps and batch origins.

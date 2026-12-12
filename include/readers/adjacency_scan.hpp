@@ -8,6 +8,7 @@
 #include <graphar/reader_util.h>
 
 #include <limits>
+#include <stdexcept>
 
 namespace duckdb::graphar_scan {
 
@@ -111,19 +112,11 @@ public:
             offsets.reset();
         }
         const auto workers = context.db->NumberOfThreads();
-        if (metadata_only && !result.empty()) {
-            const auto parallelism = workers / result.size();
-            if (parallelism > 1) {
-                std::vector<ChunkTask> split;
-                for (const auto& task : result) {
-                    check();
-                    const auto rows = task.ranges.front().second;
-                    // Retain partition-level parallelism without creating one task per physical file.
-                    const auto threads = static_cast<int64_t>(std::min<uint64_t>(parallelism, rows));
-                    const auto per_task = rows / threads + (rows % threads != 0);
-                    AppendRange(split, task.vertex_chunk, per_task, 0, rows, check);
-                }
-                result = std::move(split);
+        if (metadata_only) {
+            try {
+                SplitLogicalTasks(result, workers, check);
+            } catch (const std::overflow_error& e) {
+                throw IOException("%s", e.what());
             }
         }
         return PrepareTasks(context, std::move(result), workers, root_phase);

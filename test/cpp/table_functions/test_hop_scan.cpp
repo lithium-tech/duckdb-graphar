@@ -321,9 +321,11 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop phase-specific physi
     using namespace duckdb;
     const int64_t second_degree = 2 * STANDARD_VECTOR_SIZE + 17;
     const int64_t edge_chunk_size = STANDARD_VECTOR_SIZE;
-    const int64_t total = second_degree + 2;
+    const int64_t root_count = 5;
+    const int64_t vertex_count = 20;
+    const int64_t total = root_count + second_degree + 3;
     std::vector<VertexData> vertices;
-    for (int64_t vid = 0; vid < 8; ++vid) {
+    for (int64_t vid = 0; vid < vertex_count; ++vid) {
         vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
     }
     std::vector<EdgeData> edges;
@@ -348,7 +350,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop phase-specific physi
     ScalarFunction probe(Identifier("hop_count_predicate"), vector<LogicalType>{}, LogicalType::BOOLEAN,
                          [evaluated, fail_in_phase_two](DataChunk& input, ExpressionState&, Vector& result) {
                              const auto previous = evaluated->fetch_add(input.size(), std::memory_order_relaxed);
-                             if (fail_in_phase_two->load(std::memory_order_relaxed) && previous >= 2)
+                             if (fail_in_phase_two->load(std::memory_order_relaxed) && previous >= root_count)
                                  throw IOException("phase-two predicate failure");
                              result.Reference(Value::BOOLEAN(true), duckdb::count_t(input.size()));
                          });
@@ -367,9 +369,14 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop phase-specific physi
         };
         add_edge(0, 4, 1);
         add_edge(0, 4, 2);
-        for (int64_t weight = 3; weight <= total; ++weight) add_edge(4, 5, weight);
+        add_edge(0, 8, 3);
+        add_edge(0, 12, 4);
+        add_edge(0, 16, 5);
+        // Four phase-two partitions, but one contains almost all candidate rows.
+        for (int64_t weight = root_count + 1; weight <= root_count + second_degree; ++weight) add_edge(4, 5, weight);
+        for (int64_t i = 0; i < 3; ++i) add_edge(8 + 4 * i, 9 + 4 * i, root_count + second_degree + 1 + i);
         EdgesSchema schema("Person", "knows", "Person", edge_chunk_size, true, {{"weight", "int64", false, false}},
-                           edges, 8);
+                           edges, vertex_count);
         const std::string name = incoming ? "hop_phase_in" : "hop_phase_out";
         const auto folder = CreateTestGraph(name, {{"Person", 4, {{"id", "int64", false, true}}, vertices}}, {schema});
         const auto path = folder + "/" + name + ".graph.yaml";
@@ -383,11 +390,14 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop phase-specific physi
         auto fs = graphar::FileSystemFromUriOrPath(graph->GetPrefix(), &fs_prefix);
         REQUIRE_FALSE(fs.has_error());
         std::vector<std::string> missing_paths;
-        for (int64_t chunk = 0; chunk < (second_degree + edge_chunk_size - 1) / edge_chunk_size; ++chunk) {
-            auto relative_path = edge->GetAdjListFilePath(1, chunk, adjacency);
-            REQUIRE_FALSE(relative_path.has_error());
-            missing_paths.push_back(relative_path.value());
-            REQUIRE(std::filesystem::remove(fs_prefix + relative_path.value()));
+        for (int64_t partition = 1; partition <= 4; ++partition) {
+            const auto rows = partition == 1 ? second_degree : 1;
+            for (int64_t chunk = 0; chunk < (rows + edge_chunk_size - 1) / edge_chunk_size; ++chunk) {
+                auto relative_path = edge->GetAdjListFilePath(partition, chunk, adjacency);
+                REQUIRE_FALSE(relative_path.has_error());
+                missing_paths.push_back(relative_path.value());
+                REQUIRE(std::filesystem::remove(fs_prefix + relative_path.value()));
+            }
         }
         const std::string args = "('" + path + "',src='Person',type='knows',dst='Person',vid=0,direction='" +
                                  (incoming ? "in" : "out") + "')";
