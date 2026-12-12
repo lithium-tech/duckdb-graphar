@@ -3,15 +3,13 @@
 #include "functions/table/read_base.hpp"
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_schema_entry.hpp"
-#include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
 
 #include <arrow/util/uri.h>
 
-#include <duckdb/function/table_function.hpp>
+#include <duckdb/catalog/entry_lookup_info.hpp>
 
 #include <graphar/filesystem.h>
-#include <graphar/graph_info.h>
 
 #include <algorithm>
 #include <filesystem>
@@ -42,73 +40,25 @@ public:
         return graph_path;
     }
 
-    std::string GetSrcName() const {
-        switch (direction_type) {
-            case DirectionType::DIRECTED:
-                return SRC_GID_COLUMN;
-            case DirectionType::REVERSED:
-                return DST_GID_COLUMN;
-            default:
-                throw NotImplementedException("Unsupported edge direction type");
-        }
+    graphar::AdjListType Adjacency() const {
+        return direction_type == DirectionType::DIRECTED ? graphar::AdjListType::ordered_by_source
+                                                         : graphar::AdjListType::ordered_by_dest;
     }
 
-    std::string GetDstName() const {
-        switch (direction_type) {
-            case DirectionType::REVERSED:
-                return SRC_GID_COLUMN;
-            case DirectionType::DIRECTED:
-                return DST_GID_COLUMN;
-            default:
-                throw NotImplementedException("Unsupported edge direction type");
-        }
+    bool SameTraversal(const HopBaseBindData& other) const {
+        return GetGraphInfo() == other.GetGraphInfo() && edge_info == other.edge_info && vids == other.vids &&
+               excluded_vids == other.excluded_vids && direction_type == other.direction_type;
     }
 
     std::shared_ptr<graphar::EdgeInfo> edge_info;
     std::vector<graphar::IdType> vids;
+    std::vector<graphar::IdType> excluded_vids;
     std::string catalog_name;
     std::string schema_name;
     std::string table_name;
     std::string graph_path;
 
     DirectionType direction_type = DirectionType::DIRECTED;
-    column_t dst_column_idx;
-
-    friend class HopBase;
-};
-
-class HopBaseGlobalTableFunctionState : public ReadBaseGlobalTableFunctionState {
-public:
-    HopBaseGlobalTableFunctionState() = default;
-    HopBaseGlobalTableFunctionState(ReadBaseGlobalTableFunctionState& gstate)
-        : ReadBaseGlobalTableFunctionState(gstate) {}
-
-    std::string vertexesToString() {
-        auto q = vertexes;
-
-        std::ostringstream ss;
-        ss << "vertexes: size=" << q.size() << " {";
-        while (!q.empty()) {
-            ss << q.front() << ",";
-            q.pop();
-        }
-        ss << "}";
-        return ss.str();
-    }
-
-public:
-    std::shared_ptr<graphar::EdgeInfo> edge_info;
-
-    std::queue<graphar::IdType> vertexes;
-    std::unordered_set<graphar::IdType> _vertexes;
-    size_t cur_idx = 0;
-    size_t next_hop_idx;
-
-    DirectionType direction_type = DirectionType::DIRECTED;
-    column_t dst_column_idx;
-    bool dst_column_found;
-
-    std::pair<size_t, size_t> special_dst = {-1, -1};
 
     friend class HopBase;
 };
@@ -165,14 +115,17 @@ public:
         bind_data.schema_name = schema.name.GetIdentifierName();
 
         auto& tables = schema.tables;
-        auto table_info = tables.GetTableInfo(context, schema, bind_data.table_name);
-        if (!table_info) {
+        auto entry = tables.GetEntry(
+            context, EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(Identifier(bind_data.table_name))));
+        if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
             throw BinderException("Table %s not found", bind_data.table_name);
         }
-        if (table_info->GetType() != GraphArTableType::Edge) {
+        const auto& type_info = entry->Cast<GraphArTableEntry>().GetReadBindData().GetTypeInfo();
+        const auto* edge_info = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&type_info);
+        if (!edge_info) {
             throw BinderException("Table %s is not an edge table", bind_data.table_name);
         }
-        bind_data.edge_info = std::get<std::shared_ptr<graphar::EdgeInfo>>(table_info->GetTypeInfo());
+        bind_data.edge_info = *edge_info;
 
         DUCKDB_GRAPHAR_LOG_DEBUG("HopBase using edge table: " + bind_data.GetFullTableName());
     }
@@ -218,7 +171,7 @@ public:
         if (!edge_info) {
             throw IOException("Edge info is null when loading from path '%s'", file_path);
         }
-        if (!edge_info->IsValidated() || !edge_info->GetAdjacentList(graphar::AdjListType::ordered_by_source)) {
+        if (!edge_info->IsValidated()) {
             throw BinderException(
                 "Could not load edge info from path '%s'. The file does not look like a valid EdgeInfo.yaml "
                 "(expected keys: src_type, edge_type, dst_type, chunk_size, src_chunk_size, dst_chunk_size, "
@@ -292,120 +245,54 @@ public:
             throw BinderException("Edges of this type are not found");
         }
     }
-    static void SetBindDataVids(TableFunctionBindInput& input, HopBaseBindData& bind_data) {
-        DUCKDB_GRAPHAR_LOG_TRACE("HopBase::SetBindDataVids");
+    static std::vector<graphar::IdType> GetVids(const vector<Value>& values) {
+        std::vector<graphar::IdType> result;
+        result.reserve(values.size());
+        for (const auto& value : values) {
+            if (value.IsNull()) throw BinderException("GraphAr VID cannot be NULL");
+            result.push_back(BigIntValue::Get(value));
+        }
+        return result;
+    }
 
-        duckdb::vector<duckdb::Value> duck_vids;
-        auto vids_entry = input.named_parameters.find("vids");
-        auto vid_entry = input.named_parameters.find("vid");
-        bool has_vids = vids_entry != input.named_parameters.end() && !vids_entry->second.IsNull();
-        bool has_vid = vid_entry != input.named_parameters.end() && !vid_entry->second.IsNull();
-        if (has_vids) {
-            duck_vids = ListValue::GetChildren(vids_entry->second);
-            if (duck_vids.empty()) {
-                throw BinderException("Expecting non empty vids");
-            }
-        } else if (has_vid) {
-            duck_vids = {vid_entry->second};
+    static void SetTwoHopBindData(TableFunctionBindInput& input, HopBaseBindData& bind_data) {
+        const auto& edge = *bind_data.edge_info;
+        if (edge.GetSrcType() != edge.GetDstType()) {
+            throw BinderException("Expecting src and dst to be the same type");
+        }
+        const auto direction =
+            IsNamedParamSet(input, "direction") ? StringValue::Get(input.named_parameters.at("direction")) : "out";
+        if (direction == "in") {
+            bind_data.direction_type = DirectionType::REVERSED;
+        } else if (direction != "out") {
+            throw BinderException("GraphAr traversal direction must be 'out' or 'in'");
+        }
+        const auto adjacency = bind_data.Adjacency();
+        const auto chunk_size = direction == "out" ? edge.GetSrcChunkSize() : edge.GetDstChunkSize();
+        if (chunk_size <= 0 || edge.GetChunkSize() <= 0) {
+            throw BinderException("Invalid GraphAr chunk size");
+        }
+        if (!edge.HasAdjacentListType(adjacency)) {
+            throw BinderException("GraphAr two-hop traversal requires " +
+                                  std::string(graphar::AdjListTypeToString(adjacency)) + " adjacency");
+        }
+        if (IsNamedParamSet(input, "vids")) {
+            bind_data.vids = GetVids(ListValue::GetChildren(input.named_parameters.at("vids")));
+        } else if (IsNamedParamSet(input, "vid")) {
+            bind_data.vids = GetVids({input.named_parameters.at("vid")});
         } else {
             throw BinderException("Expecting a named parameter vids or vid");
         }
-
-        bind_data.vids.resize(duck_vids.size());
-        for (size_t i = 0; i < duck_vids.size(); ++i) {
-            bind_data.vids[i] = IntegerValue::Get(duck_vids[i]);
+        if (IsNamedParamSet(input, "excluded_vids")) {
+            bind_data.excluded_vids = GetVids(ListValue::GetChildren(input.named_parameters.at("excluded_vids")));
         }
-
-        bind_data.vid_ranges.resize(bind_data.vids.size());
-        std::transform(bind_data.vids.begin(), bind_data.vids.end(), bind_data.vid_ranges.begin(),
-                       [](const auto& vid) { return std::make_pair(vid, vid + 1); });
     }
 
-    static void SetBindDataFilter(HopBaseBindData& bind_data) {
-        DUCKDB_GRAPHAR_LOG_TRACE("HopBase::SetBindDataDst");
-
-        bind_data.filter_column = bind_data.GetSrcName();
-    }
-
-    static void SetBindDataDstIdx(vector<Identifier>& names, HopBaseBindData& bind_data) {
-        DUCKDB_GRAPHAR_LOG_TRACE("HopBase::SetBindDataDstIdx");
-        auto dst_col = bind_data.GetDstName();
-        for (size_t i = 0; i < names.size(); ++i) {
-            if (names[i].GetIdentifierName() == dst_col) {
-                bind_data.dst_column_idx = i;
-                break;
-            }
-        }
-
-        DUCKDB_GRAPHAR_LOG_DEBUG("HopBase::SetBindDataDstIdx: dst_column_idx = " +
-                                 std::to_string(bind_data.dst_column_idx));
-    }
-
-    static void SetGlobalState(const HopBaseBindData& bind_data, HopBaseGlobalTableFunctionState& gstate) {
-        DUCKDB_GRAPHAR_LOG_TRACE("HopBase::SetGlobalState");
-
-        gstate.graph_info = bind_data.GetGraphInfo();
-        gstate.edge_info = bind_data.edge_info;
-
-        DUCKDB_GRAPHAR_LOG_DEBUG("HopBase::SetGlobalState: vids size=" + std::to_string(bind_data.vids.size()));
-        for (auto& vid : bind_data.vids) {
-            gstate._vertexes.insert(vid);
-            if (gstate.vertexes.size() != gstate._vertexes.size()) {
-                gstate.vertexes.push(vid);
-            }
-        }
-
-        gstate.next_hop_idx = gstate.vertexes.size();
-        gstate.direction_type = bind_data.direction_type;
-        DUCKDB_GRAPHAR_LOG_DEBUG("HopBase::SetGlobalState: dst_column_idx=" + std::to_string(bind_data.dst_column_idx));
-        gstate.dst_column_idx = bind_data.dst_column_idx;
-
-        idx_t column_idx;
-        if (gstate.column_ids.empty()) {
-            DUCKDB_GRAPHAR_LOG_DEBUG("HopBase::SetGlobalState: EMPTY column_ids");
-            column_idx = gstate.dst_column_idx;
-        } else {
-            auto column_it = std::find(gstate.column_ids.begin(), gstate.column_ids.end(), gstate.dst_column_idx);
-            if (column_it == gstate.column_ids.end()) {
-                throw InternalException("dst_column_idx(" + std::to_string(gstate.dst_column_idx) +
-                                        ") not found in column_ids");
-            }
-
-            column_idx = std::distance(gstate.column_ids.begin(), column_it);
-        }
-        DUCKDB_GRAPHAR_LOG_DEBUG("HopBase::SetGlobalState: column_idx=" + std::to_string(column_idx));
-
-        auto columns_pref_num = 0;
-        for (auto pg_i = 0; pg_i < gstate.prop_types.size();
-             columns_pref_num += gstate.prop_types[pg_i].size(), ++pg_i) {
-            if (columns_pref_num > gstate.dst_column_idx ||
-                gstate.dst_column_idx >= columns_pref_num + gstate.prop_types[pg_i].size()) {
-                continue;
-            }
-
-            auto projected_ind = gstate.dst_column_idx - columns_pref_num;
-            if (!bind_data.pg_for_id && pg_i > 0) {
-                projected_ind += gstate.id_columns_num;
-            }
-
-            auto global_projected_i = std::find(gstate.global_projected_inds[pg_i].begin(),
-                                                gstate.global_projected_inds[pg_i].end(), column_idx);
-            if (global_projected_i == gstate.global_projected_inds[pg_i].end()) {
-                throw InternalException("Column DST " + std::to_string(gstate.dst_column_idx) +
-                                        " not found in the global projected inds");
-            }
-            gstate.special_dst = {pg_i, global_projected_i - gstate.global_projected_inds[pg_i].begin()};
-        }
-        DUCKDB_GRAPHAR_LOG_DEBUG("HopBase::SetGlobalState: special_dst=" + std::to_string(gstate.special_dst.first) +
-                                 ',' + std::to_string(gstate.special_dst.second));
-    }
-
-    // Parameters shared by all hop overloads: the vids/vid selectors (one of
-    // them must be provided, enforced in Bind).
-    // Maybe split it
     static void SetFunctionVidsParams(TableFunction& fun) {
         fun.GetSignature().AddKeywordOnly("vids", LogicalType::LIST(LogicalType::BIGINT), Value());
         fun.GetSignature().AddKeywordOnly("vid", LogicalType::BIGINT, Value());
+        fun.GetSignature().AddKeywordOnly("excluded_vids", LogicalType::LIST(LogicalType::BIGINT), Value());
+        fun.GetSignature().AddKeywordOnly("direction", LogicalType::VARCHAR, Value("out"));
     }
 
     // Overload for the graph-path mode:

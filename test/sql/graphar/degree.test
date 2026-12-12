@@ -105,6 +105,18 @@ SELECT _graphArVertexIndex, out_degree FROM degree('{WORKING_DIRECTORY}/data/sna
 8
 8
 
+# VID and degree predicates must both apply, including filter-only columns.
+query I
+SELECT out_degree FROM degree('{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Git.graph.yaml', src='Person', type='knows', dst='Person') WHERE _graphArVertexIndex IN (5, 18710) AND in_degree > 0;
+----
+33
+
+# A bounded range must intersect the physical VID domain, not read past it.
+query I
+SELECT count(*) FROM degree('{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Git.graph.yaml', src='Person', type='knows', dst='Person') WHERE _graphArVertexIndex BETWEEN 37698 AND 999999;
+----
+2
+
 # max(out_degree).
 query I
 SELECT max(out_degree) FROM degree('{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Git.graph.yaml', src='Person', type='knows', dst='Person');

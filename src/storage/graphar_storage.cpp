@@ -2,17 +2,9 @@
 
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_transaction_manager.hpp"
-#include "utils/func.hpp"
 #include "utils/global_log_manager.hpp"
 
-#include <duckdb/catalog/catalog_entry/schema_catalog_entry.hpp>
-#include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
-#include <duckdb/main/client_data.hpp>
 #include <duckdb/parser/parsed_data/attach_info.hpp>
-#include <duckdb/parser/parsed_data/create_schema_info.hpp>
-#include <duckdb/transaction/transaction_manager.hpp>
-
-#include <duckdb.hpp>
 
 namespace duckdb {
 
@@ -32,8 +24,7 @@ static unique_ptr<Catalog> GraphArAttach(optional_ptr<StorageExtensionInfo> stor
 static unique_ptr<TransactionManager> GraphArCreateTransactionManager(optional_ptr<StorageExtensionInfo> storage_info,
                                                                       AttachedDatabase& db, Catalog& catalog) {
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArCreateTransactionManager");
-    auto& graphar_catalog = catalog.Cast<GraphArCatalog>();
-    return make_uniq<GraphArTransactionManager>(db, graphar_catalog);
+    return make_uniq<GraphArTransactionManager>(db);
 }
 
 GraphArStorageExtension::GraphArStorageExtension() {

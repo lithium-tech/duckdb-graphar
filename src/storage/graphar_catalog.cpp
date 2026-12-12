@@ -1,34 +1,26 @@
 #include "storage/graphar_catalog.hpp"
 
 #include "storage/graphar_schema_entry.hpp"
-#include "storage/graphar_table_entry.hpp"
-#include "storage/graphar_transaction.hpp"
 #include "usage_analytics/system_info.h"
+#include "usage_analytics/usage_analytics.h"
 #include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 
 #include <duckdb/catalog/catalog_search_path.hpp>
-#include <duckdb/common/exception/transaction_exception.hpp>
-#include <duckdb/common/identifier.hpp>
+#include <duckdb/common/exception/catalog_exception.hpp>
+#include <duckdb/main/client_data.hpp>
 #include <duckdb/parser/parsed_data/create_schema_info.hpp>
-#include <duckdb/parser/parsed_data/create_table_info.hpp>
+#include <duckdb/planner/logical_operator.hpp>
 #include <duckdb/storage/database_size.hpp>
-
-#include <filesystem>
-#include <iostream>
 
 namespace duckdb {
 GraphArCatalog::GraphArCatalog(AttachedDatabase& db_p, const std::string& path_,
                                std::shared_ptr<graphar::GraphInfo>& graph_info_, ClientContext& context,
                                const std::string& database_name)
-    : Catalog(db_p),
-      path(path_),
-      graph_info(graph_info_),
-      client_data(ClientData::Get(context)),
-      database_name(database_name) {
+    : Catalog(db_p), path(path_), graph_info(graph_info_) {
     DUCKDB_GRAPHAR_LOG_TRACE("GraphArCatalog::GraphArCatalog");
     CatalogSearchEntry entry(Identifier(database_name), Identifier("main"));
-    client_data.catalog_search_path->Set({entry}, CatalogSetPathType::SET_DIRECTLY);
+    ClientData::Get(context).catalog_search_path->Set({entry}, CatalogSetPathType::SET_DIRECTLY);
     usage_analytics::EnsureInitialized(context);
     auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
     const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
@@ -65,10 +57,15 @@ void GraphArCatalog::ScanSchemas(ClientContext& context, std::function<void(Sche
 optional_ptr<SchemaCatalogEntry> GraphArCatalog::LookupSchema(CatalogTransaction transaction,
                                                               const EntryLookupInfo& schema_lookup,
                                                               OnEntryNotFound if_not_found) {
-    return main_schema.get();
+    const auto& name = schema_lookup.GetEntryIdentifier();
+    if (name.empty() || name == main_schema->name) return main_schema.get();
+    if (if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
+        throw CatalogException::MissingEntry(schema_lookup, string());
+    }
+    return nullptr;
 }
 
-bool GraphArCatalog::InMemory() { return in_memory; }
+bool GraphArCatalog::InMemory() { return true; }
 
 string GraphArCatalog::GetDBPath() { return path; }
 

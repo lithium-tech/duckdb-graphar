@@ -1,152 +1,96 @@
 #include "storage/graphar_table_set.hpp"
 
-#include "functions/table/read_base.hpp"
 #include "functions/table/read_edges.hpp"
 #include "functions/table/read_vertices.hpp"
+#include "storage/graphar_catalog.hpp"
 #include "storage/graphar_schema_entry.hpp"
-#include "storage/graphar_table_information.hpp"
-#include "storage/graphar_transaction.hpp"
 #include "utils/func.hpp"
-#include "utils/global_log_manager.hpp"
 
-#include <duckdb/catalog/dependency_list.hpp>
-#include <duckdb/common/types.hpp>
-#include <duckdb/logging/logging.hpp>
-#include <duckdb/parser/constraints/list.hpp>
-#include <duckdb/parser/constraints/not_null_constraint.hpp>
-#include <duckdb/parser/constraints/unique_constraint.hpp>
-#include <duckdb/parser/expression/constant_expression.hpp>
-#include <duckdb/parser/parsed_data/create_schema_info.hpp>
+#include <duckdb/catalog/entry_lookup_info.hpp>
+#include <duckdb/common/exception/catalog_exception.hpp>
 #include <duckdb/parser/parsed_data/create_table_info.hpp>
-#include <duckdb/parser/parsed_data/drop_info.hpp>
-#include <duckdb/parser/parser.hpp>
-#include <duckdb/planner/parsed_data/bound_create_table_info.hpp>
-
-#include <filesystem>
+#include <duckdb/parser/parsed_data/create_view_info.hpp>
 
 namespace duckdb {
+namespace {
+std::string GetNameFromInfo(const std::shared_ptr<graphar::VertexInfo>& info) { return info->GetType(); }
 
-void GraphArTableSet::FillEntry(ClientContext& context, GraphArTableInformation& table) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArTableSet::FillEntry");
-    if (table.IsFilled()) {
-        return;
-    }
-    // Does nothing as for now, but can be useful in future
+std::string GetNameFromInfo(const std::shared_ptr<graphar::EdgeInfo>& info) {
+    return info->GetSrcType() + "_" + info->GetEdgeType() + "_" + info->GetDstType();
+}
+}  // namespace
+
+GraphArTableSet::GraphArTableSet(GraphArSchemaEntry& schema) : schema(schema) {}
+
+void GraphArTableSet::Scan(ClientContext&, const std::function<void(CatalogEntry&)>& callback) {
+    std::lock_guard<std::mutex> guard(entry_lock);
+    LoadEntries();
+    for (auto& entry : table_entries) callback(*entry.second);
+    for (auto& entry : view_entries) callback(*entry.second);
 }
 
-void GraphArTableSet::Scan(ClientContext& context, const std::function<void(CatalogEntry&)>& callback) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArTableSet::Scan");
-    lock_guard<mutex> l(entry_lock);
-    LoadEntries(context);
-    for (auto& entry : table_entries) {
-        auto& table_info = entry.second;
-        FillEntry(context, *table_info);
-        callback(table_info->GetEntry());
-    }
-    for (auto& entry : view_entries) {
-        callback(static_cast<CatalogEntry&>(*entry.second));
-    }
-}
-
-optional_ptr<CatalogEntry> GraphArTableSet::CreateNewEntry(ClientContext& context, Catalog& catalog,
-                                                           GraphArSchemaEntry& schema, CreateTableInfo& info) {
-    throw NotImplementedException("GraphArTableSet::CreateNewEntry not implemented for tables; use views if suitable");
-}
-
-optional_ptr<CatalogEntry> GraphArTableSet::CreateNewEntry(ClientContext& context, Catalog& catalog,
-                                                           GraphArSchemaEntry& schema, CreateViewInfo& info) {
-    auto view = make_shared_ptr<ViewCatalogEntry>(catalog, schema, info);
+optional_ptr<CatalogEntry> GraphArTableSet::CreateNewEntry(CreateViewInfo& info) {
+    std::lock_guard<std::mutex> guard(entry_lock);
+    LoadEntries();
     const auto& view_name = info.GetViewName().GetIdentifierName();
-    view_entries[view_name] = view;
-    DUCKDB_GRAPHAR_LOG_INFO("View was created with name " + view_name);
+    if (table_entries.find(view_name) != table_entries.end() || view_entries.find(view_name) != view_entries.end()) {
+        if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) return nullptr;
+        // Do not replace existing entries: this catalog does not support DROP/ALTER.
+        throw CatalogException("GraphAr catalog entry already exists: %s", view_name);
+    }
+    auto view = make_shared_ptr<ViewCatalogEntry>(schema.ParentCatalog(), schema, info);
+    view_entries.emplace(view_name, view);
     return view.get();
 }
 
 template <typename InfoVector>
-std::enable_if_t<
-    std::is_same_v<InfoVector, graphar::VertexInfoVector> || std::is_same_v<InfoVector, graphar::EdgeInfoVector>, void>
-GraphArTableSet::CreateTables(GraphArCatalog& graphar_catalog, const InfoVector& infos, GraphArTableType type) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArTableSet::CreateTables");
-
-    for (auto& info : infos) {
-        auto create_table_info = make_uniq<CreateTableInfo>();
-        create_table_info->tags["type"] = (type == GraphArTableType::Vertex) ? "vertex" : "edge";
-        auto file_name = GraphArFunctions::GetNameFromInfo(info);
-        create_table_info->SetTableName(Identifier(file_name));
-
-        auto bind_data = make_uniq<ReadBindData>();
-        auto& graphar_catalog = catalog.Cast<GraphArCatalog>();
-        if constexpr (std::is_same_v<InfoVector, graphar::VertexInfoVector>) {
-            ReadVertices::SetBindData(graphar_catalog.GetGraphInfo(), info, bind_data);
-        } else {
-            ReadEdges::SetBindData(graphar_catalog.GetGraphInfo(), info, bind_data);
+void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& infos, TableEntries& entries) {
+    for (const auto& info : infos) {
+        CreateTableInfo create_info;
+        const auto name = GetNameFromInfo(info);
+        if (entries.find(name) != entries.end()) {
+            throw CatalogException("Duplicate GraphAr table name: %s", name);
         }
-
+        create_info.SetTableName(Identifier(name));
+        auto bind_data = make_uniq<ReadBindData>();
+        if constexpr (std::is_same_v<InfoVector, graphar::VertexInfoVector>) {
+            create_info.tags["type"] = "vertex";
+            ReadVertices::SetBindData(catalog.GetGraphInfo(), info, *bind_data);
+        } else {
+            create_info.tags["type"] = "edge";
+            ReadEdges::SetBindData(catalog.GetGraphInfo(), info, *bind_data);
+        }
+        bind_data->SetTableName(catalog.GetName().GetIdentifierName() + "." + schema.name.GetIdentifierName() + "." +
+                                name);
         vector<ColumnDefinition> columns;
         for (idx_t i = 0; i < bind_data->GetFlattenPropNames().size(); ++i) {
             columns.emplace_back(Identifier(bind_data->GetFlattenPropNames()[i]),
                                  GraphArFunctions::graphArT2duckT(bind_data->GetFlattenPropTypes()[i]));
         }
-        create_table_info->columns = ColumnList(std::move(columns));
-
-        CreateSchemaInfo fake_schema_info;
-        auto schema = make_uniq<GraphArSchemaEntry>(catalog, fake_schema_info);
-        auto table_entry = make_uniq<GraphArTableEntry>(catalog, std::move(schema), *create_table_info);
-        TypeInfoPtr type_info = info;
-        auto table_info = make_shared_ptr<GraphArTableInformation>(graphar_catalog, std::move(table_entry), file_name,
-                                                                   type, type_info);
-        table_info->GetEntry().SetTableInfo(table_info);
-        table_entries[file_name] = std::move(table_info);
-        DUCKDB_GRAPHAR_LOG_INFO("Table was created with name " + file_name);
+        create_info.columns = ColumnList(std::move(columns));
+        entries.emplace(name, make_uniq<GraphArTableEntry>(catalog, schema, create_info, std::move(bind_data)));
     }
 }
 
-void GraphArTableSet::LoadEntries(ClientContext& context) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArTableSet::LoadEntries");
-    if (!table_entries.empty()) {
-        return;
-    }
-
-    auto& graphar_catalog = catalog.Cast<GraphArCatalog>();
-
-    CreateTables(graphar_catalog, graphar_catalog.GetGraphInfo()->GetVertexInfos(), GraphArTableType::Vertex);
-    CreateTables(graphar_catalog, graphar_catalog.GetGraphInfo()->GetEdgeInfos(), GraphArTableType::Edge);
-
-    DUCKDB_GRAPHAR_LOG_TRACE("Exiting GraphArTableSet::LoadEntries");
+void GraphArTableSet::LoadEntries() {
+    if (loaded) return;
+    auto& catalog = schema.ParentCatalog().Cast<GraphArCatalog>();
+    // Publish only after all tables have been successfully bound, including an empty graph.
+    TableEntries entries;
+    CreateTables(catalog, catalog.GetGraphInfo()->GetVertexInfos(), entries);
+    CreateTables(catalog, catalog.GetGraphInfo()->GetEdgeInfos(), entries);
+    table_entries = std::move(entries);
+    loaded = true;
 }
 
-optional_ptr<GraphArTableInformation> GraphArTableSet::GetTableInfo(ClientContext& context, GraphArSchemaEntry& schema,
-                                                                    const string& table_name) {
-    LoadEntries(context);
-    lock_guard<mutex> l(entry_lock);
-    {
-        auto entry = table_entries.find(table_name);
-        if (entry != table_entries.end()) {
-            DUCKDB_GRAPHAR_LOG_DEBUG("Found GraphArTableInformation");
-            return optional_ptr<GraphArTableInformation>(*entry->second);
-        }
-    }
-    return nullptr;
-}
-
-optional_ptr<CatalogEntry> GraphArTableSet::GetEntry(ClientContext& context, const EntryLookupInfo& lookup) {
-    const auto& entry_name = lookup.GetEntryName();
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArTableSet::GetEntry " + entry_name);
-    LoadEntries(context);
-    lock_guard<mutex> l(entry_lock);
-    {
-        auto entry = table_entries.find(entry_name);
-        if (entry != table_entries.end()) {
-            FillEntry(context, *entry->second);
-            return entry->second->GetEntry();
-        }
-    }
-    {
-        auto entry = view_entries.find(entry_name);
-        if (entry != view_entries.end()) {
-            return entry->second.get();
-        }
-    }
+optional_ptr<CatalogEntry> GraphArTableSet::GetEntry(ClientContext&, const EntryLookupInfo& lookup) {
+    std::lock_guard<std::mutex> guard(entry_lock);
+    LoadEntries();
+    const auto& name = lookup.GetEntryName();
+    auto table = table_entries.find(name);
+    if (table != table_entries.end()) return table->second.get();
+    auto view = view_entries.find(name);
+    if (view != view_entries.end()) return view->second.get();
     return nullptr;
 }
 

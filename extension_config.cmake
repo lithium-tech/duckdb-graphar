@@ -6,7 +6,8 @@ else()
     set(LOAD_INCLUDE_DIR "${EXTENSION_ROOT_DIR}")
 endif()
 
-# Load parquet BEFORE duckdb_graphar for cpp unittests
+# duckdb_link_extensions requires the dependency targets to exist at configuration time.
+duckdb_extension_load(core_functions)
 duckdb_extension_load(parquet)
 
 duckdb_extension_load(duckdb_graphar

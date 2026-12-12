@@ -54,7 +54,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-22.04, macos-15-intel, macos-15]
+        os: [ubuntu-22.04, macos-15]
 
     steps:
       - name: Checkout Repository
@@ -126,6 +126,12 @@ jobs:
             echo "DuckDB version looks correct (not v0.0.1)."
           fi
 
+      - name: Run standalone tests
+        timeout-minutes: 5
+        run: |
+          ./build/release/extension/duckdb_graphar/test/cpp/graphar_adjacency_ranges_test
+          ./build/release/extension/duckdb_graphar/test/cpp/graphar_hop_frontier_test
+
       - name: Install GraphAr CLI and Generate Data
         if: matrix.os == 'ubuntu-22.04'
         run: |
@@ -150,4 +156,5 @@ jobs:
       - name: Run tests
         if: matrix.os == 'ubuntu-22.04'
         run: |
-          make test
+          make test-sql-release
+          make test-unit-release

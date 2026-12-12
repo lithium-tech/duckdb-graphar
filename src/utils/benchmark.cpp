@@ -1,8 +1,6 @@
 #include "utils/benchmark.hpp"
 
-#include <chrono>
 #include <iostream>
-#include <string>
 
 namespace duckdb {
 
