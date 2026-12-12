@@ -75,29 +75,32 @@ public:
             bool opened = false;
             int64_t rows = 0;
             int64_t previous_end = 0;
-            vertices.ForEachRange([&](uint64_t begin, uint64_t end) {
-                check();
-                if (end > available) {
-                    const auto invalid = static_cast<int64_t>(base + std::max(begin, available));
-                    throw IOException("Invalid GraphAr vertex index " + std::to_string(invalid));
-                }
-                if (!opened) {
-                    offsets->OpenTable(static_cast<int64_t>(base));
-                    opened = true;
-                }
-                const auto range = offsets->GetRangeInCurrentTable(static_cast<int64_t>(begin),
-                                                                   static_cast<int64_t>(end - begin));
-                if (range.first < previous_end) throw IOException("Invalid GraphAr adjacency range order");
-                previous_end = range.second;
-                if (metadata_only) {
-                    const auto count = CheckedRangeLength(range.first, range.second);
-                    if (count > std::numeric_limits<int64_t>::max() - rows)
-                        throw IOException("GraphAr adjacency cardinality overflow");
-                    rows += count;
-                } else {
-                    AppendRange(result, static_cast<int64_t>(chunk), edge_chunk_size, range.first, range.second, check);
-                }
-            }, check);
+            vertices.ForEachRange(
+                [&](uint64_t begin, uint64_t end) {
+                    check();
+                    if (end > available) {
+                        const auto invalid = static_cast<int64_t>(base + std::max(begin, available));
+                        throw IOException("Invalid GraphAr vertex index " + std::to_string(invalid));
+                    }
+                    if (!opened) {
+                        offsets->OpenTable(static_cast<int64_t>(base));
+                        opened = true;
+                    }
+                    const auto range =
+                        offsets->GetRangeInCurrentTable(static_cast<int64_t>(begin), static_cast<int64_t>(end - begin));
+                    if (range.first < previous_end) throw IOException("Invalid GraphAr adjacency range order");
+                    previous_end = range.second;
+                    if (metadata_only) {
+                        const auto count = CheckedRangeLength(range.first, range.second);
+                        if (count > std::numeric_limits<int64_t>::max() - rows)
+                            throw IOException("GraphAr adjacency cardinality overflow");
+                        rows += count;
+                    } else {
+                        AppendRange(result, static_cast<int64_t>(chunk), edge_chunk_size, range.first, range.second,
+                                    check);
+                    }
+                },
+                check);
             // No physical coordinates are observed when all groups are inactive, even with a row predicate.
             if (rows) result.push_back({static_cast<int64_t>(chunk), 0, {{0, rows}}});
         };

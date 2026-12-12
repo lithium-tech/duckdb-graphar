@@ -23,8 +23,7 @@ TEST_CASE ("GraphArFunctions::graphArT2duckT rejects malformed list type", "[gra
     REQUIRE_THROWS_AS(GraphArFunctions::graphArT2duckT("list<list<"), NotImplementedException);
 }
 
-
-TEST_CASE("GraphAr numeric bounds preserve nullability", "[graphar_func]") {
+TEST_CASE ("GraphAr numeric bounds preserve nullability", "[graphar_func]") {
     ColumnStats column;
     column.has_min_max = true;
     column.min_val = Value::BIGINT(1);
@@ -38,7 +37,7 @@ TEST_CASE("GraphAr numeric bounds preserve nullability", "[graphar_func]") {
     REQUIRE(stats->CanHaveNoNull());
 }
 
-TEST_CASE("CSR offsets span physical Arrow arrays", "[graphar_func]") {
+TEST_CASE ("CSR offsets span physical Arrow arrays", "[graphar_func]") {
     auto make_array = [](const std::vector<int64_t>& values) {
         arrow::Int64Builder builder;
         REQUIRE(builder.AppendValues(values).ok());
@@ -46,8 +45,8 @@ TEST_CASE("CSR offsets span physical Arrow arrays", "[graphar_func]") {
         REQUIRE(builder.Finish(&array).ok());
         return array;
     };
-    auto offsets = std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{
-        make_array({-1, 0, 2})->Slice(1), make_array({}), make_array({2}), make_array({5, 5, 9})});
+    auto offsets = std::make_shared<arrow::ChunkedArray>(
+        arrow::ArrayVector{make_array({-1, 0, 2})->Slice(1), make_array({}), make_array({2}), make_array({5, 5, 9})});
     CsrOffsetChunk chunk(offsets);
     const std::vector<int64_t> expected{2, 0, 3, 0, 4};
     for (size_t start = 0; start < expected.size(); ++start) {
@@ -66,16 +65,15 @@ TEST_CASE("CSR offsets span physical Arrow arrays", "[graphar_func]") {
     REQUIRE_THROWS_AS(chunk.GetRange(-1, 1), IOException);
     REQUIRE_THROWS_AS(chunk.GetRange(0, std::numeric_limits<int64_t>::max()), IOException);
 
-    for (const auto& values : {std::vector<int64_t>{4, 3},
-                               std::vector<int64_t>{std::numeric_limits<int64_t>::min(),
-                                                    std::numeric_limits<int64_t>::max()}}) {
+    for (const auto& values : {std::vector<int64_t>{4, 3}, std::vector<int64_t>{std::numeric_limits<int64_t>::min(),
+                                                                                std::numeric_limits<int64_t>::max()}}) {
         CsrOffsetChunk invalid(std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{make_array(values)}));
         int64_t degree;
         REQUIRE_THROWS_AS(invalid.GetRange(0, 1), IOException);
         REQUIRE_THROWS_AS(invalid.ReadDegrees(0, 1, &degree), IOException);
     }
-    CsrOffsetChunk invalid_boundary(std::make_shared<arrow::ChunkedArray>(
-        arrow::ArrayVector{make_array({4}), make_array({3})}));
+    CsrOffsetChunk invalid_boundary(
+        std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{make_array({4}), make_array({3})}));
     int64_t degree;
     REQUIRE_THROWS_AS(invalid_boundary.ReadDegrees(0, 1, &degree), IOException);
 

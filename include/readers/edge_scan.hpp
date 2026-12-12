@@ -214,8 +214,8 @@ public:
                         can_split = HasMultipleIntersectingRowGroups(task.ranges, *boundaries);
                     }
                 }
-                auto parts = can_split && boundaries ? SplitTask(task, *boundaries, parallelism)
-                                                     : std::vector<ChunkTask>{};
+                auto parts =
+                    can_split && boundaries ? SplitTask(task, *boundaries, parallelism) : std::vector<ChunkTask>{};
                 if (!parts.empty()) {
                     for (auto& part : parts) {
                         result.emplace_back(std::move(part));
@@ -354,8 +354,8 @@ private:
             }
         }
         if (group.columns.empty()) return;
-        group.frontier_only = frontier_column && group.destinations.size() == 1 &&
-                              group.destinations.front() == *frontier_column;
+        group.frontier_only =
+            frontier_column && group.destinations.size() == 1 && group.destinations.front() == *frontier_column;
         // two_hop historically supported DuckDB CSV scans as well.
         group.use_duck = topology_only && file_type == graphar::FileType::CSV &&
                                  GraphArSettings::internal_reader_type(context) == "duckdb"

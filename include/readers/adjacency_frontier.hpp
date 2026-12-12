@@ -30,7 +30,8 @@ public:
     }
 
     bool Empty() const {
-        return bits.empty() ? sparse.empty() : std::none_of(bits.begin(), bits.end(), [](auto word) { return word != 0; });
+        return bits.empty() ? sparse.empty()
+                            : std::none_of(bits.begin(), bits.end(), [](auto word) { return word != 0; });
     }
 
     bool Exclude(const ChunkVertices& other) {

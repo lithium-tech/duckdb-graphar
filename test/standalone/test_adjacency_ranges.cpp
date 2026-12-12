@@ -1,20 +1,18 @@
 #include "readers/adjacency_ranges.hpp"
 #include "readers/full_scan_queue.hpp"
-
 #include "readers/vid_ranges.hpp"
 
 #include <atomic>
 #include <barrier>
 #include <chrono>
 #include <future>
-#include <thread>
-
 #include <iostream>
 #include <limits>
 #include <map>
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <thread>
 
 #define CHECK(condition)                                        \
     do {                                                        \
@@ -160,7 +158,8 @@ int main() {
                 for (auto range : part.ranges)
                     for (auto row = range.first; row < range.second; ++row) CHECK(split_rows.insert(row).second);
                 for (auto group : IntersectingRowGroups(part.ranges, groups)) CHECK(first_groups.insert(group).second);
-                for (auto group : IntersectingRowGroups(part.ranges, other_groups)) CHECK(second_groups.insert(group).second);
+                for (auto group : IntersectingRowGroups(part.ranges, other_groups))
+                    CHECK(second_groups.insert(group).second);
             }
             CHECK(split_rows == expected.at(key));
             // Remove whole physical groups; the remaining windows must not cross a rejected group.
@@ -174,7 +173,8 @@ int main() {
             const auto pruned = IntersectRanges(task.ranges, kept);
             const auto windows = IntersectRanges(covered, kept);
             std::set<int64_t> wanted, got;
-            for (auto row : expected.at(key)) if (allowed.contains(row)) wanted.insert(row);
+            for (auto row : expected.at(key))
+                if (allowed.contains(row)) wanted.insert(row);
             size_t selected_range = 0, window = 0;
             for (int64_t position = pruned.empty() ? 0 : pruned.front().first; selected_range < pruned.size();) {
                 position = std::max(position, pruned[selected_range].first);
@@ -209,7 +209,12 @@ int main() {
     ChunkTask next;
     size_t index = 0;
     size_t reads = 0;
-    while (full.Next([&](int64_t chunk) { ++reads; return counts.at(chunk); }, unsplit, next, task_id)) {
+    while (full.Next(
+        [&](int64_t chunk) {
+            ++reads;
+            return counts.at(chunk);
+        },
+        unsplit, next, task_id)) {
         CHECK(index < expected_full.size());
         const auto& expected = expected_full[index++];
         CHECK(next.vertex_chunk == expected.vertex_chunk && next.edge_chunk == expected.edge_chunk);
@@ -228,24 +233,33 @@ int main() {
     auto worker = [&] {
         ChunkTask task;
         uint64_t id;
-        while (concurrent.Next([&](int64_t) { ++calls; loaded.arrive_and_wait(); return int64_t{80}; },
-                               [](ChunkTask physical, uint64_t workers) {
-                                   return SplitOrKeep(physical, {{0, 40}, {40, 80}}, workers);
-                               }, task, id)) {
+        while (concurrent.Next(
+            [&](int64_t) {
+                ++calls;
+                loaded.arrive_and_wait();
+                return int64_t{80};
+            },
+            [](ChunkTask physical, uint64_t workers) { return SplitOrKeep(physical, {{0, 40}, {40, 80}}, workers); },
+            task, id)) {
             std::lock_guard<std::mutex> guard(result_lock);
-            CHECK(task_ids.emplace(id, std::make_pair(Key{task.vertex_chunk, task.edge_chunk}, task.ranges.front())).second);
+            CHECK(task_ids.emplace(id, std::make_pair(Key{task.vertex_chunk, task.edge_chunk}, task.ranges.front()))
+                      .second);
             for (auto range : task.ranges)
                 for (auto row = range.first; row < range.second; ++row)
                     CHECK((parallel_rows[{task.vertex_chunk, task.edge_chunk}].insert(row).second));
         }
     };
     std::thread a(worker), b(worker), c(worker), d(worker);
-    a.join(); b.join(); c.join(); d.join();
+    a.join();
+    b.join();
+    c.join();
+    d.join();
     CHECK(calls == 2 && task_ids.size() == 4 && parallel_rows.size() == 2);
     for (const auto& entry : parallel_rows) CHECK(entry.second.size() == 80);
     for (uint64_t id = 0; id < 4; ++id) {
         CHECK(task_ids.at(id).first == Key(static_cast<int64_t>(id / 2), 0));
-        CHECK(task_ids.at(id).second == RowRange(static_cast<int64_t>(id % 2 * 40), static_cast<int64_t>((id % 2 + 1) * 40)));
+        CHECK(task_ids.at(id).second ==
+              RowRange(static_cast<int64_t>(id % 2 * 40), static_cast<int64_t>((id % 2 + 1) * 40)));
     }
 
     // Force a later count or file preparation to finish while its predecessor is still loading.
@@ -257,14 +271,20 @@ int main() {
         auto released = release.get_future();
         auto load = [&](int64_t chunk) {
             if (!split) {
-                if (chunk == 0) { entered.set_value(); released.wait(); }
-                else successor.set_value();
+                if (chunk == 0) {
+                    entered.set_value();
+                    released.wait();
+                } else
+                    successor.set_value();
             }
             return split ? int64_t{200} : int64_t{80};
         };
         auto prepare = [&](ChunkTask physical, uint64_t workers) {
-            if (physical.edge_chunk == 0) { entered.set_value(); released.wait(); }
-            else successor.set_value();
+            if (physical.edge_chunk == 0) {
+                entered.set_value();
+                released.wait();
+            } else
+                successor.set_value();
             return SplitOrKeep(physical, {{0, 50}, {50, 100}}, workers);
         };
         auto next_task = [&] {
@@ -288,14 +308,16 @@ int main() {
         ChunkTask task;
         uint64_t id;
         while (ordered.Next(load, prepare, task, id)) ordered_tasks.emplace_back(id, std::move(task));
-        std::sort(ordered_tasks.begin(), ordered_tasks.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::sort(ordered_tasks.begin(), ordered_tasks.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
         CHECK(ordered_tasks.size() == (split ? 4 : 2));
         for (size_t i = 0; i < ordered_tasks.size(); ++i) {
             CHECK(ordered_tasks[i].first == i);
             const auto& part = ordered_tasks[i].second;
             if (split) {
                 CHECK(part.vertex_chunk == 0 && part.edge_chunk == static_cast<int64_t>(i / 2));
-                CHECK(part.ranges == std::vector<RowRange>({{static_cast<int64_t>(i % 2 * 50), static_cast<int64_t>((i % 2 + 1) * 50)}}));
+                CHECK(part.ranges == std::vector<RowRange>(
+                                         {{static_cast<int64_t>(i % 2 * 50), static_cast<int64_t>((i % 2 + 1) * 50)}}));
             } else {
                 CHECK(part.vertex_chunk == static_cast<int64_t>(i) && part.edge_chunk == 0);
             }
@@ -342,8 +364,7 @@ int main() {
     CHECK(IntersectingRowGroups({{0, 10}}, {}).empty());
     std::vector<RowRange> many_groups;
     for (int64_t i = 0; i < 65536; ++i) many_groups.emplace_back(i * 16, (i + 1) * 16);
-    CHECK(IntersectingRowGroups({{65534 * 16, 65536 * 16}}, many_groups, 65535 * 16) ==
-          std::vector<size_t>({65535}));
+    CHECK(IntersectingRowGroups({{65534 * 16, 65536 * 16}}, many_groups, 65535 * 16) == std::vector<size_t>({65535}));
     CHECK(IntersectingRowGroups({{65536 * 16, 65536 * 16 + 1}}, many_groups).empty());
     CHECK(!HasMultipleIntersectingRowGroups({{65535 * 16, 65536 * 16}}, many_groups));
     CHECK(HasMultipleIntersectingRowGroups({{65534 * 16, 65536 * 16}}, many_groups));

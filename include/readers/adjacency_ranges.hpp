@@ -102,8 +102,9 @@ inline void VisitIntersectingRowGroups(const std::vector<RowRange>& ranges, cons
     const auto first_row = std::max(ranges[r].first, start);
     size_t g = 0;
     if (groups.front().second <= first_row) {
-        const auto first_group = std::upper_bound(groups.begin(), groups.end(), first_row,
-                                                 [](int64_t row, const RowRange& group) { return row < group.second; });
+        const auto first_group =
+            std::upper_bound(groups.begin(), groups.end(), first_row,
+                             [](int64_t row, const RowRange& group) { return row < group.second; });
         g = first_group - groups.begin();
     }
     for (; g < groups.size() && r < ranges.size(); ++g) {
@@ -124,8 +125,7 @@ inline std::vector<size_t> IntersectingRowGroups(const std::vector<RowRange>& ra
     return selected;
 }
 
-inline bool HasMultipleIntersectingRowGroups(const std::vector<RowRange>& ranges,
-                                              const std::vector<RowRange>& groups) {
+inline bool HasMultipleIntersectingRowGroups(const std::vector<RowRange>& ranges, const std::vector<RowRange>& groups) {
     if (groups.size() <= 1) return false;
     size_t count = 0;
     VisitIntersectingRowGroups(ranges, groups, 0, [&](size_t) { return ++count < 2; });

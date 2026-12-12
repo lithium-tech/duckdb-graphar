@@ -21,13 +21,15 @@ static std::vector<int64_t> Enumerate(const ChunkFrontier& frontier, uint64_t wi
     frontier.ForEachChunk([&](uint64_t chunk, const ChunkVertices& vertices) {
         uint64_t previous_end = 0;
         bool first = true;
-        vertices.ForEachRange([&](uint64_t begin, uint64_t end) {
-            CHECK(begin < end && end <= width);
-            CHECK(first || previous_end < begin);
-            first = false;
-            previous_end = end;
-            for (auto v = begin; v < end; ++v) result.push_back(static_cast<int64_t>(chunk * width + v));
-        }, [] {});
+        vertices.ForEachRange(
+            [&](uint64_t begin, uint64_t end) {
+                CHECK(begin < end && end <= width);
+                CHECK(first || previous_end < begin);
+                first = false;
+                previous_end = end;
+                for (auto v = begin; v < end; ++v) result.push_back(static_cast<int64_t>(chunk * width + v));
+            },
+            [] {});
         CHECK(!first);
     });
     CHECK(frontier.Empty() == result.empty());
@@ -111,11 +113,13 @@ int main() {
         auto expand = [&](ChunkFrontier& f, bool first) {
             std::vector<ChunkTask> tasks;
             auto plan_chunk = [&](uint64_t chunk, const ChunkVertices& vids) {
-                vids.ForEachRange([&](uint64_t begin, uint64_t end) {
-                    const auto base = chunk * vertex_size;
-                    AppendRange(tasks, chunk, edge_size, offsets.at(base + begin).first,
-                                offsets.at(base + end - 1).second);
-                }, [] {});
+                vids.ForEachRange(
+                    [&](uint64_t begin, uint64_t end) {
+                        const auto base = chunk * vertex_size;
+                        AppendRange(tasks, chunk, edge_size, offsets.at(base + begin).first,
+                                    offsets.at(base + end - 1).second);
+                    },
+                    [] {});
             };
             if (first)
                 f.ForEachChunk(plan_chunk);
@@ -207,10 +211,12 @@ int main() {
     size_t runs = 0;
     full.ForEachChunk([&](uint64_t chunk, const ChunkVertices& vertices) {
         CHECK(chunk == 0);
-        vertices.ForEachRange([&](uint64_t begin, uint64_t end) {
-            CHECK(begin == 0 && end == 193);
-            ++runs;
-        }, [] {});
+        vertices.ForEachRange(
+            [&](uint64_t begin, uint64_t end) {
+                CHECK(begin == 0 && end == 193);
+                ++runs;
+            },
+            [] {});
     });
     CHECK(runs == 1);
     ChunkFrontier high(64);
@@ -219,9 +225,11 @@ int main() {
     CHECK(Enumerate(high, 64) == high_expected);
     std::vector<int64_t> consumed;
     high.ConsumeChunks([&](uint64_t chunk, const ChunkVertices& vertices) {
-        vertices.ForEachRange([&](uint64_t begin, uint64_t end) {
-            for (auto v = begin; v < end; ++v) consumed.push_back(static_cast<int64_t>(chunk * 64 + v));
-        }, [] {});
+        vertices.ForEachRange(
+            [&](uint64_t begin, uint64_t end) {
+                for (auto v = begin; v < end; ++v) consumed.push_back(static_cast<int64_t>(chunk * 64 + v));
+            },
+            [] {});
     });
     CHECK(consumed == high_expected && high.Empty());
     std::cout << "1000 frontier layouts, 2000 directed/reversed and masked two-hop graphs, "

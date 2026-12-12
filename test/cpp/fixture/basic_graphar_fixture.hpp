@@ -4,11 +4,10 @@
 
 #include <arrow/api.h>
 
-#include <catch2/catch_test_macros.hpp>
-
 #include <graphar/api/high_level_writer.h>
 
 #include <atomic>
+#include <catch2/catch_test_macros.hpp>
 #include <concepts>
 #include <filesystem>
 #include <fstream>
@@ -422,8 +421,8 @@ protected:
                     ++row;
                 }
                 // Dump() writes one partition; even zero-degree vertices need offsets.
-                const auto vertex_chunk_size = by_source ? edges_infos[ind_e]->GetSrcChunkSize()
-                                                        : edges_infos[ind_e]->GetDstChunkSize();
+                const auto vertex_chunk_size =
+                    by_source ? edges_infos[ind_e]->GetSrcChunkSize() : edges_infos[ind_e]->GetDstChunkSize();
                 const auto chunk_count = num_vertices / vertex_chunk_size + (num_vertices % vertex_chunk_size != 0);
                 for (int chunk = 0; chunk < chunk_count; ++chunk) {
                     auto dump_st = e_builder->Dump(chunk, prop_table);
