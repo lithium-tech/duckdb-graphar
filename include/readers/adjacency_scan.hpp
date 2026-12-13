@@ -176,7 +176,7 @@ private:
                     logical_counts[task_id] = {task.vertex_chunk, rows};
                     transition = barrier.Complete();
                 }
-                if (transition) PublishNextPhase(guard);
+                if (transition) PublishNextPhase(context, guard);
                 continue;
             }
             // Every outstanding root is either available above or executing a source callback now.
@@ -202,7 +202,7 @@ private:
         if (done) {
             frontier.Merge(std::move(scan.neighbors));
             idle_roots.push_back(std::move(reader));
-            if (barrier.Complete()) PublishNextPhase(guard);
+            if (barrier.Complete()) PublishNextPhase(context, guard);
         } else {
             ready_roots.push_back(std::move(reader));
             // Wake before returning output: a downstream LIMIT may never call this worker again.
@@ -295,7 +295,7 @@ private:
             [&](ChunkTask physical, uint64_t parallelism) {
                 return PrepareTask(context, std::move(physical), parallelism, root_phase);
             },
-            task, task_id);
+            task, task_id, [&] { context.BlockingInterruptCheck(); });
     }
 
     // Metadata-only scans need exact global cardinality before balancing. Use the same workers and
@@ -323,7 +323,7 @@ private:
                                  [&](ChunkTask physical, uint64_t parallelism) {
                                      return PrepareTask(context, std::move(physical), parallelism);
                                  },
-                                 task, task_id);
+                                 task, task_id, [&] { context.BlockingInterruptCheck(); });
     }
 
     bool NextLogical(ClientContext& context, ScanTask& task, idx_t& task_id) {
@@ -336,19 +336,20 @@ private:
                                  [&](ChunkTask physical, uint64_t parallelism) {
                                      return PrepareTask(context, std::move(physical), parallelism);
                                  },
-                                 task, task_id);
+                                 task, task_id, [&] { context.BlockingInterruptCheck(); });
     }
 
-    void PublishNextPhase(PhaseLock& guard) {
+    void PublishNextPhase(ClientContext& context, PhaseLock& guard) {
         // No producer or task of the previous phase remains in flight.
         const bool roots_phase = phase.load(std::memory_order_relaxed) == Phase::ROOTS;
         guard.unlock();
+        context.BlockingInterruptCheck();
         queue.reset();
         auto next_phase = Phase::SECOND;
         if (roots_phase) {
             idle_roots.clear();
             root_reader.reset();
-            frontier.Exclude(roots);
+            frontier.Exclude(roots, [&] { context.InterruptCheck(); });
             roots = ChunkFrontier(vertex_chunk_size);
             if (!frontier.Empty()) {
                 if (metadata_only) {
@@ -364,6 +365,7 @@ private:
         }
         guard.lock();
         CheckFailure();
+        context.BlockingInterruptCheck();
         barrier = RootPhaseBarrier{};
         phase.store(next_phase, std::memory_order_release);
         Wake(guard);

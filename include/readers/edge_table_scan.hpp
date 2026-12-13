@@ -94,14 +94,14 @@ public:
             acquired = queue->Next([&](int64_t) { return selection->Reserve(); },
                                    [&](auto selected) { return ReadPartition(context, local, selected); },
                                    [&](TablePartition& part) { return NextFile(context, local, part); }, prepare, task,
-                                   task_id);
+                                   task_id, [&] { context.BlockingInterruptCheck(); });
         } else {
             acquired = queue->Next(
                 [&](int64_t chunk) {
                     context.InterruptCheck();
                     return counts->EdgeCount(adjacency, chunk);
                 },
-                prepare, task, task_id);
+                prepare, task, task_id, [&] { context.BlockingInterruptCheck(); });
         }
         return acquired;
     }
@@ -228,11 +228,11 @@ public:
             acquired = queue->Next([&](int64_t) { return selection->Reserve(); },
                                    [&](auto selected) { return TablePartition(selected, vertex_chunk_size); },
                                    [&](TablePartition& part) { return NextFile(context, local, part); }, prepare, task,
-                                   task_id);
+                                   task_id, [&] { context.BlockingInterruptCheck(); });
         } else {
             acquired = queue->Next(
                 [&](int64_t chunk) { return std::min(vertex_count - chunk * vertex_chunk_size, vertex_chunk_size); },
-                prepare, task, task_id);
+                prepare, task, task_id, [&] { context.BlockingInterruptCheck(); });
         }
         return acquired;
     }

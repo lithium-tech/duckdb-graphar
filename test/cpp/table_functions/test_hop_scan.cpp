@@ -2,6 +2,7 @@
 #include "functions/table/read_hop_filtered.hpp"
 #include "readers/edge_table_scan.hpp"
 #include "readers/native_parquet_scan.hpp"
+#include "readers/partition_scan_queue.hpp"
 
 #include <duckdb/common/vector_size.hpp>
 #include <duckdb/main/extension_helper.hpp>
@@ -17,7 +18,10 @@
 #include <atomic>
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <exception>
 #include <filesystem>
+#include <future>
 
 TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserves edge multisets",
                           "[two_hop][read_hop_filtered]", FILE_TYPES_FOR_TEST) {
@@ -668,6 +672,88 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
         REQUIRE_FALSE(recovered->HasError());
         REQUIRE(recovered->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == 2 * n + 1);
     }
+}
+
+// Exercise a real active ClientContext, not a mock timeout flag. The test-only producer holds
+// an I/O reservation until the waiting caller finishes, with a watchdog to clean up on failure.
+TEST_CASE ("GraphAr partition queue observes a DuckDB query deadline", "[graphar][cancellation]") {
+    using namespace duckdb;
+    using namespace duckdb::graphar_scan;
+    DuckDB db(nullptr);
+    Connection conn(db);
+    auto entered_wait = std::make_shared<std::atomic<bool>>(false);
+    auto returned_before_release = std::make_shared<std::atomic<bool>>(false);
+    auto run_probe = [entered_wait, returned_before_release](DataChunk&, ExpressionState& state, Vector&) {
+        auto& context = state.GetContext();
+        PartitionScanQueue<ChunkTask> queue(1, 100, 2, false);
+        std::promise<void> entered, release;
+        auto started = entered.get_future();
+        auto released = release.get_future();
+        const auto prepare = [](ChunkTask task, uint64_t) { return std::vector<ChunkTask>{std::move(task)}; };
+        const auto check = [&] { context.BlockingInterruptCheck(); };
+        auto producer = std::async(std::launch::async, [&]() -> std::exception_ptr {
+            ChunkTask task;
+            uint64_t id;
+            try {
+                queue.Next(
+                    [&](int64_t) {
+                        entered.set_value();
+                        if (released.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+                            throw InternalException("GraphAr deadline probe producer watchdog");
+                        }
+                        return int64_t{10};
+                    },
+                    prepare, task, id, check);
+            } catch (...) {
+                return std::current_exception();
+            }
+            return nullptr;
+        });
+        if (started.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            release.set_value();
+            producer.get();
+            throw InternalException("GraphAr deadline probe did not start its producer");
+        }
+        auto waiter = std::async(std::launch::async, [&]() -> std::exception_ptr {
+            ChunkTask task;
+            uint64_t id;
+            try {
+                queue.Next(
+                    [](int64_t) -> int64_t { throw InternalException("Unexpected GraphAr deadline probe mapping"); },
+                    prepare, task, id,
+                    [&] {
+                        check();
+                        entered_wait->store(true);
+                    });
+            } catch (...) {
+                return std::current_exception();
+            }
+            return nullptr;
+        });
+        returned_before_release->store(waiter.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        release.set_value();
+        auto failure = waiter.get();
+        if (!producer.get() || !failure) {
+            throw InternalException("GraphAr deadline probe did not propagate failure");
+        }
+        std::rethrow_exception(failure);
+    };
+    ScalarFunction probe(Identifier("graphar_queue_deadline_probe"), vector<LogicalType>{LogicalType::BIGINT},
+                         LogicalType::BOOLEAN, std::move(run_probe));
+    probe.SetStability(FunctionStability::VOLATILE);
+    CreateScalarFunctionInfo info(std::move(probe));
+    conn.context->RegisterFunction(info);
+    conn.Query("SET threads=1")->ThrowIfError();
+    conn.Query("SET max_execution_time=1000")->ThrowIfError();
+    auto result = conn.Query("SELECT graphar_queue_deadline_probe(1::BIGINT)");
+    REQUIRE(result->HasError());
+    REQUIRE(result->GetError().find("Query exceeded maximum execution time") != std::string::npos);
+    REQUIRE(entered_wait->load());
+    REQUIRE(returned_before_release->load());
+    conn.Query("RESET max_execution_time")->ThrowIfError();
+    result = conn.Query("SELECT 42::BIGINT");
+    REQUIRE_FALSE(result->HasError());
+    REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 42);
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Two-hop binding rejects different endpoint types",

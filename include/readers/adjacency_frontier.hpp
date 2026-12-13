@@ -251,12 +251,15 @@ public:
         other.chunks.clear();
     }
 
-    void Exclude(const ChunkFrontier& other) {
+    template <class Check>
+    void Exclude(const ChunkFrontier& other, Check check) {
+        check();
         if (this == &other) {
             chunks.clear();
             return;
         }
         for (const auto& [chunk, vertices] : other.chunks) {
+            check();
             const auto it = chunks.find(chunk);
             if (it != chunks.end() && !it->second.Exclude(vertices)) chunks.erase(it);
         }

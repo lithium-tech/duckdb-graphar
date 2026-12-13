@@ -6,6 +6,7 @@
 #include <random>
 #include <set>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 
 #define CHECK(condition)                                        \
@@ -85,7 +86,40 @@ static void CheckPhaseBarrier() {
     std::cout << "10000 randomized root/count phase barrier interleavings passed\n";
 }
 
+static void CheckFrontierCancellation() {
+    constexpr int64_t width = 4097;
+    ChunkFrontier roots(width), frontier(width);
+    std::vector<int64_t> expected_roots, expected_frontier;
+    {
+        ChunkFrontier::Inserter insert_roots(roots), insert_frontier(frontier);
+        for (int64_t chunk = 0; chunk < 8; ++chunk) {
+            const auto base = chunk * width;
+            insert_roots.Insert(base + 1);
+            insert_frontier.Insert(base + 1);
+            insert_frontier.Insert(base + 2);
+            expected_roots.push_back(base + 1);
+            // Cancel before the third chunk is changed; its root and all later roots must remain.
+            if (chunk >= 2) expected_frontier.push_back(base + 1);
+            expected_frontier.push_back(base + 2);
+        }
+    }
+    size_t checks = 0;
+    bool interrupted = false;
+    try {
+        frontier.Exclude(roots, [&] {
+            if (++checks == 4) throw std::runtime_error("cancelled");
+        });
+    } catch (const std::runtime_error& e) {
+        interrupted = std::string(e.what()) == "cancelled";
+    }
+    CHECK(interrupted && checks == 4);
+    CHECK(Enumerate(roots, width) == expected_roots);
+    CHECK(Enumerate(frontier, width) == expected_frontier);
+    std::cout << "frontier cancellation preserves exact partially processed VID sets passed\n";
+}
+
 int main() {
+    CheckFrontierCancellation();
     CheckPhaseBarrier();
     std::mt19937_64 rng(0x484f505343414eULL);
     for (int trial = 0; trial < 1000; ++trial) {
@@ -112,7 +146,7 @@ int main() {
                 expected.erase(v);
             }
         }
-        a.Exclude(excluded);
+        a.Exclude(excluded, [] {});
         auto actual = Enumerate(a, width);
         CHECK(actual == std::vector<int64_t>(expected.begin(), expected.end()));
         ChunkFrontier::Membership membership(a);
@@ -222,7 +256,7 @@ int main() {
             }
         };
         expand(roots, true);
-        next.Exclude(roots);
+        next.Exclude(roots, [] {});
         expand(next, false);
         auto expanded = root_set;
         for (const auto& e : all)
@@ -253,7 +287,7 @@ int main() {
             a.insert(width + 5);
             b.insert(width + 5);
             auto difference = left;
-            difference.Exclude(right);
+            difference.Exclude(right, [] {});
             auto expected = a;
             for (auto v : b) expected.erase(v);
             CHECK(Enumerate(difference, width) == std::vector<int64_t>(expected.begin(), expected.end()));
@@ -266,7 +300,7 @@ int main() {
                 ChunkFrontier::Inserter insert(same);
                 for (auto v : a) insert.Insert(v);
             }
-            left.Exclude(same);
+            left.Exclude(same, [] {});
             CHECK(left.Empty());
             CHECK(Enumerate(left, width).empty());
         }
@@ -279,7 +313,7 @@ int main() {
             for (int64_t v = 0; v < (dense ? 200 : 3); ++v) insert.Insert(v);
             insert.Insert(4100);
         }
-        self.Exclude(self);
+        self.Exclude(self, [] {});
         CHECK(self.Empty());
         CHECK(Enumerate(self, 4097).empty());
         ChunkFrontier::Inserter(self).Insert(7);

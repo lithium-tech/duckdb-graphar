@@ -2,6 +2,7 @@
 
 #include "readers/adjacency_ranges.hpp"
 
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -22,21 +23,24 @@ public:
           workers(workers),
           split_file(split_file && partitions > 0 && workers / partitions > 1) {}
 
-    template <class Count, class Prepare>
-    bool Next(Count count, Prepare prepare, Task& task, uint64_t& task_id) {
+    template <class Count, class Prepare, class Check>
+    bool Next(Count count, Prepare prepare, Task& task, uint64_t& task_id, Check check) {
         return Next<true>([](int64_t chunk) { return chunk; },
                           [&](int64_t chunk) { return Partition(chunk, chunk_size, count(chunk)); },
-                          [](Partition& part) { return part.Files().NextFile(); }, prepare, task, task_id);
+                          [](Partition& part) { return part.Files().NextFile(); }, prepare, task, task_id, check);
     }
 
     // Reserve only advances an in-memory cursor. Read and Advance may perform I/O outside the lock.
     // InlineAdvance is reserved for full/logical partitions whose NextFile performs no I/O.
-    template <bool InlineAdvance = false, class Reserve, class Read, class Advance, class Prepare>
-    bool Next(Reserve reserve, Read read, Advance advance, Prepare prepare, Task& task, uint64_t& task_id) {
+    // Every caller supplies a check that throws on cancellation. It must not re-enter this queue.
+    template <bool InlineAdvance = false, class Reserve, class Read, class Advance, class Prepare, class Check>
+    bool Next(Reserve reserve, Read read, Advance advance, Prepare prepare, Task& task, uint64_t& task_id,
+              Check check) {
         std::unique_lock<std::mutex> guard(lock);
         try {
             while (true) {
                 if (failure) std::rethrow_exception(failure);
+                check();
                 if (!files.empty() && files.front().tasks) {
                     auto& file = files.front();
                     if (file.next == file.tasks->size()) {
@@ -63,7 +67,7 @@ public:
                         } else {
                             head.loading = true;
                             Load(
-                                guard, [&] { return advance(partition); },
+                                guard, check, [&] { return advance(partition); },
                                 [&](auto next) {
                                     head.ready = std::move(next);
                                     head.loading = false;
@@ -89,7 +93,7 @@ public:
                         file.tasks->emplace_back(std::move(physical));
                     } else {
                         Load(
-                            guard, [&] { return prepare(std::move(physical), parallelism); },
+                            guard, check, [&] { return prepare(std::move(physical), parallelism); },
                             [&](auto prepared) { file.tasks.emplace(std::move(prepared)); });
                     }
                     continue;
@@ -99,7 +103,7 @@ public:
                     auto& entry = pending.emplace_back();
                     if constexpr (InlineAdvance) {
                         Load(
-                            guard, [&] { return read(std::move(selected)); },
+                            guard, check, [&] { return read(std::move(selected)); },
                             [&](auto mapped) {
                                 entry.partition.emplace(std::move(mapped));
                                 entry.loading = false;
@@ -107,7 +111,7 @@ public:
                     } else {
                         // Prepare the first file of different partitions concurrently.
                         Load(
-                            guard,
+                            guard, check,
                             [&] {
                                 auto mapped = read(std::move(selected));
                                 auto first = advance(mapped);
@@ -122,7 +126,9 @@ public:
                     continue;
                 }
                 if (pending.empty() && files.empty() && next_partition == partitions) return false;
-                changed.wait(guard);
+                // DuckDB interruption does not notify this condition variable.
+                // Publication still wakes workers immediately; polling is only for cancellation.
+                changed.wait_for(guard, std::chrono::milliseconds(50));
             }
         } catch (...) {
             if (!guard.owns_lock()) guard.lock();
@@ -134,11 +140,13 @@ public:
     }
 
 private:
-    template <class Read, class Publish>
-    void Load(std::unique_lock<std::mutex>& guard, Read read, Publish publish) {
+    template <class Check, class Read, class Publish>
+    void Load(std::unique_lock<std::mutex>& guard, Check& check, Read read, Publish publish) {
         guard.unlock();
         auto result = read();
         guard.lock();
+        if (failure) std::rethrow_exception(failure);
+        check();
         publish(std::move(result));
         changed.notify_all();
     }

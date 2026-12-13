@@ -294,7 +294,7 @@ static void CheckSelectiveQueue() {
     auto run = [&] {
         ChunkTask task;
         uint64_t id;
-        while (queue.Next(reserve, read, advance, prepare, task, id)) {
+        while (queue.Next(reserve, read, advance, prepare, task, id, [] {})) {
             std::lock_guard<std::mutex> guard(result_lock);
             CHECK(actual.emplace(id, std::move(task)).second);
         }
@@ -325,14 +325,14 @@ static void CheckSelectiveQueue() {
             CHECK(chunk == 0);
             return int64_t{6000000};
         },
-        prepare, task, id));
+        prepare, task, id, [] {}));
     CHECK(mapped == 1 && id == 0 && task.edge_chunk == 0);
     CHECK(lazy.Next(
         [&](int64_t) {
             ++mapped;
             return int64_t{0};
         },
-        prepare, task, id));
+        prepare, task, id, [] {}));
     CHECK(mapped == 1 && id == 1 && task.edge_chunk == 1);
 
     // Mapping failures must be published to a worker waiting on an earlier partition.
@@ -354,7 +354,7 @@ static void CheckSelectiveQueue() {
         ChunkTask next;
         uint64_t next_id;
         try {
-            failing.Next(load, prepare, next, next_id);
+            failing.Next(load, prepare, next, next_id, [] {});
         } catch (const std::runtime_error& e) {
             return std::string(e.what()) == "mapping failed";
         }
@@ -399,13 +399,13 @@ static void CheckSelectiveQueue() {
             return false;
         });
     };
-    CHECK(resume.Next(reserve_resume, read_resume, advance_resume, prepare, task, id));
+    CHECK(resume.Next(reserve_resume, read_resume, advance_resume, prepare, task, id, [] {}));
     CHECK(id == 0 && task.vertex_chunk == 0);
     auto resume_fail = [&] {
         ChunkTask next;
         uint64_t next_id;
         try {
-            resume.Next(reserve_resume, read_resume, advance_resume, prepare, next, next_id);
+            resume.Next(reserve_resume, read_resume, advance_resume, prepare, next, next_id, [] {});
         } catch (const std::runtime_error& e) {
             return std::string(e.what()) == "resume failed";
         }
@@ -433,7 +433,7 @@ static void CheckSelectiveQueue() {
         });
     };
     for (uint64_t i = 0; i < 1000; ++i) {
-        CHECK(known.Next(reserve_resume, read_resume, advance_known, prepare, task, id));
+        CHECK(known.Next(reserve_resume, read_resume, advance_known, prepare, task, id, [] {}));
         CHECK(id == i && task.edge_chunk == static_cast<int64_t>(i));
     }
     CHECK(advances == 1);
@@ -443,15 +443,104 @@ static void CheckSelectiveQueue() {
         if (physical.edge_chunk == 0) return std::vector<ChunkTask>{};
         return SplitOrKeep(std::move(physical), {{0, 50}, {50, 100}}, workers);
     };
-    CHECK(pruned.Next([](int64_t) { return int64_t{200}; }, split_pruned, task, id));
+    CHECK(pruned.Next([](int64_t) { return int64_t{200}; }, split_pruned, task, id, [] {}));
     CHECK(id == 0 && task.edge_chunk == 1 && task.ranges == std::vector<RowRange>({{0, 50}}));
-    CHECK(pruned.Next([](int64_t) { return int64_t{200}; }, split_pruned, task, id));
+    CHECK(pruned.Next([](int64_t) { return int64_t{200}; }, split_pruned, task, id, [] {}));
     CHECK(id == 1 && task.edge_chunk == 1 && task.ranges == std::vector<RowRange>({{50, 100}}));
-    CHECK(!pruned.Next([](int64_t) { return int64_t{200}; }, split_pruned, task, id));
+    CHECK(!pruned.Next([](int64_t) { return int64_t{200}; }, split_pruned, task, id, [] {}));
     std::cout << "selective queue order, early stop, pruning and concurrent initial/resume failures passed\n";
 }
 
+// InlineAdvance publishes a returned partition by moving it into the pending entry.
+// A prvalue returned by Read is constructed directly, so the move counts publication.
+struct CancellationPartition {
+    CancellationPartition(int64_t chunk, size_t& publications) : files(chunk, 100, 10), publications(publications) {}
+    CancellationPartition(CancellationPartition&& other) noexcept
+        : files(std::move(other.files)), publications(other.publications) {
+        ++publications;
+    }
+    PhysicalPartition& Files() { return files; }
+    PhysicalPartition files;
+    size_t& publications;
+};
+
+static void CheckQueueCancellation() {
+    const auto reserve = [](int64_t chunk) { return chunk; };
+    const auto advance = [](CancellationPartition& part) { return part.Files().NextFile(); };
+    const auto prepare = [](ChunkTask task, uint64_t) { return std::vector<ChunkTask>{std::move(task)}; };
+    for (bool waiting_worker : {false, true}) {
+        size_t publications = 0;
+        PartitionScanQueue<ChunkTask, CancellationPartition> queue(1, 100, 2, false);
+        std::atomic<bool> cancelled{false};
+        std::promise<void> loading, waiting, release;
+        auto producer_started = loading.get_future();
+        auto waiter_started = waiting.get_future();
+        auto released = release.get_future();
+        const auto check = [&] {
+            if (cancelled.load()) throw std::runtime_error("cancelled");
+        };
+        auto next = [&](auto read, auto interrupt_check) {
+            ChunkTask task;
+            uint64_t id;
+            try {
+                queue.Next<true>(reserve, read, advance, prepare, task, id, interrupt_check);
+            } catch (const std::runtime_error& e) {
+                return std::string(e.what()) == "cancelled";
+            }
+            return false;
+        };
+        auto producer = std::async(std::launch::async, [&] {
+            return next(
+                [&](int64_t chunk) {
+                    loading.set_value();
+                    released.wait();
+                    return CancellationPartition(chunk, publications);
+                },
+                check);
+        });
+        const bool loading_started = producer_started.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+        bool waiting_started = false, cancelled_before_release = false;
+        std::future<bool> waiter;
+        auto unexpected_read = [&](int64_t) -> CancellationPartition {
+            throw std::runtime_error("unexpected mapping");
+        };
+        if (waiting_worker && loading_started) {
+            waiter = std::async(std::launch::async, [&] {
+                bool announced = false;
+                return next(unexpected_read, [&] {
+                    check();
+                    // The initial check has succeeded under the queue lock. The only possible next step is waiting.
+                    if (!announced) {
+                        announced = true;
+                        waiting.set_value();
+                    }
+                });
+            });
+            waiting_started = waiter_started.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+            cancelled.store(true);
+            cancelled_before_release = waiter.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+            // With a recorded failure, the producer must reject publication even if its own check now succeeds.
+            if (cancelled_before_release) cancelled.store(false);
+        } else {
+            cancelled.store(true);
+        }
+        // Always release the producer before asserting, including when a regression prevents waking the waiter.
+        release.set_value();
+        const bool producer_cancelled = producer.get();
+        const bool waiter_cancelled = waiter.valid() && waiter.get();
+        CHECK(loading_started);
+        if (waiting_worker) CHECK(waiting_started && cancelled_before_release && waiter_cancelled);
+        CHECK(producer_cancelled);
+        CHECK(publications == 0);
+        // Cancellation is terminal for this queue, even when the external flag is cleared.
+        cancelled.store(false);
+        CHECK(next(unexpected_read, check));
+    }
+    std::cout << "queue cancellation during wait and I/O, no publication and terminal failure passed\n";
+}
+
 int main() {
+    CheckQueueCancellation();
     CheckPartitionPlanning();
     CheckMembershipRefinement();
     CheckSelectiveQueue();
@@ -629,7 +718,7 @@ int main() {
             ++reads;
             return counts.at(chunk);
         },
-        unsplit, next, task_id)) {
+        unsplit, next, task_id, [] {})) {
         CHECK(index < expected_full.size());
         const auto& expected = expected_full[index++];
         CHECK(next.vertex_chunk == expected.vertex_chunk && next.edge_chunk == expected.edge_chunk);
@@ -655,7 +744,7 @@ int main() {
                 return int64_t{80};
             },
             [](ChunkTask physical, uint64_t workers) { return SplitOrKeep(physical, {{0, 40}, {40, 80}}, workers); },
-            task, id)) {
+            task, id, [] {})) {
             std::lock_guard<std::mutex> guard(result_lock);
             CHECK(task_ids.emplace(id, std::make_pair(Key{task.vertex_chunk, task.edge_chunk}, task.ranges.front()))
                       .second);
@@ -705,7 +794,7 @@ int main() {
         auto next_task = [&] {
             ChunkTask task;
             uint64_t id;
-            CHECK(ordered.Next(load, prepare, task, id));
+            CHECK(ordered.Next(load, prepare, task, id, [] {}));
             return std::make_pair(id, task);
         };
         auto first = std::async(std::launch::async, next_task);
@@ -722,7 +811,7 @@ int main() {
         ordered_tasks.push_back(std::move(b_result));
         ChunkTask task;
         uint64_t id;
-        while (ordered.Next(load, prepare, task, id)) ordered_tasks.emplace_back(id, std::move(task));
+        while (ordered.Next(load, prepare, task, id, [] {})) ordered_tasks.emplace_back(id, std::move(task));
         std::sort(ordered_tasks.begin(), ordered_tasks.end(),
                   [](const auto& a, const auto& b) { return a.first < b.first; });
         CHECK(ordered_tasks.size() == (split ? 4 : 2));
