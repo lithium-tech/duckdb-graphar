@@ -3,7 +3,6 @@
 #include "usage_analytics/system_info.h"
 #include "usage_analytics/usage_analytics.h"
 #include "utils/func.hpp"
-#include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 #include "utils/type_info.hpp"
 
@@ -104,7 +103,6 @@ class ReadBase {
 public:
     static void SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info, TypeInfoPtr type_info,
                             ReadBindData& bind_data, string function_name, vector<string> id_columns) {
-        DUCKDB_GRAPHAR_LOG_TRACE("ReadBase::SetBindData");
         const auto& prefix = graph_info->GetPrefix();
         if (!prefix.starts_with("s3://") && std::filesystem::path(prefix).is_relative()) {
             throw IOException(
@@ -122,7 +120,6 @@ public:
                 bind_data.flatten_prop_types.push_back(std::move(type));
             }
         }
-        DUCKDB_GRAPHAR_LOG_DEBUG("Bind data filled");
 
         bind_data.function_name = function_name;
         bind_data.flatten_prop_names = std::move(names);
@@ -155,8 +152,6 @@ public:
         }
 
         bind_data.LoadStatistics();
-
-        DUCKDB_GRAPHAR_LOG_TRACE("ReadBase::SetBindData finished");
     }
 
     static unique_ptr<BaseStatistics> GetStatistics(ClientContext&, const FunctionData* bind_data,

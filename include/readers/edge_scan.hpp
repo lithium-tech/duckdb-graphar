@@ -478,18 +478,23 @@ public:
             Advance(count);
             return;
         }
-        // Assemble one physical window across differing vector boundaries.
+        // Assemble projected data only. Native row coordinates are needed by AvailableAt(), not by the output.
         if (!combined) {
+            auto types = current->GetTypes();
+            types.resize(group.columns.size());
             combined = make_uniq<DataChunk>();
-            combined->Initialize(context, current->GetTypes());
+            combined->Initialize(context, types);
         } else {
             combined->Reset();
         }
         DataChunk slice;
-        slice.InitializeEmpty(current->GetTypes());
+        slice.InitializeEmpty(combined->GetTypes());
         while (combined->size() < count) {
             const auto n = std::min<idx_t>(count - combined->size(), AvailableAt(context, position + combined->size()));
-            slice.Slice(*current, current_offset, current_offset + n);
+            for (idx_t i = 0; i < group.columns.size(); ++i) {
+                slice.data[i].Slice(current->data[i], current_offset, current_offset + n);
+            }
+            slice.SetChildCardinality(n);
             combined->Append(slice);
             Advance(n);
         }
@@ -573,7 +578,7 @@ public:
         while (true) {
             if (!has_task) {
                 context.InterruptCheck();
-                const auto acquired = global.Acquire(context, task, root_task, input, task_id);
+                const auto acquired = global.Acquire(context, task, input, task_id);
                 if (acquired != GraphScanLayout::AcquireResult::TASK) {
                     output.SetChildCardinality(0);
                     return;
@@ -582,7 +587,6 @@ public:
             }
             if (ReadTask<false>(context, global, output)) return;
             ResetTask(context);
-            global.Complete(context, root_task, neighbors);
         }
     }
 

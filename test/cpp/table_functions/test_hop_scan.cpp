@@ -279,6 +279,14 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
     const std::string multi = "('" + path + "', src='Person', type='knows', dst='Person', vids=[0,2,6,2])";
     // Root tasks span partitions 0 and 1, plus an empty partition; the final frontier excludes all roots.
     count("SELECT count(*) FROM two_hop" + multi, 27);
+    const auto multi_filtered = multi.substr(0, multi.size() - 1) + ", edge_filter='weight=1')";
+    for (const auto& source : {"read_hop" + multi, "read_hop_filtered" + multi_filtered}) {
+        auto first = this->conn.Query("SELECT * FROM " + source + " LIMIT 1");
+        first->ThrowIfError();
+        REQUIRE(first->Collection().Count() == 1);
+    }
+    count("SELECT count(*) FROM read_hop" + multi, 27);
+    count("SELECT count(*) FROM read_hop_filtered" + multi_filtered, 14);
     count("SELECT count(*) FROM two_hop('" + path + "', src='Person', type='knows', dst='Person', vids=[6,7])", 0);
     auto invalid_limit = this->conn.Query("SELECT * FROM two_hop('" + path +
                                           "', src='Person', type='knows', dst='Person', vids=[0,99]) LIMIT 1");
@@ -1086,9 +1094,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selected CSR ranges reje
         GraphScanLocal local(execution, global);
         TableFunctionInput input(nullptr, &local, &global);
         ScanTask task;
-        bool root_task;
         idx_t task_id;
-        REQUIRE_THROWS_AS(global.Acquire(context, task, root_task, input, task_id), IOException);
+        REQUIRE_THROWS_AS(global.Acquire(context, task, input, task_id), IOException);
     });
 }
 
@@ -1158,13 +1165,12 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scan prepares 
         GraphScanLocal local(execution, global);
         TableFunctionInput input(nullptr, &local, &global);
         ScanTask task;
-        bool root_task;
         idx_t task_id;
-        REQUIRE(global.Acquire(context, task, root_task, input, task_id) == GraphScanLayout::AcquireResult::TASK);
+        REQUIRE(global.Acquire(context, task, input, task_id) == GraphScanLayout::AcquireResult::TASK);
         REQUIRE(task_id == 0);
         REQUIRE(task.vertex_chunk == 0);
         REQUIRE(task.ranges == std::vector<RowRange>({{0, 1}}));
-        REQUIRE_THROWS_AS(global.Acquire(context, task, root_task, input, task_id), IOException);
+        REQUIRE_THROWS_AS(global.Acquire(context, task, input, task_id), IOException);
     });
     auto error = conn.Query("SELECT count(*) FROM " + edge_scan + " WHERE _graphArSrcIndex=5");
     REQUIRE(error->HasError());

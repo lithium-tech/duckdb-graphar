@@ -3,11 +3,11 @@
 #include "functions/table/read_base.hpp"
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_schema_entry.hpp"
-#include "utils/global_log_manager.hpp"
 
 #include <arrow/util/uri.h>
 
 #include <duckdb/catalog/entry_lookup_info.hpp>
+#include <duckdb/logging/logger.hpp>
 
 #include <graphar/filesystem.h>
 
@@ -86,8 +86,6 @@ public:
 
     static void SetBindDataByEdgeTable(ClientContext& context, TableFunctionBindInput& input,
                                        HopBaseBindData& bind_data) {
-        DUCKDB_GRAPHAR_LOG_TRACE("HopBase::SetDataByEdgeTable");
-
         bind_data.table_name = StringValue::Get(input.inputs[0]);
 
         std::string catalog_name;
@@ -96,8 +94,9 @@ public:
         if (catalog_entry != input.named_parameters.end() && !catalog_entry->second.IsNull()) {
             catalog_name = StringValue::Get(catalog_entry->second);
         } else if (IsPathArgument(bind_data.table_name)) {
-            DUCKDB_GRAPHAR_LOG_WARN(
-                "Deprecated: Table name looks like path to graph file, use edgePath=, instead order parametr");
+            DUCKDB_LOG_WARNING(context,
+                               "Passing an EdgeInfo path as a positional table name is deprecated; "
+                               "use edgePath= where supported, an attached edge table, or a graph-path signature.");
             SetBindDataByEdgePath(context, input, bind_data);
             return;
         }
@@ -127,13 +126,9 @@ public:
         }
         bind_data.edge_info = *edge_info;
         bind_data.counts = table_bind.GetCounts();
-
-        DUCKDB_GRAPHAR_LOG_DEBUG("HopBase using edge table: " + bind_data.GetFullTableName());
     }
     static void SetBindDataByEdgePath(ClientContext& context, TableFunctionBindInput& input,
                                       HopBaseBindData& bind_data) {
-        DUCKDB_GRAPHAR_LOG_TRACE("HopBase::SetBindDataByEdgePath");
-
         std::string file_path;
         if (!input.inputs.empty()) {
             file_path = StringValue::Get(input.inputs[0]);
@@ -205,8 +200,6 @@ public:
     }
     static void SetBindDataByGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                        HopBaseBindData& bind_data) {
-        DUCKDB_GRAPHAR_LOG_TRACE("HopBase::SetBindDataByGraphPath");
-
         std::string file_path;
         if (!input.inputs.empty()) {
             file_path = StringValue::Get(input.inputs[0]);
@@ -231,9 +224,6 @@ public:
             }
         }
         const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
-
-        DUCKDB_GRAPHAR_LOG_DEBUG("HopBase looking for: " + src_type + " " + e_type + " " + dst_type + " at " +
-                                 file_path);
 
         auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
         if (maybe_graph_info.has_error()) {

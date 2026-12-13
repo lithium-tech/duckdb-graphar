@@ -87,16 +87,12 @@ public:
     }
 
     // Only the second phase uses pipeline-local, resumable physical tasks.
-    AcquireResult Acquire(ClientContext& context, ScanTask& task, bool& root_task, TableFunctionInput& input,
-                          idx_t& task_id) {
-        root_task = false;
+    AcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
         if (!queue) return AcquireResult::FINISHED;
         const bool acquired =
             metadata_only ? NextLogical(context, task, task_id) : NextPhysical(context, input, task, task_id, false);
         return acquired ? AcquireResult::TASK : AcquireResult::FINISHED;
     }
-
-    void Complete(ClientContext&, bool, ChunkFrontier&) {}
 
 private:
     enum class Phase { ROOTS, COUNTS, SECOND };

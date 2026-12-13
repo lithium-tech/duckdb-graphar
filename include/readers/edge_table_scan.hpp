@@ -83,9 +83,7 @@ public:
 
     idx_t MaxThreads() const override { return max_threads; }
 
-    AcquireResult Acquire(ClientContext& context, ScanTask& task, bool& root_task, TableFunctionInput& input,
-                          idx_t& task_id) {
-        root_task = false;
+    AcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
         if (!queue) return AcquireResult::FINISHED;
         auto prepare = [&](ChunkTask physical, uint64_t workers) {
             return PrepareTask(context, std::move(physical), workers);
@@ -107,8 +105,6 @@ public:
         }
         return acquired ? AcquireResult::TASK : AcquireResult::FINISHED;
     }
-
-    void Complete(ClientContext&, bool, ChunkFrontier&) {}
 
 private:
     TablePartition ReadPartition(ClientContext& context, GraphScanLocal& local, VidPartitions::Selection selected) {
@@ -221,9 +217,7 @@ public:
 
     idx_t MaxThreads() const override { return max_threads; }
 
-    AcquireResult Acquire(ClientContext& context, ScanTask& task, bool& root_task, TableFunctionInput& input,
-                          idx_t& task_id) {
-        root_task = false;
+    AcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
         if (!queue) return AcquireResult::FINISHED;
         auto prepare = [&](ChunkTask physical, uint64_t workers) {
             return PrepareTask(context, std::move(physical), workers);
@@ -242,8 +236,6 @@ public:
         }
         return acquired ? AcquireResult::TASK : AcquireResult::FINISHED;
     }
-
-    void Complete(ClientContext&, bool, ChunkFrontier&) {}
 
 private:
     std::optional<ChunkTask> NextFile(ClientContext& context, GraphScanLocal& local, TablePartition& part) {
