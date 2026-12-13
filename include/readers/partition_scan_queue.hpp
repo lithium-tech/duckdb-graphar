@@ -17,7 +17,9 @@ template <class Task, class Partition = PhysicalPartition>
 class PartitionScanQueue {
 public:
     PartitionScanQueue(int64_t partitions, int64_t chunk_size, uint64_t workers, bool split_file)
-        : partitions(partitions), chunk_size(chunk_size), workers(workers),
+        : partitions(partitions),
+          chunk_size(chunk_size),
+          workers(workers),
           split_file(split_file && partitions > 0 && workers / partitions > 1) {}
 
     template <class Count, class Prepare>
@@ -60,10 +62,12 @@ public:
                             head.ready = cursor.NextFile();
                         } else {
                             head.loading = true;
-                            Load(guard, [&] { return advance(partition); }, [&](auto next) {
-                                head.ready = std::move(next);
-                                head.loading = false;
-                            });
+                            Load(
+                                guard, [&] { return advance(partition); },
+                                [&](auto next) {
+                                    head.ready = std::move(next);
+                                    head.loading = false;
+                                });
                             continue;
                         }
                     }
@@ -71,7 +75,8 @@ public:
                         pending.pop_front();
                         continue;
                     }
-                    const auto parallelism = split_file ? workers / std::max<uint64_t>(partitions, cursor.FileCount()) : 1;
+                    const auto parallelism =
+                        split_file ? workers / std::max<uint64_t>(partitions, cursor.FileCount()) : 1;
                     auto physical = std::move(*head.ready);
                     head.ready.reset();
                     if (cursor.Empty()) pending.pop_front();
@@ -87,8 +92,9 @@ public:
                         file.tasks.emplace();
                         file.tasks->emplace_back(std::move(physical));
                     } else {
-                        Load(guard, [&] { return prepare(std::move(physical), parallelism); },
-                             [&](auto prepared) { file.tasks.emplace(std::move(prepared)); });
+                        Load(
+                            guard, [&] { return prepare(std::move(physical), parallelism); },
+                            [&](auto prepared) { file.tasks.emplace(std::move(prepared)); });
                     }
                     continue;
                 }
@@ -96,21 +102,26 @@ public:
                     auto selected = reserve(next_partition++);
                     auto& entry = pending.emplace_back();
                     if constexpr (InlineAdvance) {
-                        Load(guard, [&] { return read(std::move(selected)); }, [&](auto mapped) {
-                            entry.partition.emplace(std::move(mapped));
-                            entry.loading = false;
-                        });
+                        Load(
+                            guard, [&] { return read(std::move(selected)); },
+                            [&](auto mapped) {
+                                entry.partition.emplace(std::move(mapped));
+                                entry.loading = false;
+                            });
                     } else {
                         // Prepare the first file of different partitions concurrently.
-                        Load(guard, [&] {
-                            auto mapped = read(std::move(selected));
-                            auto first = advance(mapped);
-                            return std::make_pair(std::move(mapped), std::move(first));
-                        }, [&](auto mapped) {
-                            entry.partition.emplace(std::move(mapped.first));
-                            entry.ready = std::move(mapped.second);
-                            entry.loading = false;
-                        });
+                        Load(
+                            guard,
+                            [&] {
+                                auto mapped = read(std::move(selected));
+                                auto first = advance(mapped);
+                                return std::make_pair(std::move(mapped), std::move(first));
+                            },
+                            [&](auto mapped) {
+                                entry.partition.emplace(std::move(mapped.first));
+                                entry.ready = std::move(mapped.second);
+                                entry.loading = false;
+                            });
                     }
                     continue;
                 }
