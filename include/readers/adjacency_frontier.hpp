@@ -2,13 +2,44 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 #include <vector>
 
 namespace duckdb::graphar_scan {
+
+// All calls are made under the hop phase lock. A reservation counts until its queue call returns;
+// exhaustion alone is not sufficient while another worker is publishing or executing a root task.
+class RootPhaseBarrier {
+public:
+    bool Reserve() {
+        if (exhausted) return false;
+        ++acquiring;
+        return true;
+    }
+    bool Acquired(bool task) {
+        --acquiring;
+        if (task)
+            ++outstanding;
+        else
+            exhausted = true;
+        return Ready();
+    }
+    bool Complete() {
+        --outstanding;
+        return Ready();
+    }
+
+private:
+    bool Ready() const { return exhausted && acquiring == 0 && outstanding == 0; }
+    size_t acquiring = 0;
+    size_t outstanding = 0;
+    bool exhausted = false;
+};
 
 // Promote when the bitmap payload is no larger than the sparse ID payload.
 class ChunkVertices {
@@ -76,41 +107,76 @@ public:
         }
     }
 
-    template <class Emit, class Check>
-    void ForEachRange(Emit emit, Check check) const {
-        uint64_t begin = 0, end = 0;
-        auto append = [&](uint64_t lo, uint64_t hi) {
-            if (begin != end && end != lo) {
-                emit(begin, end);
-                begin = lo;
-            } else if (begin == end) {
-                begin = lo;
-            }
-            end = hi;
-        };
-        if (bits.empty()) {
-            std::vector<uint64_t> sorted(sparse.begin(), sparse.end());
-            std::sort(sorted.begin(), sorted.end());
-            for (auto index : sorted) {
+    // A dense cursor borrows immutable root bits, or takes ownership of a consumed frontier chunk.
+    // Sparse chunks need a local sort, but never a materialized vector of CSR ranges.
+    class RangeCursor {
+    public:
+        using Range = std::pair<uint64_t, uint64_t>;
+
+        explicit RangeCursor(const ChunkVertices& vertices) : dense(!vertices.bits.empty()) {
+            if (dense)
+                borrowed = &vertices.bits;
+            else
+                Sort(vertices.sparse);
+        }
+        explicit RangeCursor(ChunkVertices&& vertices) : dense(!vertices.bits.empty()) {
+            if (dense)
+                data = std::move(vertices.bits);
+            else
+                Sort(vertices.sparse);
+        }
+
+        template <class Check>
+        std::optional<Range> Next(Check check) {
+            if (!dense) {
+                if (position == data.size()) return std::nullopt;
+                const auto begin = data[position++];
+                auto end = begin + 1;
+                while (position < data.size() && data[position] == end) {
+                    check();
+                    ++position;
+                    ++end;
+                }
                 check();
-                append(index, index + 1);
+                return Range{begin, end};
             }
-        } else {
-            for (size_t i = 0; i < bits.size(); ++i) {
+            const auto& bits = borrowed ? *borrowed : data;
+            auto word_index = position / 64;
+            auto shift = position % 64;
+            while (word_index < bits.size()) {
                 check();
-                auto word = bits[i];
-                while (word) {
+                const auto word = bits[word_index] & (~uint64_t{0} << shift);
+                if (word) {
                     const auto first = std::countr_zero(word);
                     const auto length = std::countr_one(word >> first);
-                    const auto base = static_cast<uint64_t>(i) * 64;
-                    append(base + first, base + first + length);
-                    const auto next = first + length;
-                    word = next == 64 ? 0 : (word & (~uint64_t{0} << next));
+                    const auto begin = word_index * 64 + first;
+                    position = begin + length;
+                    // A consecutive run may cross arbitrarily many complete words.
+                    while (position % 64 == 0 && position / 64 < bits.size()) {
+                        check();
+                        const auto next = std::countr_one(bits[position / 64]);
+                        position += next;
+                        if (next != 64) break;
+                    }
+                    return Range{begin, position};
                 }
+                ++word_index;
+                shift = 0;
             }
+            position = word_index * 64;
+            return std::nullopt;
         }
-        if (begin != end) emit(begin, end);
-    }
+
+    private:
+        void Sort(const std::unordered_set<uint64_t>& sparse) {
+            data.assign(sparse.begin(), sparse.end());
+            std::sort(data.begin(), data.end());
+        }
+        const std::vector<uint64_t>* borrowed = nullptr;
+        std::vector<uint64_t> data;
+        uint64_t position = 0;
+        bool dense;
+    };
 
 private:
     void MakeDense() {
@@ -203,19 +269,24 @@ public:
         }
     }
 
-    template <class Emit>
-    void ForEachChunk(Emit emit) const {
-        for (const auto& [chunk, vertices] : chunks) emit(chunk, vertices);
-    }
+    size_t ChunkCount() const { return chunks.size(); }
 
-    // No Inserter or Membership may outlive a consumed entry.
-    template <class Emit>
-    void ConsumeChunks(Emit emit) {
-        while (!chunks.empty()) {
-            const auto it = chunks.begin();
-            emit(it->first, std::as_const(it->second));
-            chunks.erase(it);
+    // Only the queue's reservation lock advances this cursor. Roots remain immutable until the barrier.
+    class Reader {
+    public:
+        explicit Reader(const ChunkFrontier& frontier) : next(frontier.chunks.begin()) {}
+        std::pair<uint64_t, const ChunkVertices*> Next() {
+            const auto it = next++;
+            return {it->first, &it->second};
         }
+
+    private:
+        std::map<uint64_t, ChunkVertices>::const_iterator next;
+    };
+
+    std::pair<uint64_t, ChunkVertices> TakeFirst() {
+        auto node = chunks.extract(chunks.begin());
+        return {node.key(), std::move(node.mapped())};
     }
 
 private:

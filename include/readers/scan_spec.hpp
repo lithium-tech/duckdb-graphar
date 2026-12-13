@@ -24,6 +24,7 @@
 #include <graphar/types.h>
 
 #include <algorithm>
+#include <optional>
 
 namespace duckdb::graphar_scan {
 
@@ -215,7 +216,8 @@ public:
 
     template <class Emit>
     void Select(ClientContext& context, int64_t lo, int64_t hi, Emit emit) {
-        Vector vids(LogicalType::BIGINT);
+        if (!vid_vector) vid_vector.emplace(LogicalType::BIGINT);
+        auto& vids = *vid_vector;
         for (auto pos = lo; pos < hi;) {
             context.InterruptCheck();
             const auto count = static_cast<idx_t>(std::min<int64_t>(STANDARD_VECTOR_SIZE, hi - pos));
@@ -245,6 +247,7 @@ public:
     }
 
 private:
+    std::optional<Vector> vid_vector;
     vector<unique_ptr<ExpressionFilter>> filters;
     vector<unique_ptr<TableFilterState>> states;
 };

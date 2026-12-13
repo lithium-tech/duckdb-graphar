@@ -273,6 +273,14 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
     };
     count("SELECT count(*) FROM (SELECT * FROM two_hop" + args + " LIMIT 1)", 1);
     count("SELECT count(*) FROM two_hop" + args, 27);
+    const std::string multi = "('" + path + "', src='Person', type='knows', dst='Person', vids=[0,2,6,2])";
+    // Root tasks span partitions 0 and 1, plus an empty partition; the final frontier excludes all roots.
+    count("SELECT count(*) FROM two_hop" + multi, 27);
+    count("SELECT count(*) FROM two_hop('" + path + "', src='Person', type='knows', dst='Person', vids=[6,7])", 0);
+    auto invalid_limit = this->conn.Query("SELECT * FROM two_hop('" + path +
+                                          "', src='Person', type='knows', dst='Person', vids=[0,99]) LIMIT 1");
+    REQUIRE(invalid_limit->HasError());
+    REQUIRE(invalid_limit->GetError().find("Invalid GraphAr vertex index") != std::string::npos);
     auto missing = this->conn.Query("SELECT * FROM read_hop_filtered" + args);
     REQUIRE(missing->HasError());
     REQUIRE(missing->GetError().find("requires edge_filter") != std::string::npos);
@@ -440,6 +448,15 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop phase-specific physi
                 scalar("SELECT count(*) FROM two_hop" + args, total);
             }
         }
+        // Missing CSR metadata during the parallel count-only pass must cancel every waiting task.
+        query("SET threads=4");
+        query("SET graphar_internal_reader_type='auto'");
+        const auto missing_offset = edge->GetAdjListOffsetFilePath(4, adjacency).value();
+        REQUIRE(std::filesystem::remove(fs_prefix + missing_offset));
+        auto count_failed = conn.Query("SELECT count(*) FROM two_hop" + args);
+        REQUIRE(count_failed->HasError());
+        REQUIRE(count_failed->GetError().find("Error reading GraphAr offsets") != std::string::npos);
+        scalar("SELECT 1::BIGINT", 1);
     }
 }
 
@@ -914,17 +931,17 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
         GraphScanLayout layout(context, edge, graph->GetPrefix(), adjacency,
                                {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR},
                                {"_graphArSrcIndex", "_graphArDstIndex", "weight", "label"}, {2, 3}, {}, nullptr, true);
-        auto single = layout.PrepareTasks(context, {{0, 0, {{0, 1}}}}, 4, true);
+        auto single = layout.PrepareTask(context, {0, 0, {{0, 1}}}, 4, true);
         REQUIRE(single.size() == 1);
         REQUIRE(single.front().parquet_files.empty());
         REQUIRE(single.front().scan_windows.empty());
-        auto unsplit = layout.PrepareTasks(context, {{0, 0, {{0, 2}}}}, 4, true);
+        auto unsplit = layout.PrepareTask(context, {0, 0, {{0, 2}}}, 4, true);
         REQUIRE(unsplit.size() == 1);
         REQUIRE(unsplit.front().parquet_files.size() == 3);
         REQUIRE(unsplit.front().parquet_files[0]);
         REQUIRE_FALSE(unsplit.front().parquet_files[1]);
         REQUIRE_FALSE(unsplit.front().parquet_files[2]);
-        auto split = layout.PrepareTasks(context, {{0, 0, {{0, 1}, {count - 1, count}}}}, 4, true);
+        auto split = layout.PrepareTask(context, {0, 0, {{0, 1}, {count - 1, count}}}, 4, true);
         REQUIRE(split.size() == 2);
         for (const auto& task : split) {
             REQUIRE(task.parquet_files.size() == 3);
@@ -935,7 +952,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
             context, edge, graph->GetPrefix(), adjacency,
             {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR},
             {"_graphArSrcIndex", "_graphArDstIndex", "weight", "label"}, {2}, {}, nullptr, false);
-        auto property_split = property_only.PrepareTasks(context, {{0, 0, {{0, 1}, {count - 1, count}}}}, 4);
+        auto property_split = property_only.PrepareTask(context, {0, 0, {{0, 1}, {count - 1, count}}}, 4);
         REQUIRE(property_split.size() == 2);
         REQUIRE(property_split[0].ranges == std::vector<RowRange>({{0, 1}}));
         REQUIRE(property_split[1].ranges == std::vector<RowRange>({{count - 1, count}}));
@@ -947,7 +964,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
         auto filter =
             ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(0));
         layout.SetNativeFilters({{0, &ExpressionFilter::GetExpressionFilter(*filter, "GraphAr scan")}});
-        auto pruned = layout.PrepareTasks(context, {{0, 0, {{0, 2}}}}, 4, true);
+        auto pruned = layout.PrepareTask(context, {0, 0, {{0, 2}}}, 4, true);
         REQUIRE(pruned.size() == 1);
         REQUIRE(pruned.front().ranges == std::vector<RowRange>({{0, 2}}));
         REQUIRE(pruned.front().parquet_files.size() == 3);
@@ -1025,9 +1042,97 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selected CSR ranges reje
         spec.adjacency = adjacency;
         spec.domains[0] = VidRanges({{0, 1}, {2, 3}});
         auto counts = std::make_shared<GraphArCounts>(edge, graph->GetPrefix());
-        REQUIRE_THROWS_AS(EdgeTableScanGlobal(*conn.context, edge, graph->GetPrefix(), {}, {}, counts, std::move(spec)),
-                          IOException);
+        auto& context = *conn.context;
+        EdgeTableScanGlobal global(context, edge, graph->GetPrefix(), {}, {}, counts, std::move(spec));
+        ThreadContext thread(context);
+        ExecutionContext execution(context, thread, nullptr);
+        GraphScanLocal local(execution, global);
+        TableFunctionInput input(nullptr, &local, &global);
+        ScanTask task;
+        bool root_task;
+        idx_t task_id;
+        REQUIRE_THROWS_AS(global.Acquire(context, task, root_task, input, task_id), IOException);
     });
+}
+
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scan prepares only requested partitions",
+                 "[read_edges][read_vertices]") {
+    using namespace duckdb;
+    using namespace duckdb::graphar_scan;
+    constexpr auto adjacency = graphar::AdjListType::ordered_by_source;
+    std::vector<VertexData> vertices;
+    std::vector<EdgeData> edges;
+    for (int64_t vid = 0; vid < 12; ++vid) {
+        vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
+        edges.emplace_back(vid, vid);
+        if (vid == 5) edges.emplace_back(vid, 0);
+    }
+    EdgesSchema schema("Person", "knows", "Person", 2, true, {}, edges, 12);
+    schema.adjacency_types = {adjacency};
+    const auto folder =
+        CreateTestGraph("lazy_selective", {{"Person", 4, {{"id", "int64", false, true}}, vertices}}, {schema});
+    const auto path = folder + "/lazy_selective.graph.yaml";
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    (void)ExtensionHelper::LoadExtension(db, "parquet");
+    auto query = [&](const std::string& sql) {
+        INFO(sql);
+        auto result = conn.Query(sql);
+        result->ThrowIfError();
+        return result;
+    };
+    const auto edge_scan = "read_edges('" + path + "',src='Person',type='knows',dst='Person')";
+    const auto vertex_scan = "read_vertices('" + path + "',type='Person')";
+    query("SET preserve_insertion_order=true");
+    conn.ForceParallelism();
+    for (auto threads : {1, 4}) {
+        query("SET threads=" + std::to_string(threads));
+        auto result = query("SELECT _graphArSrcIndex FROM " + edge_scan +
+                            " WHERE _graphArSrcIndex IN (0,5,9) ORDER BY _graphArSrcIndex");
+        REQUIRE(result->Collection().Count() == 4);
+        const std::array<int64_t, 4> expected{0, 5, 5, 9};
+        for (idx_t row = 0; row < expected.size(); ++row) {
+            REQUIRE(result->Collection().GetValue(0, row).GetValue<int64_t>() == expected[row]);
+        }
+        result = query("SELECT _graphArVertexIndex FROM " + vertex_scan +
+                       " WHERE _graphArVertexIndex IN (0,5,9) ORDER BY _graphArVertexIndex");
+        REQUIRE(result->Collection().Count() == 3);
+        const std::array<int64_t, 3> wanted{0, 5, 9};
+        for (idx_t row = 0; row < wanted.size(); ++row) {
+            REQUIRE(result->Collection().GetValue(0, row).GetValue<int64_t>() == wanted[row]);
+        }
+    }
+    query("SET threads=1");
+    auto loaded = graphar::GraphInfo::Load(path);
+    REQUIRE_FALSE(loaded.has_error());
+    auto graph = loaded.value();
+    auto edge = graph->GetEdgeInfo("Person", "knows", "Person");
+    const auto offset_path = graph->GetPrefix() + edge->GetAdjListOffsetFilePath(1, adjacency).value();
+    REQUIRE(std::filesystem::remove(offset_path));
+    // With one worker a later partition is not read until the first task has been acquired.
+    conn.context->RunFunctionInTransaction([&] {
+        auto& context = *conn.context;
+        ScanSpec spec;
+        spec.adjacency = adjacency;
+        spec.domains[0] = VidRanges({{0, 1}, {5, 6}, {9, 10}});
+        auto counts = std::make_shared<GraphArCounts>(edge, graph->GetPrefix());
+        EdgeTableScanGlobal global(context, edge, graph->GetPrefix(), {}, {}, counts, std::move(spec));
+        ThreadContext thread(context);
+        ExecutionContext execution(context, thread, nullptr);
+        GraphScanLocal local(execution, global);
+        TableFunctionInput input(nullptr, &local, &global);
+        ScanTask task;
+        bool root_task;
+        idx_t task_id;
+        REQUIRE(global.Acquire(context, task, root_task, input, task_id) == GraphScanLayout::AcquireResult::TASK);
+        REQUIRE(task_id == 0);
+        REQUIRE(task.vertex_chunk == 0);
+        REQUIRE(task.ranges == std::vector<RowRange>({{0, 1}}));
+        REQUIRE_THROWS_AS(global.Acquire(context, task, root_task, input, task_id), IOException);
+    });
+    auto error = conn.Query("SELECT count(*) FROM " + edge_scan + " WHERE _graphArSrcIndex=5");
+    REQUIRE(error->HasError());
+    REQUIRE(error->GetError().find("Error reading GraphAr offsets") != std::string::npos);
+    query("SELECT 1");
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Degree keeps heterogeneous vertex domains separate",

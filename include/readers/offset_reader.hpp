@@ -127,28 +127,29 @@ public:
         const auto offset_chunk_index = vid / vertex_chunk_size;
         if (offset_chunk_index == current_offset_chunk_index) return;
 
+        current_offsets.reset();
+        current_offset_chunk_index = -1;
+        current_offsets.emplace(ReadChunk(vid));
+        current_offset_chunk_index = offset_chunk_index;
+    }
+
+    // A planning producer owns its decoded chunk independently of the worker that read it.
+    // Degree keeps the sequential OpenTable interface and its one-chunk cache.
+    CsrOffsetChunk ReadChunk(graphar::IdType vid) const {
+        const auto offset_chunk_index = vid / vertex_chunk_size;
         auto offset_file_path = edge_info->GetAdjListOffsetFilePath(offset_chunk_index, adj_list_type).value();
         std::string path = out_prefix + offset_file_path;
         DUCKDB_GRAPHAR_LOG_DEBUG("Opening offset file: " + path);
-
-        current_offsets.reset();
-        current_offset_chunk_index = -1;
         auto maybe_table = fs->ReadFileToTable(path, file_type);
         if (maybe_table.has_error()) {
             throw IOException("Error reading GraphAr offsets: " + maybe_table.error().message());
         }
-
         auto table = maybe_table.value();
         if (table->num_columns() != 1) {
             throw IOException("GraphAr offset file must contain one column");
         }
-        current_offsets = CsrOffsetChunk(table->column(0));
-        current_offset_chunk_index = offset_chunk_index;
-        DUCKDB_GRAPHAR_LOG_DEBUG("Offset table opened, chunk index: " + std::to_string(current_offset_chunk_index));
-    }
-
-    std::pair<graphar::IdType, graphar::IdType> GetRangeInCurrentTable(int64_t start, int64_t count) const {
-        return current_offsets->GetRange(start, count);
+        DUCKDB_GRAPHAR_LOG_DEBUG("Offset table opened, chunk index: " + std::to_string(offset_chunk_index));
+        return CsrOffsetChunk(table->column(0));
     }
 
     void ReadDegreesInCurrentTable(int64_t start, int64_t count, int64_t* output) const {

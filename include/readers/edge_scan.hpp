@@ -2,6 +2,7 @@
 
 #include "readers/adjacency_frontier.hpp"
 #include "readers/native_parquet_scan.hpp"
+#include "readers/offset_reader.hpp"
 #include "readers/scan_spec.hpp"
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
@@ -179,56 +180,53 @@ public:
         if (pruned) TrimWindows(task.scan_windows, task.ranges);
     }
 
-    std::vector<ScanTask> PrepareTasks(ClientContext& context, std::vector<ChunkTask> tasks, idx_t workers,
-                                       bool root_task = false) const {
+    std::vector<ScanTask> PrepareTask(ClientContext& context, ChunkTask physical, idx_t parallelism,
+                                      bool root_task = false) const {
         std::vector<ScanTask> result;
-        const auto parallelism = tasks.empty() ? 1 : workers / tasks.size();
+        context.InterruptCheck();
+        ScanTask task(std::move(physical));
+        if (task.ranges.empty()) return result;
         const bool split_files = parallelism > 1 && CanSplitFile(root_task);
-        for (auto& physical : tasks) {
-            context.InterruptCheck();
-            ScanTask task(std::move(physical));
-            if (task.ranges.empty()) continue;
-            // A single candidate row cannot benefit from splitting; leave pruning to the scan worker.
-            if (split_files && task.ranges.back().second - task.ranges.front().first > 1) {
-                PruneTask(context, task, root_task);
-                if (task.ranges.empty()) continue;
-                std::vector<RowRange> common;
-                const std::vector<RowRange>* boundaries = nullptr;
-                bool can_split = task.ranges.back().second - task.ranges.front().first > 1;
-                // Already opened predicate files may rule out splitting without more metadata I/O.
-                for (bool opened : {true, false}) {
-                    for (idx_t i = 0; can_split && i < groups.size(); ++i) {
-                        if (!GroupActive(groups[i], root_task)) continue;
-                        const bool has_file = !task.parquet_files.empty() && task.parquet_files[i] != nullptr;
-                        if (has_file != opened) continue;
-                        const auto& file_groups = GetParquet(context, task, i)->row_groups;
-                        // Borrow the first file's boundaries; the task retains its Parquet bind data.
-                        if (!boundaries) {
-                            boundaries = &file_groups;
-                        } else {
-                            common = CommonRowGroups(*boundaries, file_groups);
-                            boundaries = &common;
-                        }
-                        // Intersecting boundaries can only coarsen the partition of a valid physical chunk.
-                        can_split = HasMultipleIntersectingRowGroups(task.ranges, *boundaries);
+        // A single candidate row cannot benefit from splitting; leave pruning to the scan worker.
+        if (split_files && task.ranges.back().second - task.ranges.front().first > 1) {
+            PruneTask(context, task, root_task);
+            if (task.ranges.empty()) return result;
+            std::vector<RowRange> common;
+            const std::vector<RowRange>* boundaries = nullptr;
+            bool can_split = task.ranges.back().second - task.ranges.front().first > 1;
+            // Already opened predicate files may rule out splitting without more metadata I/O.
+            for (bool opened : {true, false}) {
+                for (idx_t i = 0; can_split && i < groups.size(); ++i) {
+                    if (!GroupActive(groups[i], root_task)) continue;
+                    const bool has_file = !task.parquet_files.empty() && task.parquet_files[i] != nullptr;
+                    if (has_file != opened) continue;
+                    const auto& file_groups = GetParquet(context, task, i)->row_groups;
+                    // Borrow the first file's boundaries; the task retains its Parquet bind data.
+                    if (!boundaries) {
+                        boundaries = &file_groups;
+                    } else {
+                        common = CommonRowGroups(*boundaries, file_groups);
+                        boundaries = &common;
                     }
-                }
-                // CanSplitFile guarantees an active group, so a splittable task has boundaries.
-                auto parts = can_split ? SplitTask(task, *boundaries, parallelism) : std::vector<ChunkTask>{};
-                if (!parts.empty()) {
-                    for (auto& part : parts) {
-                        result.emplace_back(std::move(part));
-                        auto& split = result.back();
-                        split.parquet_files = task.parquet_files;
-                        split.scan_windows = IntersectRanges(
-                            task.scan_windows, {{split.ranges.front().first, split.ranges.back().second}});
-                        TrimWindows(split.scan_windows, split.ranges);
-                    }
-                    continue;
+                    // Intersecting boundaries can only coarsen the partition of a valid physical chunk.
+                    can_split = HasMultipleIntersectingRowGroups(task.ranges, *boundaries);
                 }
             }
-            result.push_back(std::move(task));
+            // CanSplitFile guarantees an active group, so a splittable task has boundaries.
+            auto parts = can_split ? SplitTask(task, *boundaries, parallelism) : std::vector<ChunkTask>{};
+            if (!parts.empty()) {
+                for (auto& part : parts) {
+                    result.emplace_back(std::move(part));
+                    auto& split = result.back();
+                    split.parquet_files = task.parquet_files;
+                    split.scan_windows =
+                        IntersectRanges(task.scan_windows, {{split.ranges.front().first, split.ranges.back().second}});
+                    TrimWindows(split.scan_windows, split.ranges);
+                }
+                return result;
+            }
         }
+        result.push_back(std::move(task));
         return result;
     }
 
@@ -740,6 +738,18 @@ public:
         }
     }
 
+    VidMembershipPruner& PlanningMembership(ClientContext& context, const std::vector<const Expression*>& expressions) {
+        if (!planning_membership) planning_membership.emplace(context, expressions);
+        return *planning_membership;
+    }
+
+    OffsetReader& PlanningOffsets() {
+        if (!planning_offsets) {
+            planning_offsets = std::make_unique<OffsetReader>(layout.edge_info, layout.prefix, layout.adjacency);
+        }
+        return *planning_offsets;
+    }
+
     idx_t TaskId() const { return task_id; }
 
     static void GetMetrics(TableFunctionGetMetricsInput& input) {
@@ -778,6 +788,9 @@ private:
     std::string layout_name;
     std::string backend_name;
     OperatorMetrics metrics;
+    // Selective planning is performed by the same DuckDB workers as scanning.
+    std::optional<VidMembershipPruner> planning_membership;
+    std::unique_ptr<OffsetReader> planning_offsets;
     // Only the explicit DuckDB CSV compatibility path uses a connection.
     std::vector<std::unique_ptr<Connection>> connections;
     std::shared_ptr<graphar::FileSystem> filesystem;

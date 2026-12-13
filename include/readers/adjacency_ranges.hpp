@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -26,66 +27,84 @@ inline int64_t CheckedRangeLength(int64_t begin, int64_t end) {
     return end - begin;
 }
 
-// Ranges must arrive in (vertex_chunk, offset) order.
-template <class Check>
-inline void AppendRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int64_t chunk_size, int64_t begin,
-                        int64_t end, Check check) {
-    auto remaining = CheckedRangeLength(begin, end);
-    while (remaining > 0) {
-        check();
-        const auto edge_chunk = begin / chunk_size;
-        const auto local_begin = begin % chunk_size;
-        const auto count = std::min(remaining, chunk_size - local_begin);
-        const auto local_end = local_begin + count;
-        if (tasks.empty() || tasks.back().vertex_chunk != vertex_chunk || tasks.back().edge_chunk != edge_chunk) {
-            tasks.push_back({vertex_chunk, edge_chunk, {}});
-        }
-        auto& ranges = tasks.back().ranges;
-        if (!ranges.empty() && local_begin <= ranges.back().second) {
-            ranges.back().second = std::max(ranges.back().second, local_end);
-        } else {
-            ranges.emplace_back(local_begin, local_end);
-        }
-        begin += count;
-        remaining -= count;
+// A resumable partition cursor. Pull supplies ordered partition-relative ranges on demand.
+// Retain at most one mapped range beyond the next physical file, even for a huge CSR run.
+class PhysicalPartition {
+public:
+    PhysicalPartition(int64_t chunk, int64_t chunk_size) : chunk(chunk), chunk_size(chunk_size) {}
+    PhysicalPartition(int64_t chunk, int64_t chunk_size, int64_t rows)
+        : chunk(chunk), chunk_size(chunk_size), current{0, rows}, exhausted(true) {}
+
+    bool Empty() const { return exhausted && current.first == current.second; }
+
+    PhysicalPartition& Files() { return *this; }
+
+    // A known range that reaches the next file boundary needs no further mapping or I/O.
+    bool CanAdvanceInline() const {
+        return exhausted || current.second - current.first >= chunk_size - current.first % chunk_size;
     }
+
+    // Exact for a full partition, a lower bound for a selective producer.
+    uint64_t FileCount() const {
+        return emitted + (current.first == current.second
+                              ? 0
+                              : (current.second - 1) / chunk_size - current.first / chunk_size + 1);
+    }
+
+    std::optional<ChunkTask> NextFile() {
+        return NextFile([](RowRange&) { return false; });
+    }
+
+    template <class Pull>
+    std::optional<ChunkTask> NextFile(Pull pull) {
+        auto refill = [&] {
+            while (current.first == current.second && !exhausted) {
+                exhausted = !pull(current);
+                if (exhausted)
+                    current = {0, 0};
+                else
+                    CheckedRangeLength(current.first, current.second);
+            }
+            return current.first != current.second;
+        };
+        if (!refill()) return std::nullopt;
+        const auto file = current.first / chunk_size;
+        ChunkTask task{chunk, file, {}};
+        do {
+            const auto begin = current.first % chunk_size;
+            const auto count = std::min(current.second - current.first, chunk_size - begin);
+            const auto end = begin + count;
+            if (!task.ranges.empty() && task.ranges.back().second == begin)
+                task.ranges.back().second = end;
+            else
+                task.ranges.emplace_back(begin, end);
+            current.first += count;
+            // Ordered ranges cannot contribute to this file beyond its end. Do not pull ahead.
+            if (end == chunk_size) break;
+        } while (refill() && current.first / chunk_size == file);
+        ++emitted;
+        return task;
+    }
+
+private:
+    const int64_t chunk;
+    const int64_t chunk_size;
+    RowRange current{0, 0};
+    uint64_t emitted = 0;
+    bool exhausted = false;
+};
+
+inline void AddLogicalRows(int64_t& total, int64_t rows) {
+    if (rows > std::numeric_limits<int64_t>::max() - total)
+        throw std::overflow_error("GraphAr adjacency cardinality overflow");
+    total += rows;
 }
 
-inline void AppendRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int64_t chunk_size, int64_t begin,
-                        int64_t end) {
-    AppendRange(tasks, vertex_chunk, chunk_size, begin, end, [] {});
-}
-
-// Balance non-empty logical partitions (one [0, rows) range each), without physical file boundaries.
-template <class Check>
-inline void SplitLogicalTasks(std::vector<ChunkTask>& tasks, size_t workers, Check check) {
-    if (tasks.empty()) return;
-    int64_t total_rows = 0;
-    int64_t largest = 0;
-    for (const auto& task : tasks) {
-        check();
-        const auto rows = task.ranges.front().second;
-        if (rows > std::numeric_limits<int64_t>::max() - total_rows)
-            throw std::overflow_error("GraphAr adjacency cardinality overflow");
-        total_rows += rows;
-        largest = std::max(largest, rows);
-    }
-    if (workers <= 1) return;
-    const auto threads = static_cast<int64_t>(std::min<uint64_t>(workers, total_rows));
-    const auto per_task = total_rows / threads + (total_rows % threads != 0);
-    if (largest <= per_task) return;
-
-    std::vector<ChunkTask> split;
-    split.reserve(tasks.size());
-    for (auto& task : tasks) {
-        check();
-        const auto rows = task.ranges.front().second;
-        if (rows <= per_task)
-            split.push_back(std::move(task));
-        else
-            AppendRange(split, task.vertex_chunk, per_task, 0, rows, check);
-    }
-    tasks = std::move(split);
+// The metadata-only scan knows exact total cardinality, without building any physical tasks.
+inline int64_t LogicalTaskSize(int64_t rows, size_t workers) {
+    if (!rows) return 1;
+    const auto threads = static_cast<int64_t>(std::min<uint64_t>(std::max<size_t>(1, workers), rows));
+    return rows / threads + (rows % threads != 0);
 }
 
 // Trim only after windows have been coalesced. Keep their internal gaps and batch origins.

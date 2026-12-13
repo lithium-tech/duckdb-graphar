@@ -113,8 +113,20 @@ scheduler is installed.
 
 Unfiltered `COUNT(*)` and queries with no physical projected or predicate
 columns use metadata-only scan tasks, without opening topology or property files.
-This also applies to vertex counts. Full scans generate tasks incrementally;
-selective CSR plans remain batched. Counts are shared within a bound snapshot
+This also applies to vertex counts. Full and selective vertex/edge scans and
+both physical phases of a hop prepare partitions incrementally on DuckDB workers.
+CSR mapping can resume inside a partition or a long adjacency range; one complete
+physical file selection is produced at a time, with at most one mapped range
+of lookahead. Pending partition and prepared-file queues are bounded by the
+worker count. Offset tables, one sparse-frontier sort per active partition,
+file-local ranges and split tasks still depend on physical chunk sizes.
+Hop roots are validated before execution; subsequent data-file and offset
+errors may be discovered only when their partitions are read. The second phase
+starts after the root producer is exhausted and all issued root tasks complete.
+When no physical groups are required in phase two, the same workers first
+collect one row count per non-empty frontier partition, then generate balanced
+logical tasks on demand. No additional topology/property files are opened for
+that pass. Counts are shared within a bound snapshot
 and within attached table metadata. GraphAr files must remain unchanged while
 the snapshot is attached or a prepared statement is in use. Reattach or rebind
 after replacing the files. Attached table names must be unique under DuckDB's
@@ -127,8 +139,8 @@ or once all counts of a layout have been observed. Otherwise it is unknown. Neit
 information forces a full count-file scan. Counts are emitted through the
 metadata-only scan, not folded into a planning-time aggregate: the pinned
 DuckDB aggregate optimizer does not account for multi-column pushed filters
-in that rewrite. Full-scan workers reserve partitions independently and load
-counts outside the dispatcher lock.
+in that rewrite. Scan workers reserve partitions independently and load counts and offsets
+outside the dispatcher lock.
 
 DuckDB profiling receives candidate rows and native Parquet row-group metrics,
 plus the selected layout and reader. `row_groups_scanned` counts native reader

@@ -37,29 +37,6 @@ public:
         }
         ranges = std::move(result.ranges);
     }
-    // Emit partition-local intervals in ascending chunk order.
-    template <class Emit>
-    void ForEachChunk(int64_t vertex_count, int64_t chunk_size, Emit emit) const {
-        std::vector<RowRange> local;
-        int64_t current = -1;
-        for (const auto& r : ranges) {
-            auto pos = r.first;
-            const auto end = std::min(r.second, vertex_count);
-            while (pos < end) {
-                const auto chunk = pos / chunk_size;
-                if (chunk != current) {
-                    if (!local.empty()) emit(current, local);
-                    local.clear();
-                    current = chunk;
-                }
-                const auto start = pos % chunk_size;
-                const auto count = std::min(end - pos, chunk_size - start);
-                local.emplace_back(start, start + count);
-                pos += count;
-            }
-        }
-        if (!local.empty()) emit(current, local);
-    }
 
 private:
     void Append(int64_t lo, int64_t hi) {
@@ -72,6 +49,111 @@ private:
         }
     }
     std::vector<RowRange> ranges;
+};
+
+// Reserve partition descriptors in physical order without copying the underlying VID intervals.
+// Only Reserve mutates the global cursor; NextRange advances a reserved descriptor independently.
+class VidPartitions {
+public:
+    struct Selection {
+        int64_t chunk;
+        size_t first;
+        size_t last;
+    };
+
+    VidPartitions(VidRanges domain, int64_t vertex_count, int64_t chunk_size)
+        : domain(std::move(domain)), vertex_count(vertex_count), chunk_size(chunk_size) {
+        int64_t previous = -1;
+        for (const auto& range : this->domain.Ranges()) {
+            const auto end = std::min(range.second, vertex_count);
+            if (range.first >= end) break;
+            rows += end - range.first;
+            const auto first = std::max(previous + 1, range.first / chunk_size);
+            const auto last = (end - 1) / chunk_size;
+            if (first <= last) count += last - first + 1;
+            previous = last;
+        }
+    }
+
+    int64_t Count() const { return count; }
+    int64_t RowCount() const { return rows; }
+
+    Selection Reserve() {
+        const auto& ranges = domain.Ranges();
+        const auto chunk = std::max(position, ranges[next_range].first) / chunk_size;
+        const auto first = next_range;
+        const auto end = chunk * chunk_size + Width(chunk);
+        if (ranges[next_range].second <= end) {
+            ++next_range;
+            // Skip a long run of intervals inside one partition without holding the queue lock for a linear scan.
+            if (next_range < ranges.size() && ranges[next_range].second <= end) {
+                next_range = std::upper_bound(ranges.begin() + next_range, ranges.end(), end,
+                                              [](int64_t row, const RowRange& range) { return row < range.second; }) -
+                             ranges.begin();
+            }
+        }
+        const auto last = next_range + (next_range < ranges.size() && ranges[next_range].first < end);
+        position = end;
+        return {chunk, first, last};
+    }
+
+    int64_t Width(int64_t chunk) const { return std::min(vertex_count - chunk * chunk_size, chunk_size); }
+
+    bool NextRange(Selection& selected, RowRange& range) const {
+        if (selected.first == selected.last) return false;
+        const auto base = selected.chunk * chunk_size;
+        const auto end = base + Width(selected.chunk);
+        const auto& input = domain.Ranges()[selected.first++];
+        range = {std::max(base, input.first) - base, std::min(end, input.second) - base};
+        return true;
+    }
+
+private:
+    const VidRanges domain;
+    const int64_t vertex_count;
+    const int64_t chunk_size;
+    int64_t count = 0;
+    int64_t rows = 0;
+    int64_t position = 0;
+    size_t next_range = 0;
+};
+
+// Resume membership evaluation one vector-sized batch at a time. Coalesce surviving VIDs
+// across batch boundaries so an all-pass interval still maps to a single CSR range.
+class VidRangeRefinement {
+public:
+    void Reset(RowRange range) {
+        position = range.first;
+        end = range.second;
+        batch.clear();
+        next = 0;
+    }
+
+    bool Empty() const { return position == end && next == batch.size(); }
+
+    template <class Select>
+    bool Next(int64_t batch_size, RowRange& range, Select select) {
+        auto available = [&] {
+            while (next == batch.size() && position < end) {
+                batch.clear();
+                next = 0;
+                const auto begin = position;
+                position += std::min(batch_size, end - position);
+                select(begin, position, [&](RowRange selected) { batch.push_back(selected); });
+            }
+            return next != batch.size();
+        };
+        if (!available()) return false;
+        range = batch[next++];
+        while (available() && batch[next].first == range.second) range.second = batch[next++].second;
+        return true;
+    }
+
+private:
+    int64_t position = 0;
+    int64_t end = 0;
+    std::vector<RowRange> batch;
+    size_t next = 0;
 };
 
 }  // namespace duckdb::graphar_scan

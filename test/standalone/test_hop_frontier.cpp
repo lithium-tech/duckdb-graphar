@@ -18,25 +18,75 @@ using Edge = std::tuple<int64_t, int64_t, int64_t>;
 
 static std::vector<int64_t> Enumerate(const ChunkFrontier& frontier, uint64_t width) {
     std::vector<int64_t> result;
-    frontier.ForEachChunk([&](uint64_t chunk, const ChunkVertices& vertices) {
+    ChunkFrontier::Reader reader(frontier);
+    for (size_t i = 0; i < frontier.ChunkCount(); ++i) {
+        const auto [chunk, vertices] = reader.Next();
+        ChunkVertices::RangeCursor cursor(*vertices);
         uint64_t previous_end = 0;
         bool first = true;
-        vertices.ForEachRange(
-            [&](uint64_t begin, uint64_t end) {
-                CHECK(begin < end && end <= width);
-                CHECK(first || previous_end < begin);
-                first = false;
-                previous_end = end;
-                for (auto v = begin; v < end; ++v) result.push_back(static_cast<int64_t>(chunk * width + v));
-            },
-            [] {});
+        while (auto range = cursor.Next([] {})) {
+            const auto [begin, end] = *range;
+            CHECK(begin < end && end <= width);
+            CHECK(first || previous_end < begin);
+            first = false;
+            previous_end = end;
+            for (auto v = begin; v < end; ++v) result.push_back(static_cast<int64_t>(chunk * width + v));
+        }
         CHECK(!first);
-    });
+    }
     CHECK(frontier.Empty() == result.empty());
     return result;
 }
 
+static void CheckPhaseBarrier() {
+    // Queue exhaustion may be observed while an earlier acquisition has not published its task yet.
+    RootPhaseBarrier delayed;
+    CHECK(delayed.Reserve());
+    CHECK(delayed.Reserve());
+    CHECK(!delayed.Acquired(false));
+    CHECK(!delayed.Reserve());
+    CHECK(!delayed.Acquired(true));
+    CHECK(delayed.Complete());
+
+    std::mt19937_64 random(0x42415252494552ULL);
+    for (int trial = 0; trial < 10000; ++trial) {
+        RootPhaseBarrier phase;
+        const auto tasks = random() % 100;
+        size_t issued = 0, acquiring = 0, outstanding = 0, transitions = 0;
+        bool exhausted = false;
+        while (transitions == 0) {
+            const auto event = random() % 3;
+            bool ready = false;
+            if (event == 0 && !exhausted && acquiring < 8) {
+                CHECK(phase.Reserve());
+                ++acquiring;
+            } else if (event == 1 && acquiring) {
+                --acquiring;
+                const bool task = issued < tasks;
+                if (task) {
+                    ++issued;
+                    ++outstanding;
+                } else {
+                    exhausted = true;
+                }
+                ready = phase.Acquired(task);
+            } else if (event == 2 && outstanding) {
+                --outstanding;
+                ready = phase.Complete();
+            } else {
+                continue;
+            }
+            CHECK(ready == (exhausted && acquiring == 0 && outstanding == 0));
+            transitions += ready;
+            if (exhausted) CHECK(!phase.Reserve());
+        }
+        CHECK(issued == tasks && transitions == 1);
+    }
+    std::cout << "10000 randomized root/count phase barrier interleavings passed\n";
+}
+
 int main() {
+    CheckPhaseBarrier();
     std::mt19937_64 rng(0x484f505343414eULL);
     for (int trial = 0; trial < 1000; ++trial) {
         const uint64_t width = 1 + rng() % 2048;
@@ -112,20 +162,29 @@ int main() {
         std::multiset<Edge> got, wanted;
         auto expand = [&](ChunkFrontier& f, bool first) {
             std::vector<ChunkTask> tasks;
-            auto plan_chunk = [&](uint64_t chunk, const ChunkVertices& vids) {
-                vids.ForEachRange(
-                    [&](uint64_t begin, uint64_t end) {
-                        const auto base = chunk * vertex_size;
-                        AppendRange(tasks, chunk, edge_size, offsets.at(base + begin).first,
-                                    offsets.at(base + end - 1).second);
-                    },
-                    [] {});
+            // Use the production resumable cursors, including destructive frontier reservation.
+            auto plan_chunk = [&](uint64_t chunk, ChunkVertices::RangeCursor vids) {
+                PhysicalPartition files(chunk, edge_size);
+                auto pull = [&](RowRange& physical) {
+                    auto range = vids.Next([] {});
+                    if (!range) return false;
+                    const auto base = chunk * vertex_size;
+                    physical = {offsets.at(base + range->first).first, offsets.at(base + range->second - 1).second};
+                    return true;
+                };
+                while (auto task = files.NextFile(pull)) tasks.push_back(std::move(*task));
             };
-            if (first)
-                f.ForEachChunk(plan_chunk);
-            else {
-                f.ConsumeChunks(plan_chunk);
-                CHECK(f.Empty());
+            if (first) {
+                ChunkFrontier::Reader reader(f);
+                for (size_t i = 0; i < f.ChunkCount(); ++i) {
+                    const auto [chunk, vertices] = reader.Next();
+                    plan_chunk(chunk, ChunkVertices::RangeCursor(*vertices));
+                }
+            } else {
+                while (!f.Empty()) {
+                    auto [chunk, vertices] = f.TakeFirst();
+                    plan_chunk(chunk, ChunkVertices::RangeCursor(std::move(vertices)));
+                }
             }
             std::shuffle(tasks.begin(), tasks.end(), rng);
             for (const auto& task : tasks) {
@@ -209,28 +268,28 @@ int main() {
     ChunkFrontier full(193);
     for (int64_t v = 0; v < 193; ++v) full.Insert(v);
     size_t runs = 0;
-    full.ForEachChunk([&](uint64_t chunk, const ChunkVertices& vertices) {
-        CHECK(chunk == 0);
-        vertices.ForEachRange(
-            [&](uint64_t begin, uint64_t end) {
-                CHECK(begin == 0 && end == 193);
-                ++runs;
-            },
-            [] {});
-    });
+    ChunkFrontier::Reader full_reader(full);
+    const auto [full_chunk, full_vertices] = full_reader.Next();
+    CHECK(full_chunk == 0);
+    ChunkVertices::RangeCursor full_cursor(*full_vertices);
+    while (auto range = full_cursor.Next([] {})) {
+        CHECK(range->first == 0 && range->second == 193);
+        ++runs;
+    }
     CHECK(runs == 1);
     ChunkFrontier high(64);
     for (auto v : {INT64_MAX - 1, INT64_MAX, INT64_MIN, int64_t{-1}}) high.Insert(v);
     const std::vector<int64_t> high_expected{INT64_MAX - 1, INT64_MAX, INT64_MIN, -1};
     CHECK(Enumerate(high, 64) == high_expected);
     std::vector<int64_t> consumed;
-    high.ConsumeChunks([&](uint64_t chunk, const ChunkVertices& vertices) {
-        vertices.ForEachRange(
-            [&](uint64_t begin, uint64_t end) {
-                for (auto v = begin; v < end; ++v) consumed.push_back(static_cast<int64_t>(chunk * 64 + v));
-            },
-            [] {});
-    });
+    while (!high.Empty()) {
+        auto [chunk, vertices] = high.TakeFirst();
+        ChunkVertices::RangeCursor cursor(std::move(vertices));
+        while (auto range = cursor.Next([] {})) {
+            for (auto v = range->first; v < range->second; ++v)
+                consumed.push_back(static_cast<int64_t>(chunk * 64 + v));
+        }
+    }
     CHECK(consumed == high_expected && high.Empty());
     std::cout << "1000 frontier layouts, 2000 directed/reversed and masked two-hop graphs, "
                  "and sparse/dense range, set and consumption boundaries passed\n";
