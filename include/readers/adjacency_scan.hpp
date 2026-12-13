@@ -87,11 +87,11 @@ public:
     }
 
     // Only the second phase uses pipeline-local, resumable physical tasks.
-    AcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
-        if (!queue) return AcquireResult::FINISHED;
+    bool Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
+        if (!queue) return false;
         const bool acquired =
             metadata_only ? NextLogical(context, task, task_id) : NextPhysical(context, input, task, task_id, false);
-        return acquired ? AcquireResult::TASK : AcquireResult::FINISHED;
+        return acquired;
     }
 
 private:

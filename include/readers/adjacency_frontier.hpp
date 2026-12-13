@@ -196,13 +196,6 @@ public:
 
     bool Empty() const { return chunks.empty(); }
 
-    void Insert(int64_t vid) {
-        const auto id = static_cast<uint64_t>(vid);
-        const auto chunk = id / chunk_size;
-        auto it = chunks.try_emplace(chunk, chunk_size).first;
-        it->second.Insert(id % chunk_size);
-    }
-
     bool Contains(int64_t vid) const {
         const auto id = static_cast<uint64_t>(vid);
         const auto it = chunks.find(id / chunk_size);

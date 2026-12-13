@@ -83,8 +83,8 @@ public:
 
     idx_t MaxThreads() const override { return max_threads; }
 
-    AcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
-        if (!queue) return AcquireResult::FINISHED;
+    bool Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
+        if (!queue) return false;
         auto prepare = [&](ChunkTask physical, uint64_t workers) {
             return PrepareTask(context, std::move(physical), workers);
         };
@@ -103,7 +103,7 @@ public:
                 },
                 prepare, task, task_id);
         }
-        return acquired ? AcquireResult::TASK : AcquireResult::FINISHED;
+        return acquired;
     }
 
 private:
@@ -217,8 +217,8 @@ public:
 
     idx_t MaxThreads() const override { return max_threads; }
 
-    AcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
-        if (!queue) return AcquireResult::FINISHED;
+    bool Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
+        if (!queue) return false;
         auto prepare = [&](ChunkTask physical, uint64_t workers) {
             return PrepareTask(context, std::move(physical), workers);
         };
@@ -234,7 +234,7 @@ public:
                 [&](int64_t chunk) { return std::min(vertex_count - chunk * vertex_chunk_size, vertex_chunk_size); },
                 prepare, task, task_id);
         }
-        return acquired ? AcquireResult::TASK : AcquireResult::FINISHED;
+        return acquired;
     }
 
 private:

@@ -1166,7 +1166,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scan prepares 
         TableFunctionInput input(nullptr, &local, &global);
         ScanTask task;
         idx_t task_id;
-        REQUIRE(global.Acquire(context, task, input, task_id) == GraphScanLayout::AcquireResult::TASK);
+        REQUIRE(global.Acquire(context, task, input, task_id));
         REQUIRE(task_id == 0);
         REQUIRE(task.vertex_chunk == 0);
         REQUIRE(task.ranges == std::vector<RowRange>({{0, 1}}));

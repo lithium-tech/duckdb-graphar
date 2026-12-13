@@ -104,10 +104,13 @@ int main() {
             }
         }
         a.Merge(std::move(b));
-        for (int i = 0; i < 100; ++i) {
-            int64_t v = rng() % (width * 10);
-            excluded.Insert(v);
-            expected.erase(v);
+        {
+            ChunkFrontier::Inserter insert(excluded);
+            for (int i = 0; i < 100; ++i) {
+                int64_t v = rng() % (width * 10);
+                insert.Insert(v);
+                expected.erase(v);
+            }
         }
         a.Exclude(excluded);
         auto actual = Enumerate(a, width);
@@ -143,16 +146,22 @@ int main() {
         }
         ChunkFrontier roots(vertex_size), next(vertex_size), mask(vertex_size);
         std::set<int64_t> excluded;
-        for (size_t i = 0, k = rng() % 20; i < k; ++i) {
-            const int64_t v = rng() % n;
-            mask.Insert(v);
-            excluded.insert(v);
+        {
+            ChunkFrontier::Inserter insert(mask);
+            for (size_t i = 0, k = rng() % 20; i < k; ++i) {
+                const int64_t v = rng() % n;
+                insert.Insert(v);
+                excluded.insert(v);
+            }
         }
         std::set<int64_t> root_set;
-        for (size_t i = 0, k = rng() % 20; i < k; ++i) {
-            const int64_t v = rng() % n;
-            if (!mask.Contains(v)) roots.Insert(v);
-            if (!excluded.contains(v)) root_set.insert(v);
+        {
+            ChunkFrontier::Inserter insert(roots);
+            for (size_t i = 0, k = rng() % 20; i < k; ++i) {
+                const int64_t v = rng() % n;
+                if (!mask.Contains(v)) insert.Insert(v);
+                if (!excluded.contains(v)) root_set.insert(v);
+            }
         }
         const auto threshold = static_cast<int64_t>(rng() % 6);
         auto passes = [&](const Edge& e) { return std::get<2>(e) >= threshold && !mask.Contains(to(e)); };
@@ -189,22 +198,25 @@ int main() {
             std::shuffle(tasks.begin(), tasks.end(), rng);
             for (const auto& task : tasks) {
                 ChunkFrontier local(vertex_size);
-                const auto base = task.edge_chunk * edge_size;
-                const auto& file = files[task.vertex_chunk];
-                size_t cursor = 0;
-                auto pos = task.ranges.front().first;
-                while (cursor < task.ranges.size()) {
-                    pos = std::max(pos, task.ranges[cursor].first);
-                    const auto end = std::min<int64_t>(task.ranges.back().second, pos + 7);
-                    SelectWindow(task.ranges, cursor, pos, end, [&](int64_t lo, int64_t hi) {
-                        for (auto r = lo; r < hi; ++r) {
-                            const auto& e = file.at(base + pos + r);
-                            if (!passes(e)) continue;
-                            got.insert(e);
-                            if (first) local.Insert(to(e));
-                        }
-                    });
-                    pos = end;
+                {
+                    ChunkFrontier::Inserter insert(local);
+                    const auto base = task.edge_chunk * edge_size;
+                    const auto& file = files[task.vertex_chunk];
+                    size_t cursor = 0;
+                    auto pos = task.ranges.front().first;
+                    while (cursor < task.ranges.size()) {
+                        pos = std::max(pos, task.ranges[cursor].first);
+                        const auto end = std::min<int64_t>(task.ranges.back().second, pos + 7);
+                        SelectWindow(task.ranges, cursor, pos, end, [&](int64_t lo, int64_t hi) {
+                            for (auto r = lo; r < hi; ++r) {
+                                const auto& e = file.at(base + pos + r);
+                                if (!passes(e)) continue;
+                                got.insert(e);
+                                if (first) insert.Insert(to(e));
+                            }
+                        });
+                        pos = end;
+                    }
                 }
                 if (first) next.Merge(std::move(local));
             }
@@ -225,16 +237,19 @@ int main() {
             constexpr uint64_t width = 4097;
             ChunkFrontier left(width), right(width);
             std::set<int64_t> a, b;
-            for (int64_t v = 0; v < (dense_left ? 200 : 3); ++v) {
-                left.Insert(v);
-                a.insert(v);
+            {
+                ChunkFrontier::Inserter insert_left(left), insert_right(right);
+                for (int64_t v = 0; v < (dense_left ? 200 : 3); ++v) {
+                    insert_left.Insert(v);
+                    a.insert(v);
+                }
+                for (int64_t v = 1; v < (dense_right ? 300 : 4); ++v) {
+                    insert_right.Insert(v);
+                    b.insert(v);
+                }
+                insert_left.Insert(width + 5);
+                insert_right.Insert(width + 5);
             }
-            for (int64_t v = 1; v < (dense_right ? 300 : 4); ++v) {
-                right.Insert(v);
-                b.insert(v);
-            }
-            left.Insert(width + 5);
-            right.Insert(width + 5);
             a.insert(width + 5);
             b.insert(width + 5);
             auto difference = left;
@@ -247,7 +262,10 @@ int main() {
             a.insert(b.begin(), b.end());
             CHECK(Enumerate(left, width) == std::vector<int64_t>(a.begin(), a.end()));
             ChunkFrontier same(width);
-            for (auto v : a) same.Insert(v);
+            {
+                ChunkFrontier::Inserter insert(same);
+                for (auto v : a) insert.Insert(v);
+            }
             left.Exclude(same);
             CHECK(left.Empty());
             CHECK(Enumerate(left, width).empty());
@@ -256,17 +274,23 @@ int main() {
     // Excluding the same object must not invalidate an iterator into the source map.
     for (bool dense : {false, true}) {
         ChunkFrontier self(4097);
-        for (int64_t v = 0; v < (dense ? 200 : 3); ++v) self.Insert(v);
-        self.Insert(4100);
+        {
+            ChunkFrontier::Inserter insert(self);
+            for (int64_t v = 0; v < (dense ? 200 : 3); ++v) insert.Insert(v);
+            insert.Insert(4100);
+        }
         self.Exclude(self);
         CHECK(self.Empty());
         CHECK(Enumerate(self, 4097).empty());
-        self.Insert(7);
+        ChunkFrontier::Inserter(self).Insert(7);
         CHECK(self.Contains(7));
     }
     // Dense runs cross machine-word boundaries and a partial final word.
     ChunkFrontier full(193);
-    for (int64_t v = 0; v < 193; ++v) full.Insert(v);
+    {
+        ChunkFrontier::Inserter insert(full);
+        for (int64_t v = 0; v < 193; ++v) insert.Insert(v);
+    }
     size_t runs = 0;
     ChunkFrontier::Reader full_reader(full);
     const auto [full_chunk, full_vertices] = full_reader.Next();
@@ -278,7 +302,10 @@ int main() {
     }
     CHECK(runs == 1);
     ChunkFrontier high(64);
-    for (auto v : {INT64_MAX - 1, INT64_MAX, INT64_MIN, int64_t{-1}}) high.Insert(v);
+    {
+        ChunkFrontier::Inserter insert(high);
+        for (auto v : {INT64_MAX - 1, INT64_MAX, INT64_MIN, int64_t{-1}}) insert.Insert(v);
+    }
     const std::vector<int64_t> high_expected{INT64_MAX - 1, INT64_MAX, INT64_MIN, -1};
     CHECK(Enumerate(high, 64) == high_expected);
     std::vector<int64_t> consumed;

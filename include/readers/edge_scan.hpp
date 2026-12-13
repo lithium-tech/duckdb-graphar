@@ -53,8 +53,6 @@ struct GroupProjection {
 
 class GraphScanLayout {
 public:
-    enum class AcquireResult { TASK, FINISHED };
-
     GraphScanLayout(ClientContext& context, const std::shared_ptr<graphar::EdgeInfo>& info,
                     const std::string& graph_prefix, graphar::AdjListType layout, const vector<LogicalType>& types,
                     const vector<std::string>& names, const vector<column_t>& output_columns,
@@ -578,8 +576,7 @@ public:
         while (true) {
             if (!has_task) {
                 context.InterruptCheck();
-                const auto acquired = global.Acquire(context, task, input, task_id);
-                if (acquired != GraphScanLayout::AcquireResult::TASK) {
+                if (!global.Acquire(context, task, input, task_id)) {
                     output.SetChildCardinality(0);
                     return;
                 }
