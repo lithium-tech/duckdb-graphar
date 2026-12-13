@@ -98,8 +98,8 @@ unique_ptr<GlobalTableFunctionState> ReadHop::InitWrapper(ClientContext& context
     vector<LogicalType> types;
     for (const auto& type : bind.GetFlattenPropTypes()) types.push_back(GraphArFunctions::graphArT2duckT(type));
     return make_uniq<graphar_scan::HopScanGlobal>(
-        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.vids, bind.excluded_vids,
-        types, bind.GetFlattenPropNames(), input.column_ids, vector<column_t>{}, nullptr);
+        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), *bind.GetCounts(), bind.vids,
+        bind.excluded_vids, types, bind.GetFlattenPropNames(), input.column_ids, vector<column_t>{}, nullptr);
 }
 
 unique_ptr<LocalTableFunctionState> ReadHop::InitLocalWrapper(ExecutionContext& context, TableFunctionInitInput&,

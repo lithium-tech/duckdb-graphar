@@ -120,12 +120,13 @@ public:
         if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
             throw BinderException("Table %s not found", bind_data.table_name);
         }
-        const auto& type_info = entry->Cast<GraphArTableEntry>().GetReadBindData().GetTypeInfo();
-        const auto* edge_info = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&type_info);
+        const auto& table_bind = entry->Cast<GraphArTableEntry>().GetReadBindData();
+        const auto* edge_info = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&table_bind.GetTypeInfo());
         if (!edge_info) {
             throw BinderException("Table %s is not an edge table", bind_data.table_name);
         }
         bind_data.edge_info = *edge_info;
+        bind_data.counts = table_bind.GetCounts();
 
         DUCKDB_GRAPHAR_LOG_DEBUG("HopBase using edge table: " + bind_data.GetFullTableName());
     }
@@ -285,6 +286,9 @@ public:
         }
         if (IsNamedParamSet(input, "excluded_vids")) {
             bind_data.excluded_vids = GetVids(ListValue::GetChildren(input.named_parameters.at("excluded_vids")));
+        }
+        if (!bind_data.counts) {
+            bind_data.counts = std::make_shared<GraphArCounts>(bind_data.edge_info, bind_data.graph_info->GetPrefix());
         }
     }
 

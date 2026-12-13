@@ -146,7 +146,7 @@ public:
         return active;
     }
 
-    std::shared_ptr<NativeParquetFile> GetParquet(ClientContext& context, ScanTask& task, idx_t index) const {
+    const std::shared_ptr<NativeParquetFile>& GetParquet(ClientContext& context, ScanTask& task, idx_t index) const {
         if (task.parquet_files.empty()) task.parquet_files.resize(groups.size());
         auto& file = task.parquet_files[index];
         if (!file) file = OpenParquet(context, groups[index], task);
@@ -162,7 +162,7 @@ public:
             if (!GroupActive(group, root_task) || !group.use_duck || group.file_type != graphar::FileType::PARQUET ||
                 (group.filter_indices.empty() && group.traversal_filters.empty()))
                 continue;
-            auto file = GetParquet(context, task, i);
+            const auto& file = GetParquet(context, task, i);
             for (auto j : group.filter_indices) {
                 const auto& native = native_filters[j];
                 const auto projection = std::find(group.destinations.begin(), group.destinations.end(), native.column) -
@@ -383,8 +383,8 @@ public:
         : group(group), stream_position(start) {
         auto& context = execution.client;
         if (group.use_duck && group.file_type == graphar::FileType::PARQUET) {
-            auto file = global.GetParquet(context, task, group_index);
-            native = std::make_unique<NativeParquetCursor>(execution, std::move(file), task.scan_windows, start);
+            native = std::make_unique<NativeParquetCursor>(execution, global.GetParquet(context, task, group_index),
+                                                           task.scan_windows, start);
             current = make_uniq<DataChunk>();
             current->Initialize(context, native->types);
             current_offset = current->size();

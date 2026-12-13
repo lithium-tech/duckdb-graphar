@@ -53,11 +53,11 @@ public:
                     auto& head = pending.front();
                     auto& partition = *head.partition;
                     auto& cursor = partition.Files();
-                    if (!head.ready && cursor.Empty()) {
-                        pending.pop_front();
-                        continue;
-                    }
                     if (!head.ready) {
+                        if (cursor.Empty()) {
+                            pending.pop_front();
+                            continue;
+                        }
                         if (cursor.CanAdvanceInline()) {
                             head.ready = cursor.NextFile();
                         } else {
@@ -70,10 +70,6 @@ public:
                                 });
                             continue;
                         }
-                    }
-                    if (!head.ready) {
-                        pending.pop_front();
-                        continue;
                     }
                     const auto parallelism =
                         split_file ? workers / std::max<uint64_t>(partitions, cursor.FileCount()) : 1;

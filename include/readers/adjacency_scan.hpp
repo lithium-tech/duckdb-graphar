@@ -2,10 +2,9 @@
 
 #include "readers/edge_scan.hpp"
 #include "readers/partition_scan_queue.hpp"
+#include "utils/type_info.hpp"
 
 #include <duckdb/parallel/interrupt.hpp>
-
-#include <graphar/reader_util.h>
 
 #include <atomic>
 #include <stdexcept>
@@ -15,7 +14,7 @@ namespace duckdb::graphar_scan {
 class HopScanGlobal final : public GlobalTableFunctionState, public GraphScanLayout {
 public:
     HopScanGlobal(ClientContext& context, const std::shared_ptr<graphar::EdgeInfo>& info,
-                  const std::string& graph_prefix, graphar::AdjListType adjacency,
+                  const std::string& graph_prefix, graphar::AdjListType adjacency, GraphArCounts& counts,
                   const std::vector<graphar::IdType>& root_ids, const std::vector<graphar::IdType>& excluded_ids,
                   const vector<LogicalType>& types, const vector<std::string>& names,
                   const vector<column_t>& output_columns, const vector<column_t>& predicate_columns,
@@ -26,30 +25,33 @@ public:
           frontier(vertex_chunk_size),
           edge_chunk_size(info->GetChunkSize()),
           workers(context.db->NumberOfThreads()) {
-        if (!excluded_ids.empty()) {
+        if (!root_ids.empty() && !excluded_ids.empty()) {
             excluded = std::make_unique<ChunkFrontier>(vertex_chunk_size);
-            for (auto vid : excluded_ids) excluded->Insert(vid);
+            ChunkFrontier::Inserter insert(*excluded);
+            idx_t checked = 0;
+            for (auto vid : excluded_ids) {
+                if (checked++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
+                insert.Insert(vid);
+            }
             // Topology must be filtered before opening output property groups.
             for (auto& group : groups) {
                 if (!group.property_group) group.predicate_group = true;
             }
         }
+        // Validate non-excluded roots before inserting them, even if LIMIT never reads their partitions.
+        ChunkFrontier::Inserter insert(roots);
+        idx_t checked = 0;
         for (auto vid : root_ids) {
-            if (!excluded || !excluded->Contains(vid)) roots.Insert(vid);
+            if (checked++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
+            if (excluded && excluded->Contains(vid)) continue;
+            if (roots.Empty()) vertex_count = counts.VertexCount(adjacency);
+            if (vid < 0 || vid >= vertex_count)
+                throw IOException("Invalid GraphAr vertex index " + std::to_string(vid));
+            insert.Insert(vid);
         }
         if (roots.Empty()) {
             phase.store(Phase::SECOND, std::memory_order_relaxed);
             return;
-        }
-        auto count = graphar::util::GetVertexNum(prefix, edge_info, adjacency);
-        if (count.has_error()) throw IOException(count.status().message());
-        vertex_count = count.value();
-        // Validate every non-excluded input root before execution, even if LIMIT never reads its partition.
-        idx_t checked = 0;
-        for (auto vid : root_ids) {
-            if (checked++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
-            if ((vid < 0 || vid >= vertex_count) && (!excluded || !excluded->Contains(vid)))
-                throw IOException("Invalid GraphAr vertex index " + std::to_string(vid));
         }
         max_threads = workers;
         root_reader.emplace(roots);

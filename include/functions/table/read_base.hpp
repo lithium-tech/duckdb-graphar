@@ -127,7 +127,8 @@ public:
         bind_data.function_name = function_name;
         bind_data.flatten_prop_names = std::move(names);
         bind_data.type_info = type_info;
-        bind_data.counts = std::make_shared<GraphArCounts>(type_info, prefix);
+        // A catalog hop already holds the table snapshot's counts.
+        if (!bind_data.counts) bind_data.counts = std::make_shared<GraphArCounts>(type_info, prefix);
         if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info)) {
             const auto& vertex_info = std::get<std::shared_ptr<graphar::VertexInfo>>(type_info);
             bind_data.params = {vertex_info->GetType()};

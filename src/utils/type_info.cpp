@@ -12,8 +12,9 @@ namespace duckdb {
 namespace {
 int64_t ReadCount(graphar::Result<graphar::IdType> result) {
     if (result.has_error()) throw IOException(result.status().message());
-    if (result.value() < 0) throw IOException("Negative GraphAr count");
-    return result.value();
+    const auto count = result.value();
+    if (count < 0) throw IOException("Negative GraphAr count");
+    return count;
 }
 }  // namespace
 
@@ -53,13 +54,12 @@ int64_t GraphArCounts::VertexCount(graphar::AdjListType adjacency) {
 int64_t GraphArCounts::EdgeCount(graphar::AdjListType adjacency, int64_t chunk) {
     VertexCount(adjacency);
     LayoutCounts* layout;
-    std::shared_ptr<CountEntry> entry;
+    CountEntry* entry;
     {
         std::lock_guard<std::mutex> guard(lock);
         layout = &layouts.at(adjacency);
-        auto it = layout->edges.find(chunk);
-        if (it == layout->edges.end()) it = layout->edges.emplace(chunk, std::make_shared<CountEntry>()).first;
-        entry = it->second;
+        // Entries live for the snapshot; rehashing does not invalidate references to them.
+        entry = &layout->edges.try_emplace(chunk).first->second;
     }
     std::call_once(entry->once, [&] {
         const auto count = ReadCount(

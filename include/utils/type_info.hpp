@@ -12,8 +12,8 @@ namespace duckdb {
 
 using TypeInfoPtr = std::variant<std::shared_ptr<graphar::VertexInfo>, std::shared_ptr<graphar::EdgeInfo>>;
 
-static const graphar::PropertyGroupVector& GetPropertyGroups(TypeInfoPtr& type_info) {
-    return std::visit([&](auto& t) -> const graphar::PropertyGroupVector& { return t->GetPropertyGroups(); },
+inline const graphar::PropertyGroupVector& GetPropertyGroups(const TypeInfoPtr& type_info) {
+    return std::visit([](const auto& t) -> const graphar::PropertyGroupVector& { return t->GetPropertyGroups(); },
                       type_info);
 }
 
@@ -36,7 +36,7 @@ private:
     };
     struct LayoutCounts {
         CountEntry vertices;
-        std::unordered_map<int64_t, std::shared_ptr<CountEntry>> edges;
+        std::unordered_map<int64_t, CountEntry> edges;
         int64_t partitions = 0;
         int64_t loaded = 0;
         int64_t rows = 0;

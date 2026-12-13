@@ -60,8 +60,8 @@ unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableF
     const auto& bind = input.bind_data->Cast<TwoHopBindData>();
     usage_analytics::EmitGraphOperationEvent(context, GetFunctionName(), bind.GetTableName());
     return make_uniq<graphar_scan::HopScanGlobal>(
-        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.vids, bind.excluded_vids,
-        vector<LogicalType>{LogicalType::BIGINT, LogicalType::BIGINT},
+        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), *bind.GetCounts(), bind.vids,
+        bind.excluded_vids, vector<LogicalType>{LogicalType::BIGINT, LogicalType::BIGINT},
         vector<std::string>{SRC_GID_COLUMN, DST_GID_COLUMN}, input.column_ids, vector<column_t>{}, nullptr, true);
 }
 
