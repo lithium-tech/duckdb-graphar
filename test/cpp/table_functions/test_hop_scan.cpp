@@ -272,6 +272,9 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
         REQUIRE(result->template Collection<>().GetValue(0, 0).template GetValue<int64_t>() == expected);
     };
     count("SELECT count(*) FROM (SELECT * FROM two_hop" + args + " LIMIT 1)", 1);
+    auto limited = this->conn.Query("SELECT * FROM read_hop" + args + " LIMIT 1");
+    limited->ThrowIfError();
+    REQUIRE(limited->Collection().Count() == 1);
     count("SELECT count(*) FROM two_hop" + args, 27);
     const std::string multi = "('" + path + "', src='Person', type='knows', dst='Person', vids=[0,2,6,2])";
     // Root tasks span partitions 0 and 1, plus an empty partition; the final frontier excludes all roots.
@@ -285,6 +288,9 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
     REQUIRE(missing->HasError());
     REQUIRE(missing->GetError().find("requires edge_filter") != std::string::npos);
     const auto filtered_args = args.substr(0, args.size() - 1) + ", edge_filter='weight=1')";
+    limited = this->conn.Query("SELECT * FROM read_hop_filtered" + filtered_args + " LIMIT 1");
+    limited->ThrowIfError();
+    REQUIRE(limited->Collection().Count() == 1);
     count("SELECT count(*) FROM read_hop_filtered" + filtered_args, 10);
     count("SELECT count(*) FROM read_hop_filtered" + filtered_args + " WHERE _graphArSrcIndex<>0", 8);
     // Rejecting 0->3 also prevents expansion of vertex 3.
@@ -321,6 +327,37 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
         REQUIRE(duckdb::Expression::Equals(before.predicate, after.predicate));
     };
     check_plan("SELECT _graphArDstIndex FROM read_hop_filtered" + filtered_args + " WHERE _graphArSrcIndex<>0");
+
+    // One root file spans multiple output vectors. Its reader may resume on another worker
+    // after a previous vector has been passed to the downstream pipeline.
+    const int64_t root_degree = 2 * STANDARD_VECTOR_SIZE + 17;
+    edges.clear();
+    for (int64_t weight = 1; weight <= root_degree; ++weight) {
+        edges.emplace_back(0, 1,
+                           std::unordered_map<std::string, PropertyValue>{
+                               {"weight", weight}, {"label", "root relationship " + std::to_string(weight)}});
+    }
+    edges.emplace_back(1, 2,
+                       std::unordered_map<std::string, PropertyValue>{{"weight", root_degree + 1},
+                                                                      {"label", std::string("second relationship")}});
+    EdgesSchema long_root("Person", "knows", "Person", root_degree + 1, true,
+                          {{"weight", "int64", false, false}, {"label", "string", false, false}}, edges, 8);
+    const auto long_folder =
+        this->CreateTestGraph("hop_long_root", {{"Person", 2, {{"id", "int64", false, true}}, vertices}}, {long_root});
+    const auto long_args = "('" + long_folder +
+                           "/hop_long_root.graph.yaml', src='Person', type='knows', "
+                           "dst='Person', vid=0)";
+    const auto long_filtered = long_args.substr(0, long_args.size() - 1) + ", edge_filter='weight>0')";
+    for (const auto& source : {"read_hop" + long_args, "read_hop_filtered" + long_filtered}) {
+        auto first = this->conn.Query("SELECT * FROM " + source + " LIMIT 1");
+        first->ThrowIfError();
+        REQUIRE(first->Collection().Count() == 1);
+        count("SELECT count(*) FROM " + source, root_degree + 1);
+        count("SELECT count(*) FROM " + source +
+                  " WHERE _graphArSrcIndex=0 AND label=('root relationship ' || weight::VARCHAR)",
+              root_degree);
+        count("SELECT count(DISTINCT weight) FROM " + source, root_degree + 1);
+    }
 }
 
 // A phase-two topology file is not an input of property-only or metadata-only scans.

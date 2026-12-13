@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 
 namespace duckdb {
 //-------------------------------------------------------------------
@@ -15,7 +16,6 @@ namespace duckdb {
 //-------------------------------------------------------------------
 void ReadVertices::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
                                std::shared_ptr<graphar::VertexInfo> vertex_info, ReadBindData& bind_data) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadVertices::SetBindData");
     if (vertex_info->GetChunkSize() <= 0) throw BinderException("Invalid GraphAr chunk size");
     ReadBase::SetBindData(graph_info, vertex_info, bind_data, GetFunctionName(), {GID_COLUMN_INTERNAL});
 }
@@ -24,16 +24,11 @@ void ReadVertices::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
 //-------------------------------------------------------------------
 unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctionBindInput& input,
                                             vector<LogicalType>& return_types, vector<Identifier>& names) {
-    bool time_logging = GraphArSettings::is_time_logging(context);
-
-    ScopedTimer t("Bind");
-
-    DUCKDB_GRAPHAR_LOG_DEBUG("ReadVertices::Bind Parse parameters");
+    std::optional<ScopedTimer> timer;
+    if (GraphArSettings::is_time_logging(context)) timer.emplace("Bind");
 
     const auto file_path = StringValue::Get(input.inputs[0]);
     const std::string v_type = StringValue::Get(input.named_parameters.at("type"));
-
-    DUCKDB_GRAPHAR_LOG_DEBUG("Get type " + v_type + '\n' + "Load Graph Info and Vertex Info");
 
     auto bind_data = make_uniq<ReadBindData>();
     auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
@@ -48,8 +43,6 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
         throw BinderException("No vertices of this type");
     }
 
-    DUCKDB_GRAPHAR_LOG_DEBUG("Fill bind data");
-
     SetBindData(graph_info, vertex_info, *bind_data);
     bind_data->SetTableName(file_path);
 
@@ -58,10 +51,7 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
                    std::back_inserter(return_types),
                    [](const auto& return_type) { return GraphArFunctions::graphArT2duckT(return_type); });
 
-    DUCKDB_GRAPHAR_LOG_DEBUG("Bind finish");
-    if (time_logging) {
-        t.print();
-    }
+    if (timer) timer->print();
 
     return bind_data;
 }

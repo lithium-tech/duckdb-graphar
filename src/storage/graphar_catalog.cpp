@@ -3,7 +3,6 @@
 #include "storage/graphar_schema_entry.hpp"
 #include "usage_analytics/system_info.h"
 #include "usage_analytics/usage_analytics.h"
-#include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 
 #include <duckdb/catalog/catalog_search_path.hpp>
@@ -18,7 +17,6 @@ GraphArCatalog::GraphArCatalog(AttachedDatabase& db_p, const std::string& path_,
                                std::shared_ptr<graphar::GraphInfo>& graph_info_, ClientContext& context,
                                const std::string& database_name)
     : Catalog(db_p), path(path_), graph_info(graph_info_) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArCatalog::GraphArCatalog");
     CatalogSearchEntry entry(Identifier(database_name), Identifier("main"));
     ClientData::Get(context).catalog_search_path->Set({entry}, CatalogSetPathType::SET_DIRECTLY);
     usage_analytics::EnsureInitialized(context);
@@ -33,7 +31,6 @@ GraphArCatalog::GraphArCatalog(AttachedDatabase& db_p, const std::string& path_,
 GraphArCatalog::~GraphArCatalog() = default;
 
 void GraphArCatalog::Initialize(bool load_builtin) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArCatalog::Initialize");
     CreateSchemaInfo info;
     main_schema = make_uniq<GraphArSchemaEntry>(*this, info);
 }
@@ -50,7 +47,6 @@ optional_ptr<CatalogEntry> GraphArCatalog::CreateSchema(CatalogTransaction trans
 }
 
 void GraphArCatalog::ScanSchemas(ClientContext& context, std::function<void(SchemaCatalogEntry&)> callback) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArCatalog::ScanSchemas");
     callback(*main_schema);
 }
 

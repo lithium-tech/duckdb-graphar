@@ -1,7 +1,5 @@
 #include "storage/graphar_schema_entry.hpp"
 
-#include "utils/global_log_manager.hpp"
-
 #include <duckdb/catalog/catalog_transaction.hpp>
 #include <duckdb/catalog/entry_lookup_info.hpp>
 
@@ -29,8 +27,7 @@ optional_ptr<CatalogEntry> GraphArSchemaEntry::CreateIndex(CatalogTransaction tr
 }
 
 optional_ptr<CatalogEntry> GraphArSchemaEntry::CreateView(CatalogTransaction transaction, CreateViewInfo& info) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArSchemaEntry::CreateView");
-    return tables.CreateNewEntry(info);
+    return tables.CreateNewEntry(transaction, info);
 }
 
 optional_ptr<CatalogEntry> GraphArSchemaEntry::CreateType(CatalogTransaction transaction, CreateTypeInfo& info) {
@@ -78,7 +75,6 @@ static bool CatalogTypeIsSupported(CatalogType type) {
 
 void GraphArSchemaEntry::Scan(ClientContext& context, CatalogType type,
                               const std::function<void(CatalogEntry&)>& callback) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArSchemaEntry::Scan");
     if (!CatalogTypeIsSupported(type)) {
         return;
     }
@@ -91,7 +87,6 @@ void GraphArSchemaEntry::Scan(CatalogType type, const std::function<void(Catalog
 
 optional_ptr<CatalogEntry> GraphArSchemaEntry::LookupEntry(CatalogTransaction transaction,
                                                            const EntryLookupInfo& lookup_info) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArSchemaEntry::LookupEntry");
     auto type = lookup_info.GetCatalogType();
     if (!CatalogTypeIsSupported(type)) {
         return nullptr;

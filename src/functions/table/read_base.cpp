@@ -1,45 +1,30 @@
 #include "functions/table/read_base.hpp"
 
 #include <charconv>
-#include <cmath>
-#include <cstdlib>
 #include <exception>
 #include <mini-yaml/yaml/Yaml.hpp>
-#include <type_traits>
 
 namespace duckdb {
 namespace {
 
 template <typename T>
-bool TryParseNumber(const std::string& s, T& out) {
-    if constexpr (std::is_integral_v<T>) {
-        auto begin = s.data();
-        const auto end = begin + s.size();
-        // from_chars accepts a minus sign but not the previously supported leading plus.
-        if (begin != end && *begin == '+') {
-            ++begin;
-            if (begin != end && *begin == '-') return false;
-        }
-        const auto result = std::from_chars(begin, end, out);
-        return result.ec == std::errc{} && result.ptr == end;
-    } else {
-        const char* start = s.c_str();
-        char* end = nullptr;
-        if constexpr (std::is_same_v<T, float>) {
-            out = std::strtof(start, &end);
-        } else {
-            static_assert(std::is_same_v<T, double>);
-            out = std::strtod(start, &end);
-        }
-        return end != start && *end == '\0' && std::isfinite(out);
+bool TryParseInteger(const std::string& s, T& out) {
+    auto begin = s.data();
+    const auto end = begin + s.size();
+    // from_chars accepts a minus sign but not the previously supported leading plus.
+    if (begin != end && *begin == '+') {
+        ++begin;
+        if (begin != end && *begin == '-') return false;
     }
+    const auto result = std::from_chars(begin, end, out);
+    return result.ec == std::errc{} && result.ptr == end;
 }
 
 template <typename T>
-bool ValidateAndConvertNumericStats(const std::string& min_str, const std::string& max_str, Value& out_min,
+bool ValidateAndConvertIntegerStats(const std::string& min_str, const std::string& max_str, Value& out_min,
                                     Value& out_max, Value (*creator)(T)) {
     T min_val, max_val;
-    if (!TryParseNumber(min_str, min_val) || !TryParseNumber(max_str, max_val) || min_val > max_val) {
+    if (!TryParseInteger(min_str, min_val) || !TryParseInteger(max_str, max_val) || min_val > max_val) {
         return false;
     }
     out_min = creator(min_val);
@@ -51,16 +36,13 @@ bool ValidateAndConvertStats(const std::string& min_str, const std::string& max_
                              Value& out_min, Value& out_max) {
     switch (duck_type.id()) {
         case LogicalTypeId::SMALLINT:
-            return ValidateAndConvertNumericStats<int16_t>(min_str, max_str, out_min, out_max, Value::SMALLINT);
+            return ValidateAndConvertIntegerStats<int16_t>(min_str, max_str, out_min, out_max, Value::SMALLINT);
         case LogicalTypeId::INTEGER:
-            return ValidateAndConvertNumericStats<int32_t>(min_str, max_str, out_min, out_max, Value::INTEGER);
+            return ValidateAndConvertIntegerStats<int32_t>(min_str, max_str, out_min, out_max, Value::INTEGER);
         case LogicalTypeId::BIGINT:
-            return ValidateAndConvertNumericStats<int64_t>(min_str, max_str, out_min, out_max, Value::BIGINT);
-        case LogicalTypeId::FLOAT:
-            return ValidateAndConvertNumericStats<float>(min_str, max_str, out_min, out_max, Value::FLOAT);
-        case LogicalTypeId::DOUBLE:
-            return ValidateAndConvertNumericStats<double>(min_str, max_str, out_min, out_max, Value::DOUBLE);
+            return ValidateAndConvertIntegerStats<int64_t>(min_str, max_str, out_min, out_max, Value::BIGINT);
         default:
+            // YAML floating-point bounds do not guarantee conservative DuckDB ordering (NaN, rounding).
             return false;
     }
 }
@@ -102,15 +84,15 @@ void ReadBindData::LoadStatistics() {
                     Value typed_min, typed_max;
                     if (ValidateAndConvertStats(min_val, max_val, duck_type, typed_min, typed_max)) {
                         auto& stats = stats_map.at(column_name);
+                        stats.min_val = std::move(typed_min);
+                        stats.max_val = std::move(typed_max);
                         stats.has_min_max = true;
-                        stats.min_val = typed_min;
-                        stats.max_val = typed_max;
                     }
                 }
             }
         }
-    } catch (const std::exception& e) {
-        DUCKDB_GRAPHAR_LOG_DEBUG("Failed to parse YAML statistics: " + std::string(e.what()));
+    } catch (const std::exception&) {
+        // Statistics are optional; retain unknown bounds for unparsed columns.
     }
 }
 

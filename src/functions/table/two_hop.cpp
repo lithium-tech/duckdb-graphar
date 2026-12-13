@@ -3,7 +3,6 @@
 #include "readers/adjacency_scan.hpp"
 #include "readers/scan_spec.hpp"
 #include "utils/func.hpp"
-#include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 
 namespace duckdb {
@@ -12,8 +11,6 @@ namespace duckdb {
 //-------------------------------------------------------------------
 unique_ptr<FunctionData> TwoHop::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::BindGraphPath");
-
     auto bind_data = make_uniq<TwoHopBindData>();
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -21,8 +18,6 @@ unique_ptr<FunctionData> TwoHop::BindGraphPath(ClientContext& context, TableFunc
 
 unique_ptr<FunctionData> TwoHop::BindEdgePath(ClientContext& context, TableFunctionBindInput& input,
                                               vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::BindEdgePath");
-
     auto bind_data = make_uniq<TwoHopBindData>();
     HopBase::SetBindDataByEdgePath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -30,8 +25,6 @@ unique_ptr<FunctionData> TwoHop::BindEdgePath(ClientContext& context, TableFunct
 
 unique_ptr<FunctionData> TwoHop::BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                  vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::BindEdgeCatalog");
-
     auto bind_data = make_uniq<TwoHopBindData>();
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -40,8 +33,6 @@ unique_ptr<FunctionData> TwoHop::BindEdgeCatalog(ClientContext& context, TableFu
 unique_ptr<FunctionData> TwoHop::FinishBind(ClientContext& context, TableFunctionBindInput& input,
                                             unique_ptr<TwoHopBindData> bind_data, vector<LogicalType>& return_types,
                                             vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::FinishBind");
-
     HopBase::SetTwoHopBindData(input, *bind_data);
 
     return_types.push_back(LogicalType::BIGINT);
@@ -55,8 +46,6 @@ unique_ptr<FunctionData> TwoHop::FinishBind(ClientContext& context, TableFunctio
 // Init
 //-------------------------------------------------------------------
 unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableFunctionInitInput& input) {
-    DUCKDB_GRAPHAR_LOG_TRACE("TwoHop::Init");
-
     const auto& bind = input.bind_data->Cast<TwoHopBindData>();
     usage_analytics::EmitGraphOperationEvent(context, GetFunctionName(), bind.GetTableName());
     return make_uniq<graphar_scan::HopScanGlobal>(
@@ -74,8 +63,7 @@ unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext& context,
 }
 
 void TwoHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(
-        context, input.global_state->Cast<graphar_scan::HopScanGlobal>(), input, output);
+    input.global_state->Cast<graphar_scan::HopScanGlobal>().Execute(context, input, output);
 }
 
 void TwoHop::SetTableFunctionParamsCommon(TableFunction& fun) {

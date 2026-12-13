@@ -53,7 +53,7 @@ struct GroupProjection {
 
 class GraphScanLayout {
 public:
-    enum class AcquireResult { TASK, BLOCKED, FINISHED };
+    enum class AcquireResult { TASK, FINISHED };
 
     GraphScanLayout(ClientContext& context, const std::shared_ptr<graphar::EdgeInfo>& info,
                     const std::string& graph_prefix, graphar::AdjListType layout, const vector<LogicalType>& types,
@@ -571,46 +571,55 @@ public:
     template <class Global>
     void Execute(ClientContext& context, Global& global, TableFunctionInput& input, DataChunk& output) {
         while (true) {
-            // Rejected windows do not return control to DuckDB for cancellation.
-            context.InterruptCheck();
             if (!has_task) {
+                context.InterruptCheck();
                 const auto acquired = global.Acquire(context, task, root_task, input, task_id);
                 if (acquired != GraphScanLayout::AcquireResult::TASK) {
                     output.SetChildCardinality(0);
-                    if (acquired == GraphScanLayout::AcquireResult::BLOCKED) {
-                        input.async_result = SourceResultType::BLOCKED;
-                    }
                     return;
                 }
-                global.PruneTask(context, task, root_task);
-                if (task.ranges.empty()) {
-                    FinishTask(context, global);
-                    continue;
-                }
-                // Parked workers need no vector buffers or expression executor.
-                if (!initialized) {
-                    scan.Initialize(context, global.scan_types);
-                    initialized = true;
-                    candidate_selection.Initialize(STANDARD_VECTOR_SIZE);
-                    if (global.excluded) mask_selection.Initialize(STANDARD_VECTOR_SIZE);
-                    for (const auto& filter : global.native_filters) {
-                        native_states.push_back(TableFilterState::Initialize(context, *filter.filter));
-                    }
-                    if (global.predicate) {
-                        filter_selection.Initialize(STANDARD_VECTOR_SIZE);
-                        predicate = global.predicate->Copy();
-                        executor = make_uniq<ExpressionExecutor>(context, *predicate);
-                    }
-                }
-                has_task = true;
-                range_index = 0;
-                window_index = 0;
-                position = task.ranges.front().first;
+                StartTask(context, global);
             }
-            if (range_index == task.ranges.size()) {
-                FinishTask(context, global);
-                continue;
+            if (ReadTask<false>(context, global, output)) return;
+            ResetTask(context);
+            global.Complete(context, root_task, neighbors);
+        }
+    }
+
+private:
+    friend class HopScanGlobal;
+
+    void StartTask(ClientContext& context, GraphScanLayout& global) {
+        global.PruneTask(context, task, root_task);
+        range_index = 0;
+        window_index = 0;
+        has_task = true;
+        if (task.ranges.empty()) return;
+        // Workers without a task need no vector buffers or expression executor.
+        if (!initialized) {
+            scan.Initialize(context, global.scan_types);
+            initialized = true;
+            candidate_selection.Initialize(STANDARD_VECTOR_SIZE);
+            if (global.excluded) mask_selection.Initialize(STANDARD_VECTOR_SIZE);
+            for (const auto& filter : global.native_filters) {
+                native_states.push_back(TableFilterState::Initialize(context, *filter.filter));
             }
+            if (global.predicate) {
+                filter_selection.Initialize(STANDARD_VECTOR_SIZE);
+                predicate = global.predicate->Copy();
+                executor = make_uniq<ExpressionExecutor>(context, *predicate);
+            }
+        }
+        position = task.ranges.front().first;
+    }
+
+    bool TaskDone() const { return range_index == task.ranges.size(); }
+
+    template <bool detached_output>
+    bool ReadTask(ClientContext& context, GraphScanLayout& global, DataChunk& output) {
+        while (!TaskDone()) {
+            // Rejected windows do not return control to DuckDB for cancellation.
+            context.InterruptCheck();
             // Do not evaluate predicates outside the CSR selection.
             position = std::max(position, task.ranges[range_index].first);
             while (task.scan_windows[window_index].second <= position) ++window_index;
@@ -731,13 +740,21 @@ public:
                 }
             }
             for (idx_t i = 0; i < global.output_mapping.size(); ++i) {
-                output.data[i].Reference(scan.data[global.output_mapping[i]]);
+                auto& source = scan.data[global.output_mapping[i]];
+                if constexpr (detached_output) {
+                    // A shared root reader can resume while the previous output is still in the pipeline.
+                    VectorOperations::Copy(source, output.data[i], selected, 0, 0);
+                } else {
+                    output.data[i].Reference(source);
+                }
             }
             output.SetChildCardinality(selected);
-            return;
+            return true;
         }
+        return false;
     }
 
+public:
     VidMembershipPruner& PlanningMembership(ClientContext& context, const std::vector<const Expression*>& expressions) {
         if (!planning_membership) planning_membership.emplace(context, expressions);
         return *planning_membership;
@@ -758,9 +775,7 @@ public:
         auto& result = input.operator_metrics;
         result.AddExtraInfo("GraphAr layout", state.layout_name);
         result.AddExtraInfo("GraphAr reader", state.backend_name);
-        for (auto& cursor : state.cursors) {
-            if (cursor) cursor->GetMetrics(input.context, state.metrics);
-        }
+        state.CollectMetrics(input.context);
         result.rows_scanned += state.metrics.rows_scanned;
         result.row_groups_scanned += state.metrics.row_groups_scanned;
         // DuckDB merges this metric across workers by maximum, not by sum.
@@ -771,16 +786,26 @@ public:
     }
 
 private:
-    template <class Global>
-    void FinishTask(ClientContext& context, Global& global) {
+    void CollectMetrics(ClientContext& context) {
         for (auto& cursor : cursors) {
             if (cursor) cursor->GetMetrics(context, metrics);
         }
+    }
+
+    void TransferMetrics(ClientContext& context, GraphScanLocal& target) {
+        CollectMetrics(context);
+        target.metrics.rows_scanned += metrics.rows_scanned;
+        target.metrics.row_groups_scanned += metrics.row_groups_scanned;
+        target.metrics.total_row_groups_to_scan += metrics.total_row_groups_to_scan;
+        metrics.ResetMetrics();
+    }
+
+    void ResetTask(ClientContext& context) {
+        CollectMetrics(context);
         if (initialized) scan.Reset();
         for (auto& cursor : cursors) cursor.reset();
         task = ScanTask{};
         has_task = false;
-        global.Complete(context, root_task, neighbors);
     }
 
     ExecutionContext execution;

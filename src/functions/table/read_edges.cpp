@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 
 namespace duckdb {
 //-------------------------------------------------------------------
@@ -15,7 +16,6 @@ namespace duckdb {
 //-------------------------------------------------------------------
 void ReadEdges::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
                             std::shared_ptr<graphar::EdgeInfo> edge_info, ReadBindData& bind_data) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::SetBindData");
     if (edge_info->GetSrcChunkSize() <= 0 || edge_info->GetDstChunkSize() <= 0 || edge_info->GetChunkSize() <= 0) {
         throw BinderException("Invalid GraphAr chunk size");
     }
@@ -26,21 +26,15 @@ void ReadEdges::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
 //-------------------------------------------------------------------
 unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBindInput& input,
                                          vector<LogicalType>& return_types, vector<Identifier>& names) {
-    bool time_logging = GraphArSettings::is_time_logging(context);
-
-    ScopedTimer t("Bind");
-
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadEdges::Bind Parse parameters");
+    std::optional<ScopedTimer> timer;
+    if (GraphArSettings::is_time_logging(context)) timer.emplace("Bind");
 
     const auto file_path = StringValue::Get(input.inputs[0]);
     const std::string src_type = StringValue::Get(input.named_parameters.at("src"));
     const std::string dst_type = StringValue::Get(input.named_parameters.at("dst"));
     const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
 
-    DUCKDB_GRAPHAR_LOG_DEBUG(src_type + "--" + e_type + "->" + dst_type + "\nLoad Graph Info and Edge Info");
-
     auto bind_data = make_uniq<ReadBindData>();
-    DUCKDB_GRAPHAR_LOG_DEBUG("file path " + file_path);
     auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
     if (maybe_graph_info.has_error()) {
         throw IOException("Failed to load graph info from path: %s", file_path);
@@ -52,8 +46,6 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
         throw BinderException("Edges of this type are not found");
     }
 
-    DUCKDB_GRAPHAR_LOG_DEBUG("Fill bind data");
-
     SetBindData(graph_info, edge_info, *bind_data);
     bind_data->SetTableName(file_path);
 
@@ -62,10 +54,7 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
                    std::back_inserter(return_types),
                    [](const auto& return_type) { return GraphArFunctions::graphArT2duckT(return_type); });
 
-    DUCKDB_GRAPHAR_LOG_DEBUG("Bind finish");
-    if (time_logging) {
-        t.print();
-    }
+    if (timer) timer->print();
 
     return bind_data;
 }

@@ -65,8 +65,6 @@ static void BindHopPredicate(ClientContext& context, TableFunctionBindInput& inp
 //-------------------------------------------------------------------
 unique_ptr<FunctionData> ReadHopFiltered::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                         vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::BindGraphPath");
-
     auto bind_data = make_uniq<ReadHopFilteredBindData>();
 
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
@@ -76,8 +74,6 @@ unique_ptr<FunctionData> ReadHopFiltered::BindGraphPath(ClientContext& context, 
 unique_ptr<FunctionData> ReadHopFiltered::BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                           vector<LogicalType>& return_types,
                                                           vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::BindEdgeCatalog");
-
     auto bind_data = make_uniq<ReadHopFilteredBindData>();
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -86,8 +82,6 @@ unique_ptr<FunctionData> ReadHopFiltered::BindEdgeCatalog(ClientContext& context
 unique_ptr<FunctionData> ReadHopFiltered::FinishBind(ClientContext& context, TableFunctionBindInput& input,
                                                      unique_ptr<ReadHopFilteredBindData> bind_data,
                                                      vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHopFiltered::FinishBind");
-
     HopBase::SetTwoHopBindData(input, *bind_data);
 
     ReadBase::SetBindData(bind_data->graph_info, bind_data->edge_info, *bind_data, GetFunctionName(),
@@ -148,8 +142,7 @@ unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext&
 }
 
 void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(
-        context, input.global_state->Cast<graphar_scan::HopScanGlobal>(), input, output);
+    input.global_state->Cast<graphar_scan::HopScanGlobal>().Execute(context, input, output);
 }
 
 }  // namespace duckdb

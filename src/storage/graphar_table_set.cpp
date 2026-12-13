@@ -4,12 +4,17 @@
 #include "functions/table/read_vertices.hpp"
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_schema_entry.hpp"
+#include "storage/graphar_transaction.hpp"
 #include "utils/func.hpp"
 
+#include <duckdb/catalog/catalog_transaction.hpp>
 #include <duckdb/catalog/entry_lookup_info.hpp>
 #include <duckdb/common/exception/catalog_exception.hpp>
+#include <duckdb/common/exception/transaction_exception.hpp>
+#include <duckdb/main/client_context.hpp>
 #include <duckdb/parser/parsed_data/create_table_info.hpp>
 #include <duckdb/parser/parsed_data/create_view_info.hpp>
+#include <duckdb/transaction/transaction_context.hpp>
 
 namespace duckdb {
 namespace {
@@ -26,21 +31,49 @@ void GraphArTableSet::Scan(ClientContext&, const std::function<void(CatalogEntry
     std::lock_guard<std::mutex> guard(entry_lock);
     LoadEntries();
     for (auto& entry : table_entries) callback(*entry.second);
-    for (auto& entry : view_entries) callback(*entry.second);
+    for (auto& entry : view_entries) {
+        if (!entry.second.pending_owner) callback(*entry.second.entry);
+    }
 }
 
-optional_ptr<CatalogEntry> GraphArTableSet::CreateNewEntry(CreateViewInfo& info) {
+optional_ptr<CatalogEntry> GraphArTableSet::CreateNewEntry(CatalogTransaction transaction, CreateViewInfo& info) {
     std::lock_guard<std::mutex> guard(entry_lock);
     LoadEntries();
     const auto& view_name = info.GetViewName().GetIdentifierName();
-    if (table_entries.find(view_name) != table_entries.end() || view_entries.find(view_name) != view_entries.end()) {
+    const auto existing = view_entries.find(view_name);
+    // A concurrent creation reserves the name until commit or rollback. It is not a visible view yet.
+    if (existing != view_entries.end() && existing->second.pending_owner) {
+        throw TransactionException("Concurrent GraphAr view creation: %s", view_name);
+    }
+    if (table_entries.find(view_name) != table_entries.end() || existing != view_entries.end()) {
         if (info.on_conflict == OnCreateConflict::IGNORE_ON_CONFLICT) return nullptr;
         // Do not replace existing entries: this catalog does not support DROP/ALTER.
         throw CatalogException("GraphAr catalog entry already exists: %s", view_name);
     }
-    auto view = make_shared_ptr<ViewCatalogEntry>(schema.ParentCatalog(), schema, info);
-    view_entries.emplace(view_name, view);
-    return view.get();
+    if (!transaction.GetContext().transaction.IsAutoCommit()) {
+        throw NotImplementedException(
+            "GraphAr CREATE VIEW requires autocommit; create transactional views in a DuckDB catalog");
+    }
+    auto& owner = transaction.transaction->Cast<GraphArTransaction>();
+    auto view = make_uniq<ViewCatalogEntry>(schema.ParentCatalog(), schema, info);
+    // Reserve the name now; commit publishes it without allocation or moving the catalog entry.
+    auto& entry = view_entries.emplace(view_name, ViewEntry{std::move(view), &owner}).first->second;
+    owner.pending_views = this;
+    return entry.entry.get();
+}
+
+void GraphArTableSet::FinishTransaction(GraphArTransaction& transaction, bool commit) {
+    std::lock_guard<std::mutex> guard(entry_lock);
+    for (auto it = view_entries.begin(); it != view_entries.end();) {
+        if (it->second.pending_owner != &transaction) {
+            ++it;
+        } else if (commit) {
+            it->second.pending_owner = nullptr;
+            ++it;
+        } else {
+            it = view_entries.erase(it);
+        }
+    }
 }
 
 template <typename InfoVector>
@@ -90,7 +123,7 @@ optional_ptr<CatalogEntry> GraphArTableSet::GetEntry(ClientContext&, const Entry
     auto table = table_entries.find(name);
     if (table != table_entries.end()) return table->second.get();
     auto view = view_entries.find(name);
-    if (view != view_entries.end()) return view->second.get();
+    if (view != view_entries.end() && !view->second.pending_owner) return view->second.entry.get();
     return nullptr;
 }
 

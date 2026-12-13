@@ -15,19 +15,21 @@ Transaction& GraphArTransactionManager::StartTransaction(ClientContext& context)
     return result;
 }
 
-ErrorData GraphArTransactionManager::CommitTransaction(ClientContext&, Transaction& transaction) {
+unique_ptr<GraphArTransaction> GraphArTransactionManager::TakeTransaction(Transaction& transaction) {
     std::lock_guard<std::mutex> l(transaction_lock);
+    auto owned = std::move(transactions.at(transaction));
     transactions.erase(transaction);
+    return owned;
+}
+
+ErrorData GraphArTransactionManager::CommitTransaction(ClientContext&, Transaction& transaction) {
+    auto owned = TakeTransaction(transaction);
+    owned->Commit();
     return ErrorData();
 }
 
 void GraphArTransactionManager::RollbackTransaction(Transaction& transaction) {
-    unique_ptr<GraphArTransaction> owned;
-    {
-        std::lock_guard<std::mutex> l(transaction_lock);
-        owned = std::move(transactions.at(transaction));
-        transactions.erase(transaction);
-    }
+    auto owned = TakeTransaction(transaction);
     owned->Rollback();
 }
 

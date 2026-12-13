@@ -2,7 +2,6 @@
 
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_transaction_manager.hpp"
-#include "utils/global_log_manager.hpp"
 
 #include <duckdb/parser/parsed_data/attach_info.hpp>
 
@@ -11,7 +10,6 @@ namespace duckdb {
 static unique_ptr<Catalog> GraphArAttach(optional_ptr<StorageExtensionInfo> storage_info, ClientContext& context,
                                          AttachedDatabase& db, const string& name, AttachInfo& info,
                                          AttachOptions& attach_options) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArAttach");
     auto maybe_graph_info = graphar::GraphInfo::Load(info.path);
     if (maybe_graph_info.has_error()) {
         throw IOException("Failed to load graph info from path: %s because of %s", info.path,
@@ -23,7 +21,6 @@ static unique_ptr<Catalog> GraphArAttach(optional_ptr<StorageExtensionInfo> stor
 
 static unique_ptr<TransactionManager> GraphArCreateTransactionManager(optional_ptr<StorageExtensionInfo> storage_info,
                                                                       AttachedDatabase& db, Catalog& catalog) {
-    DUCKDB_GRAPHAR_LOG_TRACE("GraphArCreateTransactionManager");
     return make_uniq<GraphArTransactionManager>(db);
 }
 

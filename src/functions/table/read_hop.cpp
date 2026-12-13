@@ -13,8 +13,6 @@ namespace duckdb {
 //-------------------------------------------------------------------
 unique_ptr<FunctionData> ReadHop::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                 vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::BindGraphPath");
-
     auto bind_data = make_uniq<ReadHopBindData>();
 
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
@@ -23,8 +21,6 @@ unique_ptr<FunctionData> ReadHop::BindGraphPath(ClientContext& context, TableFun
 
 unique_ptr<FunctionData> ReadHop::BindEdgePath(ClientContext& context, TableFunctionBindInput& input,
                                                vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::BindEdgePath");
-
     auto bind_data = make_uniq<ReadHopBindData>();
     HopBase::SetBindDataByEdgePath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -32,8 +28,6 @@ unique_ptr<FunctionData> ReadHop::BindEdgePath(ClientContext& context, TableFunc
 
 unique_ptr<FunctionData> ReadHop::BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                   vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::BindEdgeCatalog");
-
     auto bind_data = make_uniq<ReadHopBindData>();
 
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
@@ -43,8 +37,6 @@ unique_ptr<FunctionData> ReadHop::BindEdgeCatalog(ClientContext& context, TableF
 unique_ptr<FunctionData> ReadHop::FinishBind(ClientContext& context, TableFunctionBindInput& input,
                                              unique_ptr<ReadHopBindData> bind_data, vector<LogicalType>& return_types,
                                              vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ReadHop::FinishBind");
-
     HopBase::SetTwoHopBindData(input, *bind_data);
 
     ReadBase::SetBindData(bind_data->graph_info, bind_data->edge_info, *bind_data, GetFunctionName(),
@@ -108,8 +100,7 @@ unique_ptr<LocalTableFunctionState> ReadHop::InitLocalWrapper(ExecutionContext& 
 }
 
 void ReadHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(
-        context, input.global_state->Cast<graphar_scan::HopScanGlobal>(), input, output);
+    input.global_state->Cast<graphar_scan::HopScanGlobal>().Execute(context, input, output);
 }
 
 }  // namespace duckdb

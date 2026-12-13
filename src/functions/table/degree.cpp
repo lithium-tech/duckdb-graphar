@@ -4,7 +4,6 @@
 #include "readers/scan_spec.hpp"
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
-#include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 #include "utils/type_info.hpp"
 
@@ -48,6 +47,7 @@ struct DegreeScanState final : GlobalTableFunctionState {
     unique_ptr<ExpressionExecutor> executor;
     SelectionVector predicate_selection;
     DataChunk scan;
+    bool time_logging = false;
 };
 
 void ReadDegrees(OffsetReader& reader, int64_t start, idx_t count, int64_t* output) {
@@ -105,11 +105,8 @@ unique_ptr<NodeStatistics> DegreeCardinality(ClientContext&, const FunctionData*
 
 unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindInput& input,
                                       vector<LogicalType>& return_types, vector<Identifier>& names) {
-    const bool time_logging = GraphArSettings::is_time_logging(context);
-
-    ScopedTimer t("Bind");
-
-    DUCKDB_GRAPHAR_LOG_TRACE("Degree::Bind");
+    std::optional<ScopedTimer> timer;
+    if (GraphArSettings::is_time_logging(context)) timer.emplace("Bind");
 
     const auto file_path = StringValue::Get(input.inputs[0]);
     const std::string src_type = StringValue::Get(input.named_parameters.at("src"));
@@ -151,10 +148,7 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
 
     usage_analytics::EmitGraphOperationEvent(context, "degree", file_path);
 
-    DUCKDB_GRAPHAR_LOG_DEBUG("Degree::Bind finish");
-    if (time_logging) {
-        t.print();
-    }
+    if (timer) timer->print();
 
     return bind_data;
 }
@@ -163,6 +157,7 @@ unique_ptr<GlobalTableFunctionState> Degree::InitGlobal(ClientContext& context, 
     const auto& bind = input.bind_data->Cast<DegreeBindData>();
     auto spec = graphar_scan::BuildScanSpec(input, 1);
     auto state = make_uniq<DegreeScanState>();
+    state->time_logging = GraphArSettings::is_time_logging(context);
     state->domain = std::move(spec.domains[0]);
     state->domain.Intersect(graphar_scan::VidRanges({{0, bind.vertex_count}}));
     if (state->domain.Empty()) return state;
@@ -203,9 +198,9 @@ unique_ptr<GlobalTableFunctionState> Degree::InitGlobal(ClientContext& context, 
 }
 
 void Degree::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    const bool time_logging = GraphArSettings::is_time_logging(context);
-    ScopedTimer timer("Execute");
     auto& state = input.global_state->Cast<DegreeScanState>();
+    std::optional<ScopedTimer> timer;
+    if (state.time_logging) timer.emplace("Execute");
     const auto& ranges = state.domain.Ranges();
     while (state.range_index < ranges.size()) {
         context.InterruptCheck();
@@ -257,11 +252,11 @@ void Degree::Execute(ClientContext& context, TableFunctionInput& input, DataChun
             output.data[i].Reference(state.scan.data[state.output_mapping[i]]);
         }
         output.SetChildCardinality(selected);
-        if (time_logging) timer.print();
+        if (timer) timer->print();
         return;
     }
     output.SetChildCardinality(0);
-    if (time_logging) timer.print();
+    if (timer) timer->print();
 }
 
 TableFunction Degree::GetFunction() {

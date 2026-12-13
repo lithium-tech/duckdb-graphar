@@ -5,8 +5,10 @@
 #include "utils/type_info.hpp"
 
 #include <duckdb/parallel/interrupt.hpp>
+#include <duckdb/parallel/thread_context.hpp>
 
 #include <atomic>
+#include <exception>
 #include <stdexcept>
 
 namespace duckdb::graphar_scan {
@@ -69,46 +71,24 @@ public:
     // A single root task can generate many second-hop tasks.
     idx_t MaxThreads() const override { return max_threads; }
 
-    AcquireResult Acquire(ClientContext& context, ScanTask& task, bool& root_task, TableFunctionInput& input,
-                          idx_t& task_id) {
-        // After publication the second-phase queue is immutable except for its own dispatcher lock.
+    void Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
+        auto& local = input.local_state->Cast<GraphScanLocal>();
         if (phase.load(std::memory_order_acquire) != Phase::SECOND) {
-            std::unique_lock<std::mutex> guard(lock);
-            while (phase.load(std::memory_order_relaxed) != Phase::SECOND) {
-                if (barrier.Reserve()) {
-                    const bool roots_phase = phase.load(std::memory_order_relaxed) == Phase::ROOTS;
-                    guard.unlock();
-                    const bool acquired = roots_phase ? NextPhysical(context, input, task, task_id, true)
-                                                      : NextCount(context, input, task, task_id);
-                    guard.lock();
-                    bool transition = barrier.Acquired(acquired);
-                    if (acquired && roots_phase) {
-                        root_task = true;
-                        return AcquireResult::TASK;
-                    }
-                    if (acquired) {
-                        // The count queue publishes ordered IDs, even if workers acquire the phase lock out of order.
-                        if (task_id >= logical_counts.size()) logical_counts.resize(task_id + 1);
-                        const auto rows = task.ranges.front().second;
-                        try {
-                            AddLogicalRows(logical_total, rows);
-                        } catch (const std::overflow_error& e) {
-                            throw IOException("%s", e.what());
-                        }
-                        logical_counts[task_id] = {task.vertex_chunk, rows};
-                        task = ScanTask{};
-                        transition = barrier.Complete();
-                    }
-                    if (transition) PublishNextPhase(guard);
-                    continue;
-                }
-                if (input.interrupt_state && input.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR) {
-                    waiting.push_back(*input.interrupt_state);
-                    return AcquireResult::BLOCKED;
-                }
-                return AcquireResult::FINISHED;
+            try {
+                if (ExecuteFirstPhases(context, local, input, output)) return;
+            } catch (...) {
+                PhaseLock guard(waiting.lock);
+                if (!failure) failure = std::current_exception();
+                Wake(guard);
+                throw;
             }
         }
+        local.Execute(context, *this, input, output);
+    }
+
+    // Only the second phase uses pipeline-local, resumable physical tasks.
+    AcquireResult Acquire(ClientContext& context, ScanTask& task, bool& root_task, TableFunctionInput& input,
+                          idx_t& task_id) {
         root_task = false;
         if (!queue) return AcquireResult::FINISHED;
         const bool acquired =
@@ -116,15 +96,124 @@ public:
         return acquired ? AcquireResult::TASK : AcquireResult::FINISHED;
     }
 
-    void Complete(ClientContext&, bool root_task, ChunkFrontier& neighbors) {
-        if (!root_task) return;
-        std::unique_lock<std::mutex> guard(lock);
-        frontier.Merge(std::move(neighbors));
-        if (barrier.Complete()) PublishNextPhase(guard);
-    }
+    void Complete(ClientContext&, bool, ChunkFrontier&) {}
 
 private:
     enum class Phase { ROOTS, COUNTS, SECOND };
+    using PhaseLock = annotated_unique_lock<annotated_mutex>;
+
+    // A root cursor belongs to the scan, not to the pipeline task that emitted its previous vector.
+    // Its native reader context must have the same lifetime as the cursor.
+    struct RootScan {
+        RootScan(ClientContext& context, GraphScanLayout& layout)
+            : thread(context), execution(context, thread, nullptr), scan(execution, layout) {}
+        ThreadContext thread;
+        ExecutionContext execution;
+        GraphScanLocal scan;
+    };
+
+    // The DuckDB blocking state owns the registrations. Take them while the phase state is locked,
+    // then invoke callbacks outside the lock, exactly once for each registration.
+    void Wake(PhaseLock& guard) {
+        auto tasks = waiting.TakeBlockedTasks();
+        if (tasks.empty()) return;
+        guard.unlock();
+        for (auto& task : tasks) task.Callback();
+        guard.lock();
+    }
+
+    void CheckFailure() const {
+        if (failure) std::rethrow_exception(failure);
+    }
+
+    // True means rows, BLOCKED, or a synchronous caller with no available work; false means SECOND.
+    bool ExecuteFirstPhases(ClientContext& context, GraphScanLocal& local, TableFunctionInput& input,
+                            DataChunk& output) {
+        context.InterruptCheck();
+        PhaseLock guard(waiting.lock);
+        while (true) {
+            CheckFailure();
+            const auto current = phase.load(std::memory_order_relaxed);
+            if (current == Phase::SECOND) return false;
+            if (!ready_roots.empty()) {
+                auto reader = std::move(ready_roots.back());
+                ready_roots.pop_back();
+                guard.unlock();
+                if (ScanRoot(context, local, output, std::move(reader))) return true;
+                guard.lock();
+                continue;
+            }
+            if (barrier.Reserve()) {
+                guard.unlock();
+                ScanTask task;
+                idx_t task_id;
+                const bool roots_phase = current == Phase::ROOTS;
+                const bool acquired = roots_phase ? NextPhysical(context, input, task, task_id, true)
+                                                  : NextCount(context, input, task, task_id);
+                guard.lock();
+                CheckFailure();
+                bool transition = barrier.Acquired(acquired);
+                if (acquired && roots_phase) {
+                    std::unique_ptr<RootScan> reader;
+                    if (!idle_roots.empty()) {
+                        reader = std::move(idle_roots.back());
+                        idle_roots.pop_back();
+                    }
+                    guard.unlock();
+                    if (!reader) reader = std::make_unique<RootScan>(context, *this);
+                    reader->scan.task = std::move(task);
+                    reader->scan.root_task = true;
+                    reader->scan.StartTask(context, *this);
+                    if (ScanRoot(context, local, output, std::move(reader))) return true;
+                    guard.lock();
+                    continue;
+                }
+                if (acquired) {
+                    // The count queue publishes ordered IDs, even if workers acquire the phase lock out of order.
+                    if (task_id >= logical_counts.size()) logical_counts.resize(task_id + 1);
+                    const auto rows = task.ranges.front().second;
+                    try {
+                        AddLogicalRows(logical_total, rows);
+                    } catch (const std::overflow_error& e) {
+                        throw IOException("%s", e.what());
+                    }
+                    logical_counts[task_id] = {task.vertex_chunk, rows};
+                    transition = barrier.Complete();
+                }
+                if (transition) PublishNextPhase(guard);
+                continue;
+            }
+            // Every outstanding root is either available above or executing a source callback now.
+            // Its callback publishes the continuation or completes the task before returning to the sink,
+            // including on failure. Waiting never depends on a future invocation by a pipeline task.
+            output.SetChildCardinality(0);
+            if (input.results_execution_mode == AsyncResultsExecutionMode::TASK_EXECUTOR && input.interrupt_state &&
+                input.interrupt_state->CanCallback() && waiting.BlockTask(*input.interrupt_state)) {
+                input.async_result = AsyncResultType::BLOCKED;
+            }
+            return true;
+        }
+    }
+
+    bool ScanRoot(ClientContext& context, GraphScanLocal& local, DataChunk& output, std::unique_ptr<RootScan> reader) {
+        auto& scan = reader->scan;
+        const bool emitted = scan.ReadTask<true>(context, *this, output);
+        const bool done = scan.TaskDone();
+        if (done) scan.ResetTask(context);
+        scan.TransferMetrics(context, local);
+        PhaseLock guard(waiting.lock);
+        CheckFailure();
+        if (done) {
+            frontier.Merge(std::move(scan.neighbors));
+            idle_roots.push_back(std::move(reader));
+            if (barrier.Complete()) PublishNextPhase(guard);
+        } else {
+            ready_roots.push_back(std::move(reader));
+            // Wake before returning output: a downstream LIMIT may never call this worker again.
+            Wake(guard);
+        }
+        return emitted;
+    }
 
     struct Selection {
         uint64_t chunk;
@@ -254,13 +343,14 @@ private:
                                  task, task_id);
     }
 
-    void PublishNextPhase(std::unique_lock<std::mutex>& guard) {
-        // No producer or task of the previous phase remains in flight. Other workers can only park.
+    void PublishNextPhase(PhaseLock& guard) {
+        // No producer or task of the previous phase remains in flight.
         const bool roots_phase = phase.load(std::memory_order_relaxed) == Phase::ROOTS;
         guard.unlock();
         queue.reset();
         auto next_phase = Phase::SECOND;
         if (roots_phase) {
+            idle_roots.clear();
             root_reader.reset();
             frontier.Exclude(roots);
             roots = ChunkFrontier(vertex_chunk_size);
@@ -276,18 +366,17 @@ private:
             logical_size = LogicalTaskSize(logical_total, workers);
             if (!logical_counts.empty()) queue.emplace(logical_counts.size(), logical_size, workers, false);
         }
-        // As before, DuckDB cancels parked tasks if planning throws.
         guard.lock();
+        CheckFailure();
         barrier = RootPhaseBarrier{};
         phase.store(next_phase, std::memory_order_release);
-        vector<InterruptState> wake;
-        wake.swap(waiting);
-        guard.unlock();
-        for (auto& interrupt : wake) interrupt.Callback();
-        guard.lock();
+        Wake(guard);
     }
 
-    std::mutex lock;
+    StateWithBlockableTasks waiting;
+    std::exception_ptr failure;
+    std::vector<std::unique_ptr<RootScan>> ready_roots;
+    std::vector<std::unique_ptr<RootScan>> idle_roots;
     RootPhaseBarrier barrier;
     int64_t vertex_count = 0;
     std::atomic<Phase> phase{Phase::ROOTS};
@@ -302,7 +391,6 @@ private:
     std::vector<RowRange> logical_counts;
     int64_t logical_size = 1;
     int64_t logical_total = 0;
-    vector<InterruptState> waiting;
 };
 
 }  // namespace duckdb::graphar_scan

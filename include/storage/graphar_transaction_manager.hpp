@@ -20,6 +20,8 @@ public:
     void Checkpoint(ClientContext& context, bool force = false) override;
 
 private:
+    unique_ptr<GraphArTransaction> TakeTransaction(Transaction& transaction);
+
     std::mutex transaction_lock;
     reference_map_t<Transaction, unique_ptr<GraphArTransaction>> transactions;
 };

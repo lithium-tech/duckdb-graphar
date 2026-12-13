@@ -1,7 +1,5 @@
 #pragma once
 
-#include "utils/global_log_manager.hpp"
-
 #include <arrow/api.h>
 #include <arrow/chunk_resolver.h>
 
@@ -102,8 +100,6 @@ public:
     OffsetReader(const std::shared_ptr<graphar::EdgeInfo> edge_info, const std::string& prefix,
                  graphar::AdjListType adj_list_type)
         : edge_info(edge_info), adj_list_type(adj_list_type), current_offset_chunk_index(-1) {
-        DUCKDB_GRAPHAR_LOG_TRACE("OffsetReader::Constructor");
-
         if (adj_list_type == graphar::AdjListType::ordered_by_source) {
             vertex_chunk_size = edge_info->GetSrcChunkSize();
         } else if (adj_list_type == graphar::AdjListType::ordered_by_dest) {
@@ -139,7 +135,6 @@ public:
         const auto offset_chunk_index = vid / vertex_chunk_size;
         auto offset_file_path = edge_info->GetAdjListOffsetFilePath(offset_chunk_index, adj_list_type).value();
         std::string path = out_prefix + offset_file_path;
-        DUCKDB_GRAPHAR_LOG_DEBUG("Opening offset file: " + path);
         auto maybe_table = fs->ReadFileToTable(path, file_type);
         if (maybe_table.has_error()) {
             throw IOException("Error reading GraphAr offsets: " + maybe_table.error().message());
@@ -148,7 +143,6 @@ public:
         if (table->num_columns() != 1) {
             throw IOException("GraphAr offset file must contain one column");
         }
-        DUCKDB_GRAPHAR_LOG_DEBUG("Offset table opened, chunk index: " + std::to_string(offset_chunk_index));
         return CsrOffsetChunk(table->column(0));
     }
 

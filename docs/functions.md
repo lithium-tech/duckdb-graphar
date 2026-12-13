@@ -100,9 +100,12 @@ bounds and intersecting row groups restrict each opened file independently;
 rows within selected groups may still be decoded outside the CSR selection.
 Exact-type scalar predicate statistics may exclude whole physical row groups
 from candidate ranges; floating-point and nested types are not used for this
-pruning. Remaining rows are still evaluated by the regular filters. When
-file-level parallelism is insufficient, all-Parquet tasks can be split at
-boundaries shared by every projected group. This may read output group footers
+pruning. Remaining rows are still evaluated by the regular filters. Optional
+YAML integer min/max statistics supplied by the dataset must conservatively
+bound all non-NULL values in the corresponding snapshot. Floating-point YAML
+bounds are not exported to the optimizer because NaN and rounding may make
+those bounds non-conservative. When file-level parallelism is insufficient,
+all-Parquet tasks can be split at boundaries shared by every projected group. This may read output group footers
 before their data is needed. If there are no useful shared boundaries, the
 task remains file-based to avoid duplicate row-group decoding.
 Arrow reads a projected file table but casts only requested windows and compacts
@@ -123,16 +126,32 @@ file-local ranges and split tasks still depend on physical chunk sizes.
 Hop roots are validated before execution; subsequent data-file and offset
 errors may be discovered only when their partitions are read. The second phase
 starts after the root producer is exhausted and all issued root tasks complete.
-When no physical groups are required in phase two, the same workers first
+Root readers are returned to the shared scan state before emitting an output
+batch. Projected root vectors are copied into the output so that a reader can
+resume on another worker without modifying previously emitted rows. A worker
+with no available work uses DuckDB's blockable-task state: registrations are
+released when a root reader becomes available, on phase publication or on
+failure. No waiting worker depends on a later invocation of a source callback
+that has already returned rows. The second phase retains its pipeline-local
+readers and reference-based output, and workers are not retired at phase
+boundaries. When no physical groups are required in phase two, workers first
 collect one row count per non-empty frontier partition, then generate balanced
 logical tasks on demand. No additional topology/property files are opened for
 that pass. Counts are shared within a bound snapshot
 and within attached table metadata. GraphAr files must remain unchanged while
 the snapshot is attached or a prepared statement is in use. Reattach or rebind
 after replacing the files. Attached table names must be unique under DuckDB's
-case-insensitive name lookup. A view cannot replace an existing table or view;
-`CREATE VIEW IF NOT EXISTS` is a no-op on an existing name. Full transactional
-view DDL, including replacement and dropping, is not supported.
+case-insensitive name lookup. A duplicate generated name rejects catalog table
+loading as a whole; with lazy loading this may first be reported on catalog
+access rather than at `ATTACH`. A view cannot replace an existing table or view;
+`CREATE VIEW IF NOT EXISTS` is a no-op on an existing, committed name.
+New views can be created only in autocommit mode. They are published on commit
+and discarded on rollback; a concurrent creation of the same name is a
+transaction conflict. Committed views are visible to subsequent catalog lookups
+(including from already active transactions); the GraphAr catalog does not
+provide MVCC for view DDL. Replacement, alteration and dropping are not supported.
+For transactional view DDL, create views in a regular DuckDB catalog over the
+attached GraphAr tables.
 
 Exact edge cardinality is available for an empty or single-partition layout,
 or once all counts of a layout have been observed. Otherwise it is unknown. Neither cardinality estimation nor catalog storage

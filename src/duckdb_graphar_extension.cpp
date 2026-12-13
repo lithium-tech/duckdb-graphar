@@ -11,7 +11,6 @@
 #include "functions/table/shortest_path.hpp"
 #include "functions/table/two_hop.hpp"
 #include "storage/graphar_storage.hpp"
-#include "utils/global_log_manager.hpp"
 
 #include <arrow/filesystem/filesystem.h>
 #include <arrow/filesystem/s3fs.h>
@@ -106,9 +105,6 @@ static void LoadInternal(ExtensionLoader& loader) {
     config.AddExtensionOption("graphar_pua_sink_jsonl_file_rotation_interval_seconds",
                               "Product usage analytics segment age in seconds.", LogicalType::UBIGINT,
                               Value::UBIGINT(24ULL * 60ULL * 60ULL));
-
-    // Initialize GlobalLogManager before using any logging macros
-    GlobalLogManager::Initialize(loader.GetDatabaseInstance(), duckdb::LogLevel::LOG_WARNING);
 
     auto duckdb_graphar_scalar_function =
         ScalarFunction("duckdb_graphar", {LogicalType::VARCHAR}, LogicalType::VARCHAR, QuackScalarFun);

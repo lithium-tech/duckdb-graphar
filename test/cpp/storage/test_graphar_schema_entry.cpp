@@ -2,6 +2,7 @@
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_schema_entry.hpp"
 
+#include <duckdb/common/exception.hpp>
 #include <duckdb/common/exception/catalog_exception.hpp>
 #include <duckdb/main/attached_database.hpp>
 #include <duckdb/main/database_manager.hpp>
@@ -10,6 +11,8 @@
 #include <duckdb/parser/parsed_data/create_schema_info.hpp>
 #include <duckdb/parser/parsed_data/create_view_info.hpp>
 #include <duckdb/parser/parsed_data/drop_info.hpp>
+#include <duckdb/parser/parser.hpp>
+#include <duckdb/parser/statement/select_statement.hpp>
 #include <duckdb/planner/parsed_data/bound_create_table_info.hpp>
 
 #include <barrier>
@@ -158,6 +161,54 @@ TEST_CASE ("GraphAr catalog refuses to shadow existing entries with views", "[gr
     auto result = con.Query("SELECT count(*) FROM test_db.main.Person");
     result->ThrowIfError();
     REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 37700);
+}
+
+TEST_CASE ("GraphAr view creation publishes only on commit", "[graphar_schema]") {
+    DuckDB db(nullptr);
+    Connection creator(db);
+    auto& schema = AttachAndGetMainSchema(db, creator, "data/snap-musae-github/graphar/Git.graph.yaml");
+    creator.Commit();
+    Connection observer(db);
+
+    creator.BeginTransaction();
+    auto rejected = creator.Query("CREATE VIEW test_db.main.tx_view AS SELECT 1 AS n");
+    REQUIRE(rejected->HasError());
+    REQUIRE(rejected->GetError().find("requires autocommit") != std::string::npos);
+    REQUIRE_NOTHROW(creator.Rollback());
+    REQUIRE(observer.Query("SELECT * FROM test_db.main.tx_view")->HasError());
+
+    // Run the real catalog creation inside an implicit DuckDB transaction, then fail before commit.
+    // Neither name lookup nor catalog enumeration may expose the uncommitted entry.
+    auto create_and_abort = [&] {
+        creator.context->RunFunctionInTransaction([&] {
+            Parser parser(*creator.context);
+            parser.ParseQuery("SELECT 1 AS n");
+            CreateViewInfo info;
+            info.SetQualifiedName(QualifiedName("tx_view"));
+            info.query = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
+            auto transaction = schema.ParentCatalog().GetCatalogTransaction(*creator.context);
+            REQUIRE(schema.CreateView(transaction, info));
+            REQUIRE(observer.Query("SELECT * FROM test_db.main.tx_view")->HasError());
+            auto views = observer.Query(
+                "SELECT count(*) FROM duckdb_views() "
+                "WHERE database_name = 'test_db' AND view_name = 'tx_view'");
+            views->ThrowIfError();
+            REQUIRE(views->Collection().GetValue(0, 0).GetValue<int64_t>() == 0);
+            auto conflict = observer.Query("CREATE VIEW IF NOT EXISTS test_db.main.TX_VIEW AS SELECT 99");
+            REQUIRE(conflict->HasError());
+            REQUIRE(conflict->GetError().find("Concurrent GraphAr view creation") != std::string::npos);
+            throw InvalidInputException("abort view creation before commit");
+        });
+    };
+    REQUIRE_THROWS_AS(create_and_abort(), InvalidInputException);
+    REQUIRE(observer.Query("SELECT * FROM test_db.main.tx_view")->HasError());
+
+    // Rollback released the name; normal SQL creation publishes the view at autocommit.
+    creator.Query("CREATE VIEW test_db.main.tx_view AS SELECT 2 AS n")->ThrowIfError();
+    observer.Query("CREATE VIEW IF NOT EXISTS test_db.main.TX_VIEW AS SELECT 99 AS n")->ThrowIfError();
+    auto result = observer.Query("SELECT n FROM test_db.main.tx_view");
+    result->ThrowIfError();
+    REQUIRE(result->Collection().GetValue(0, 0).GetValue<int32_t>() == 2);
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "GraphAr catalog rejects colliding generated table names",

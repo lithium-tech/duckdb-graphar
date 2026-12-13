@@ -3,7 +3,6 @@
 #include "functions/table/read_base.hpp"
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_table_entry.hpp"
-#include "utils/global_log_manager.hpp"
 #include "utils/pua_init.hpp"
 
 #include <duckdb/common/named_parameter_map.hpp>
@@ -46,8 +45,6 @@ struct ShortestPathGlobalState final : GlobalTableFunctionState {
 
 unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                      vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::BindGraphPath");
-
     auto bind_data = make_uniq<ShortestPathBindData>();
     bind_data->start_id = input.inputs[0].GetValue<graphar::IdType>();
     bind_data->end_id = input.inputs[1].GetValue<graphar::IdType>();
@@ -57,10 +54,6 @@ unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, Tab
     const auto src_type = StringValue::Get(input.named_parameters.at("src"));
     const auto e_type = StringValue::Get(input.named_parameters.at("type"));
     const auto dst_type = StringValue::Get(input.named_parameters.at("dst"));
-
-    DUCKDB_GRAPHAR_LOG_DEBUG("ShortestPath parameters: start=" + std::to_string(bind_data->start_id) +
-                             ", end=" + std::to_string(bind_data->end_id) + ", file=" + file_path +
-                             ", edge=" + src_type + "_" + e_type + "_" + dst_type);
 
     // Load graph info from YAML path directly (no catalog lookup)
     auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
@@ -104,8 +97,6 @@ unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, Tab
 
 unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                    vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::BindCatalog");
-
     auto bind_data = make_uniq<ShortestPathBindData>();
     bind_data->start_id = input.inputs[0].GetValue<graphar::IdType>();
     bind_data->end_id = input.inputs[1].GetValue<graphar::IdType>();
@@ -113,8 +104,6 @@ unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, Table
     {
         // Catalog signature: table_name - use catalog lookup
         auto table_name = input.inputs[2].GetValue<string>();
-        DUCKDB_GRAPHAR_LOG_DEBUG("ShortestPath parameters: start=" + std::to_string(bind_data->start_id) +
-                                 ", end=" + std::to_string(bind_data->end_id) + ", table=" + table_name);
 
         auto qname = QualifiedName::Parse(table_name);
         auto catalog_name = qname.Catalog();
@@ -168,36 +157,14 @@ unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, Table
 }
 
 unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& context, TableFunctionInitInput& input) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::InitGlobal");
-
     auto global_state = make_uniq<ShortestPathGlobalState>();
     const auto& bind_data = input.bind_data->Cast<ShortestPathBindData>();
     usage_analytics::EmitGraphOperationEvent(context, "shortest_path", bind_data.table_name);
 
-    // Create forward edges collection (ordered by source for efficient forward traversal)
-    auto forward_edges_result = graphar::EdgesCollection::Make(
-        bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
-        bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_source);
-
-    if (forward_edges_result.has_error()) {
-        throw InvalidInputException(
-            "Failed to create forward edges collection for: " + bind_data.edge_info->GetSrcType() + "--" +
-            bind_data.edge_info->GetEdgeType() + "->" + bind_data.edge_info->GetDstType());
+    if (!bind_data.edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_source) ||
+        !bind_data.edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_dest)) {
+        throw InvalidInputException("Shortest path requires ordered_by_source and ordered_by_dest adjacency lists");
     }
-
-    // Create backward edges collection (ordered by destination for efficient backward traversal)
-    auto backward_edges_result = graphar::EdgesCollection::Make(
-        bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
-        bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_dest);
-
-    if (backward_edges_result.has_error()) {
-        throw InvalidInputException(
-            "Failed to create backward edges collection for: " + bind_data.edge_info->GetSrcType() + "--" +
-            bind_data.edge_info->GetEdgeType() + "->" + bind_data.edge_info->GetDstType());
-    }
-
-    auto forward_edges = forward_edges_result.value();
-    auto backward_edges = backward_edges_result.value();
 
     const auto vertex_count = GraphArCounts(bind_data.vertex_info, bind_data.graph_info->GetPrefix()).VertexCount();
 
@@ -209,6 +176,31 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
     if (bind_data.start_id == bind_data.end_id) {
         global_state->path = {bind_data.start_id};
     } else {
+        // Create forward edges collection (ordered by source for efficient forward traversal)
+        auto forward_edges_result = graphar::EdgesCollection::Make(
+            bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
+            bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_source);
+
+        if (forward_edges_result.has_error()) {
+            throw InvalidInputException(
+                "Failed to create forward edges collection for: " + bind_data.edge_info->GetSrcType() + "--" +
+                bind_data.edge_info->GetEdgeType() + "->" + bind_data.edge_info->GetDstType());
+        }
+
+        // Create backward edges collection (ordered by destination for efficient backward traversal)
+        auto backward_edges_result = graphar::EdgesCollection::Make(
+            bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
+            bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_dest);
+
+        if (backward_edges_result.has_error()) {
+            throw InvalidInputException(
+                "Failed to create backward edges collection for: " + bind_data.edge_info->GetSrcType() + "--" +
+                bind_data.edge_info->GetEdgeType() + "->" + bind_data.edge_info->GetDstType());
+        }
+
+        auto forward_edges = forward_edges_result.value();
+        auto backward_edges = backward_edges_result.value();
+
         // Bidirectional BFS: search from both start and end
         std::vector<bool> visited_forward(vertex_count, false);
         std::vector<bool> visited_backward(vertex_count, false);
@@ -241,7 +233,12 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                 auto forward_iter = forward_edges->find_src(curr, forward_edges->begin());
 
                 if (forward_iter != forward_edges->end()) {
+                    idx_t scanned = 0;
                     do {
+                        if (++scanned == STANDARD_VECTOR_SIZE) {
+                            context.InterruptCheck();
+                            scanned = 0;
+                        }
                         auto dst = forward_iter.destination();
                         if (dst >= 0 && dst < vertex_count && !visited_forward[dst]) {
                             visited_forward[dst] = true;
@@ -272,7 +269,12 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                 auto backward_iter = backward_edges->find_dst(curr, backward_edges->begin());
 
                 if (backward_iter != backward_edges->end()) {
+                    idx_t scanned = 0;
                     do {
+                        if (++scanned == STANDARD_VECTOR_SIZE) {
+                            context.InterruptCheck();
+                            scanned = 0;
+                        }
                         auto src = backward_iter.source();
                         if (src >= 0 && src < vertex_count && !visited_backward[src]) {
                             visited_backward[src] = true;
@@ -315,8 +317,6 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
 }
 
 void ShortestPath::Function(ClientContext& context, TableFunctionInput& data_p, DataChunk& output) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::Function");
-
     auto& state = data_p.global_state->Cast<ShortestPathGlobalState>();
     if (state.current_step == state.path.size()) {
         output.SetChildCardinality(0);

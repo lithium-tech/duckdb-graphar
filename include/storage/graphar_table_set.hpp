@@ -11,6 +11,8 @@ namespace duckdb {
 
 class GraphArCatalog;
 class GraphArSchemaEntry;
+class GraphArTransaction;
+struct CatalogTransaction;
 
 class GraphArTableSet {
 public:
@@ -18,11 +20,19 @@ public:
 
     optional_ptr<CatalogEntry> GetEntry(ClientContext& context, const EntryLookupInfo& lookup);
     void Scan(ClientContext& context, const std::function<void(CatalogEntry&)>& callback);
-    optional_ptr<CatalogEntry> CreateNewEntry(CreateViewInfo& info);
+    optional_ptr<CatalogEntry> CreateNewEntry(CatalogTransaction transaction, CreateViewInfo& info);
 
 private:
+    friend class GraphArTransaction;
+
     using TableEntries = case_insensitive_map_t<unique_ptr<GraphArTableEntry>>;
 
+    struct ViewEntry {
+        unique_ptr<ViewCatalogEntry> entry;
+        GraphArTransaction* pending_owner;
+    };
+
+    void FinishTransaction(GraphArTransaction& transaction, bool commit);
     void LoadEntries();
     template <typename InfoVector>
     void CreateTables(GraphArCatalog& catalog, const InfoVector& infos, TableEntries& entries);
@@ -31,7 +41,7 @@ private:
     std::mutex entry_lock;
     bool loaded = false;
     TableEntries table_entries;
-    case_insensitive_map_t<shared_ptr<ViewCatalogEntry>> view_entries;
+    case_insensitive_map_t<ViewEntry> view_entries;
 };
 
 }  // namespace duckdb

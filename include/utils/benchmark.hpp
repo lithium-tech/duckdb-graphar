@@ -11,15 +11,12 @@
 namespace duckdb {
 
 class ScopedTimer {
-    std::chrono::time_point<std::chrono::high_resolution_clock> start, last;
-    std::string name;
+    std::chrono::steady_clock::time_point start;
+    const char* name;
 
 public:
-    explicit ScopedTimer(const std::string& name);
-    ~ScopedTimer() {};
-
-    void print(const std::string& msg, bool all = false);
-    void print() { print("", true); };
+    explicit ScopedTimer(const char* name);
+    void print() const;
 };
 
 struct GraphArSettings {
