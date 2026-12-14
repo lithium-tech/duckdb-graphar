@@ -176,7 +176,6 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
     if (bind_data.start_id == bind_data.end_id) {
         global_state->path = {bind_data.start_id};
     } else {
-        // Create forward edges collection (ordered by source for efficient forward traversal)
         auto forward_edges_result = graphar::EdgesCollection::Make(
             bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
             bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_source);
@@ -187,7 +186,6 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                 bind_data.edge_info->GetEdgeType() + "->" + bind_data.edge_info->GetDstType());
         }
 
-        // Create backward edges collection (ordered by destination for efficient backward traversal)
         auto backward_edges_result = graphar::EdgesCollection::Make(
             bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
             bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_dest);

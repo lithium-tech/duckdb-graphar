@@ -54,9 +54,6 @@ unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableF
         vector<std::string>{SRC_GID_COLUMN, DST_GID_COLUMN}, input.column_ids, vector<column_t>{}, nullptr, true);
 }
 
-//-------------------------------------------------------------------
-// GetFunction
-//-------------------------------------------------------------------
 unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext& context, TableFunctionInitInput&,
                                                       GlobalTableFunctionState* global) {
     return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
@@ -72,6 +69,9 @@ void TwoHop::SetTableFunctionParamsCommon(TableFunction& fun) {
     graphar_scan::HopScanGlobal::SetCommonParameters(fun);
 }
 
+//-------------------------------------------------------------------
+// GetFunction
+//-------------------------------------------------------------------
 TableFunctionSet TwoHop::GetFunctions() {
     TableFunctionSet two_hop((Identifier(GetFunctionName())));
 
