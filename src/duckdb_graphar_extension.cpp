@@ -11,19 +11,19 @@
 #include "functions/table/shortest_path.hpp"
 #include "functions/table/two_hop.hpp"
 #include "storage/graphar_storage.hpp"
-#include "utils/func.hpp"
-#include "utils/global_log_manager.hpp"
-#include "utils/pua_init.hpp"
 
 #include <arrow/filesystem/filesystem.h>
+#include <arrow/filesystem/s3fs.h>
 
 #include <duckdb/common/exception.hpp>
-#include <duckdb/common/string_util.hpp>
 #include <duckdb/function/scalar_function.hpp>
-#include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
-#include <duckdb/planner/extension_callback.hpp>
+#include <duckdb/main/config.hpp>
 
-#include <duckdb.hpp>
+#include <graphar/filesystem.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <mutex>
 
 namespace duckdb {
 
@@ -105,9 +105,6 @@ static void LoadInternal(ExtensionLoader& loader) {
     config.AddExtensionOption("graphar_pua_sink_jsonl_file_rotation_interval_seconds",
                               "Product usage analytics segment age in seconds.", LogicalType::UBIGINT,
                               Value::UBIGINT(24ULL * 60ULL * 60ULL));
-
-    // Initialize GlobalLogManager before using any logging macros
-    GlobalLogManager::Initialize(loader.GetDatabaseInstance(), duckdb::LogLevel::LOG_WARNING);
 
     auto duckdb_graphar_scalar_function =
         ScalarFunction("duckdb_graphar", {LogicalType::VARCHAR}, LogicalType::VARCHAR, QuackScalarFun);

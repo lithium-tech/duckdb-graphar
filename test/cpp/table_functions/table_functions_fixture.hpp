@@ -1,8 +1,10 @@
 #pragma once
+
 #include "basic_graphar_fixture.hpp"
-#include "functions/table/read_edges.hpp"
-#include "functions/table/read_vertices.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
+
+#include <duckdb/common/named_parameter_map.hpp>
+#include <duckdb/function/table_function.hpp>
 
 struct MockTableFunctionBindInput {
     duckdb::TableFunction table_function;

@@ -2,39 +2,29 @@
 
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/identifier.hpp>
-#include <duckdb/common/types.hpp>
 #include <duckdb/common/types/value.hpp>
+#include <duckdb/main/client_context.hpp>
 
 #include <chrono>
-#include <duckdb.hpp>
 #include <string>
 
 namespace duckdb {
 
 class ScopedTimer {
-    std::chrono::time_point<std::chrono::high_resolution_clock> start, last;
-    std::string name;
+    std::chrono::steady_clock::time_point start;
+    const char* name;
 
 public:
-    explicit ScopedTimer(const std::string& name);
-    ~ScopedTimer() {};
-
-    void print(const std::string& msg, bool all = false);
-    void print() { print("", true); };
+    explicit ScopedTimer(const char* name);
+    void print() const;
 };
 
 struct GraphArSettings {
-    template <typename T>
-    static T get(const ClientContext& context, const std::string& name) {
+    static bool is_time_logging(const ClientContext& context) {
         Value result;
-        (void)context.TryGetCurrentSetting(Identifier(name), result);
-        if (!result.IsNull()) {
-            return !result.IsNull() && result.GetValue<T>();
-        }
-        return T();
+        (void)context.TryGetCurrentSetting(Identifier("graphar_time_logging"), result);
+        return !result.IsNull() && result.GetValue<bool>();
     }
-
-    static bool is_time_logging(const ClientContext& context) { return get<bool>(context, "graphar_time_logging"); }
 
     // Whether duckdb-graphar should read data files with DuckDB's own parquet
     // reader, or with Arrow's reader. "auto" (default) uses DuckDB for parquet

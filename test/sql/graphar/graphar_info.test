@@ -1,0 +1,9 @@
+require duckdb_graphar
+
+query TTII
+SELECT typeof(extension_commit), typeof(build_timestamp),
+       (extension_commit IS NOT NULL AND length(extension_commit) > 0)::INTEGER,
+       (build_timestamp IS NOT NULL)::INTEGER
+FROM graphar_info();
+----
+VARCHAR	TIMESTAMP WITH TIME ZONE	1	1

@@ -134,6 +134,23 @@ SELECT * FROM degree('{WORKING_DIRECTORY}/data/snap-musae-github-multichunk/grap
 64	0	0
 2861	0	1
 
+# Compare both degree columns against independent relational aggregates.
+query I
+WITH outgoing AS (SELECT _graphArSrcIndex AS vid, count(*) AS n FROM Person_knows_Person GROUP BY 1), incoming AS (SELECT _graphArDstIndex AS vid, count(*) AS n FROM Person_knows_Person GROUP BY 1), expected AS (SELECT p._graphArVertexIndex, coalesce(o.n, 0) AS out_degree, coalesce(i.n, 0) AS in_degree FROM Person p LEFT JOIN outgoing o ON p._graphArVertexIndex = o.vid LEFT JOIN incoming i ON p._graphArVertexIndex = i.vid), actual AS (SELECT * FROM degree('{WORKING_DIRECTORY}/data/snap-musae-github-multichunk/graphar/GitMultichunk.graph.yaml', src='Person', type='knows', dst='Person')) SELECT count(*) FROM ((SELECT * FROM expected EXCEPT ALL SELECT * FROM actual) UNION ALL (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected));
+----
+0
+
+query I
+SELECT count(*) FROM degree('{WORKING_DIRECTORY}/data/snap-musae-github-multichunk/graphar/GitMultichunk.graph.yaml', src='Person', type='knows', dst='Person');
+----
+3789
+
+# Join-filtered VIDs and predicate-only in_degree; compare output-only degrees.
+query I
+WITH outgoing AS (SELECT _graphArSrcIndex AS vid, count(*) AS n FROM Person_knows_Person GROUP BY 1), incoming AS (SELECT _graphArDstIndex AS vid, count(*) AS n FROM Person_knows_Person GROUP BY 1), expected AS (SELECT p._graphArVertexIndex, coalesce(o.n, 0) AS out_degree FROM Person p LEFT JOIN outgoing o ON p._graphArVertexIndex = o.vid LEFT JOIN incoming i ON p._graphArVertexIndex = i.vid WHERE p._graphArVertexIndex % 3 <> 0 AND i.n IS NULL), actual AS (SELECT d._graphArVertexIndex, d.out_degree FROM degree('{WORKING_DIRECTORY}/data/snap-musae-github-multichunk/graphar/GitMultichunk.graph.yaml', src='Person', type='knows', dst='Person') d JOIN (SELECT range AS vid FROM range(3789) WHERE range % 3 <> 0) r ON d._graphArVertexIndex = r.vid WHERE d.in_degree = 0) SELECT count(*) FROM ((SELECT * FROM expected EXCEPT ALL SELECT * FROM actual) UNION ALL (SELECT * FROM actual EXCEPT ALL SELECT * FROM expected));
+----
+0
+
 # max(out_degree)/max(in_degree) over the full graph. The multichunk graph is
 # sparse (edge_count 2560 < vertex_count 3789), so most vertices have no edges
 # and the maxima are driven by the few high-degree vertices.
@@ -173,12 +190,7 @@ SELECT COUNT(*) FROM read_hop('{WORKING_DIRECTORY}/data/snap-musae-github-multic
 1
 
 # -----------------------------------------------------------------------------
-# Bug 1: GetCountClass::count_cache is scoped per graph. Querying the big
-# single-chunk graph first and then the multichunk graph in the same process must
-# not leak counts between them. Without the fix, degree() on the multichunk graph
-# would reuse the big graph's vertex count (37700) and try to read past the last
-# multichunk chunk ("offset/chunk60" not found), making these results depend on
-# which graphs were queried earlier.
+# Querying different graphs in the same process must not reuse vertex counts.
 # -----------------------------------------------------------------------------
 statement ok
 ATTACH '{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Git.graph.yaml' as big (type duckdb_graphar);

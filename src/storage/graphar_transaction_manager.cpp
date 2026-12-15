@@ -1,34 +1,36 @@
 #include "storage/graphar_transaction_manager.hpp"
 
+#include <duckdb/common/error_data.hpp>
 #include <duckdb/main/attached_database.hpp>
 
 namespace duckdb {
 
-GraphArTransactionManager::GraphArTransactionManager(AttachedDatabase& db_p, GraphArCatalog& graphar_catalog)
-    : TransactionManager(db_p), graphar_catalog(graphar_catalog) {}
+GraphArTransactionManager::GraphArTransactionManager(AttachedDatabase& db_p) : TransactionManager(db_p) {}
 
 Transaction& GraphArTransactionManager::StartTransaction(ClientContext& context) {
-    auto transaction = make_uniq<GraphArTransaction>(graphar_catalog, *this, context);
-    transaction->Start();
+    auto transaction = make_uniq<GraphArTransaction>(*this, context);
     auto& result = *transaction;
-    lock_guard<mutex> l(transaction_lock);
+    std::lock_guard<std::mutex> l(transaction_lock);
     transactions[result] = std::move(transaction);
     return result;
 }
 
-ErrorData GraphArTransactionManager::CommitTransaction(ClientContext& context, Transaction& transaction) {
-    auto& graphar_transaction = transaction.Cast<GraphArTransaction>();
-    graphar_transaction.Commit();
-    lock_guard<mutex> l(transaction_lock);
+unique_ptr<GraphArTransaction> GraphArTransactionManager::TakeTransaction(Transaction& transaction) {
+    std::lock_guard<std::mutex> l(transaction_lock);
+    auto owned = std::move(transactions.at(transaction));
     transactions.erase(transaction);
+    return owned;
+}
+
+ErrorData GraphArTransactionManager::CommitTransaction(ClientContext&, Transaction& transaction) {
+    auto owned = TakeTransaction(transaction);
+    owned->Commit();
     return ErrorData();
 }
 
 void GraphArTransactionManager::RollbackTransaction(Transaction& transaction) {
-    auto& graphar_transaction = transaction.Cast<GraphArTransaction>();
-    graphar_transaction.Rollback();
-    lock_guard<mutex> l(transaction_lock);
-    transactions.erase(transaction);
+    auto owned = TakeTransaction(transaction);
+    owned->Rollback();
 }
 
 void GraphArTransactionManager::Checkpoint(ClientContext& context, bool force) {

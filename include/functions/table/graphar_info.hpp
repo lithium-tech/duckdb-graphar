@@ -1,9 +1,10 @@
 #pragma once
 
+#include <duckdb/function/function_set.hpp>
 #include <duckdb/function/table_function.hpp>
+#include <duckdb/main/extension/extension_loader.hpp>
 
 #include <atomic>
-#include <duckdb.hpp>
 
 namespace duckdb {
 

@@ -1,22 +1,14 @@
 #include "utils/benchmark.hpp"
 
-#include <chrono>
 #include <iostream>
-#include <string>
 
 namespace duckdb {
 
-ScopedTimer::ScopedTimer(const std::string& name) : name(name), start(std::chrono::high_resolution_clock::now()) {
-    last = start;
-}
-void ScopedTimer::print(const std::string& msg, bool all) {
-    auto end = std::chrono::high_resolution_clock::now();
-    auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - (all ? start : last)).count();
-    std::cout << name;
-    if (!msg.empty()) {
-        std::cout << " - " << msg;
-    }
-    std::cout << ": " << duration << "us" << std::endl;
-    last = end;
+ScopedTimer::ScopedTimer(const char* name) : start(std::chrono::steady_clock::now()), name(name) {}
+
+void ScopedTimer::print() const {
+    const auto end = std::chrono::steady_clock::now();
+    const auto duration = std::chrono::duration_cast<std::chrono::microseconds>(end - start).count();
+    std::cout << name << ": " << duration << "us" << std::endl;
 }
 }  // namespace duckdb
