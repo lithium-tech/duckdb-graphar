@@ -6,7 +6,10 @@
 
 A [DuckDB](https://duckdb.org/) extension that enables reading data stored in the
 [Apache GraphAr](https://graphar.apache.org) format.
-It allows you to query vertex and edge tables using SQL, with support for simple filtering.
+It exposes vertex and edge tables to SQL, including projection and filter
+pushdown for edge scans, and specialized graph traversal functions.
+See the [function reference](docs/functions.md) for call forms, traversal
+semantics, and query examples.
 
 ## DeepWiki
 
@@ -89,6 +92,40 @@ The following graphs are produced:
   cross-chunk reads and to expose fail-potential scenarios that a single-chunk
   graph cannot reproduce (see `test/sql/graphar/multichunk.test`).
 
+## Querying edges and neighborhoods
+
+After attaching a graph, use ordinary SQL joins and filters on its tables.
+The edge scanner uses GraphAr adjacency layouts and CSR offsets for recognized
+endpoint restrictions, including applicable runtime JOIN filters from DuckDB.
+It can select source- or destination-aligned layouts when available.
+
+Use `read_edges` for ordinary edge queries (including one-hop neighbors),
+`two_hop` for topology-only two-hop neighborhoods, and `read_hop_filtered`
+with `edge_filter` for traversal predicates. The latter two return edge
+neighborhoods, not individual two-edge paths per root. `read_hop` uses the same
+scanner with properties. All hop functions accept `direction` and `excluded_vids`;
+`read_hop_filtered` requires an explicit traversal predicate.
+
+See [the function reference](docs/functions.md#read_edges) for details and
+limitations, including SQL examples for batched joins and vertex exclusion.
+Actual pruning depends on the DuckDB plan and the available GraphAr layout;
+no particular speedup is implied.
+
+### Data reader selection
+
+```sql
+SET graphar_internal_reader_type = 'auto'; -- default
+```
+
+`auto` uses DuckDB for Parquet and GraphAr/Arrow for other data formats;
+`arrow` selects GraphAr/Arrow; `duckdb` requires Parquet, except for the
+explicit CSV topology path in `two_hop`. The shared scanner used by vertex, edge and hop functions selects the backend
+per projected physical group. Parquet is read through DuckDB's registered single-file
+reader in the executing query context, with physical row and row-group filters.
+Metadata and CSR offsets still use GraphAr.
+For remote graphs, configure both clients as
+required by the [S3 guide](docs/s3.md).
+
 ## S3
 
 See [docs/s3.md](docs/s3.md) for S3-backed graphs: Arrow credentials,
@@ -119,16 +156,26 @@ the process; changing them later has no effect.
 The extension has two test suites, both built by default: SQL end-to-end
 [SQLLogicTests](https://duckdb.org/dev/sqllogictest/intro.html) under
 `test/sql/` (run by DuckDB's `unittest` binary), and C++ unit tests (Catch2)
-under `test/cpp/` (own `unittest_graphar` binary). Run all of them, or each
-suite separately:
+under `test/cpp/` (own `unittest_graphar` binary). Run both suites explicitly:
 
 ```bash
-make test          # both suites
-make test-sql      # SQL tests (test/sql/)
-make test-unit     # C++ unit tests (test/cpp/)
+make test-sql-release   # SQL tests (test/sql/)
+make test-unit-release  # C++ unit tests (test/cpp/, including analytics)
 ```
 
 When building with CMake directly, both suites are gated by two options:
 `-DBUILD_UNITTESTS` (DuckDB's own, for the SQL-test runner) and
 `-DBUILD_EXTENSION_UNIT_TESTS` (for the extension's C++ unit-test binary).
 Both default to enabled via the Makefile.
+
+The dependency-free CSR range and frontier tests under `test/standalone/`
+are also built when extension unit tests are enabled. Run the existing
+executables directly from an already built release tree (as CI does):
+
+```bash
+./build/release/extension/duckdb_graphar/test/cpp/graphar_adjacency_ranges_test
+./build/release/extension/duckdb_graphar/test/cpp/graphar_hop_frontier_test
+```
+
+These tests cover the algorithmic kernel; they do not replace the SQL and
+C++ integration suites or verify loading the extension binary.

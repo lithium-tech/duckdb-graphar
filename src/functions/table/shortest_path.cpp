@@ -1,27 +1,54 @@
 #include "functions/table/shortest_path.hpp"
 
+#include "functions/function_base.hpp"
+#include "functions/table/read_base.hpp"
+#include "storage/graphar_catalog.hpp"
 #include "storage/graphar_table_entry.hpp"
-#include "storage/graphar_table_information.hpp"
 #include "utils/func.hpp"
-#include "utils/global_log_manager.hpp"
 #include "utils/profile_metrics.hpp"
 #include "utils/pua_init.hpp"
-#include "utils/type_info.hpp"
 
-#include <duckdb/catalog/catalog.hpp>
+#include <duckdb/common/named_parameter_map.hpp>
+#include <duckdb/common/vector/flat_vector.hpp>
 #include <duckdb/parser/qualified_name.hpp>
 #include <duckdb/planner/binder.hpp>
 
+#include <graphar/high-level/graph_reader.h>
+
+#include <algorithm>
+#include <limits>
+#include <numeric>
 #include <optional>
 #include <queue>
-#include <unordered_map>
 
 namespace duckdb {
+namespace {
+
+struct ShortestPathBindData final : GraphArBindData {
+    std::string table_name;
+    graphar::IdType start_id = 0;
+    graphar::IdType end_id = 0;
+    std::shared_ptr<graphar::EdgeInfo> edge_info;
+    std::shared_ptr<graphar::GraphInfo> graph_info;
+    std::shared_ptr<graphar::VertexInfo> vertex_info;
+
+    unique_ptr<FunctionData> Copy() const override { return make_uniq<ShortestPathBindData>(*this); }
+    bool Equals(const FunctionData& other_p) const override {
+        const auto& other = other_p.Cast<ShortestPathBindData>();
+        return start_id == other.start_id && end_id == other.end_id && graph_info == other.graph_info &&
+               edge_info == other.edge_info && vertex_info == other.vertex_info;
+    }
+};
+
+struct ShortestPathGlobalState final : GraphArGlobalState {
+    std::vector<graphar::IdType> path;
+    idx_t current_step = 0;
+};
+
+}  // namespace
 
 unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                      vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::BindGraphPath");
-
     auto bind_data = make_uniq<ShortestPathBindData>();
     GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     bind_data->start_id = input.inputs[0].GetValue<graphar::IdType>();
@@ -33,12 +60,8 @@ unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, Tab
     const auto e_type = StringValue::Get(input.named_parameters.at("type"));
     const auto dst_type = StringValue::Get(input.named_parameters.at("dst"));
 
-    DUCKDB_GRAPHAR_LOG_DEBUG("ShortestPath parameters: start=" + std::to_string(bind_data->start_id) +
-                             ", end=" + std::to_string(bind_data->end_id) + ", file=" + file_path +
-                             ", edge=" + src_type + "_" + e_type + "_" + dst_type);
-
     // Load graph info from YAML path directly (no catalog lookup)
-    bind_data->graph_info = LoadGraphInfo(file_path);
+    bind_data->graph_info = LoadGraphInfo(file_path, context);
     bind_data->table_name = file_path;
 
     // Get edge info by type names
@@ -75,8 +98,6 @@ unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, Tab
 
 unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                    vector<LogicalType>& return_types, vector<Identifier>& names) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::BindCatalog");
-
     auto bind_data = make_uniq<ShortestPathBindData>();
     GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     bind_data->start_id = input.inputs[0].GetValue<graphar::IdType>();
@@ -84,11 +105,9 @@ unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, Table
 
     {
         // Catalog signature: table_name - use catalog lookup
-        auto table_name = input.inputs[2].GetValue<string>();
-        DUCKDB_GRAPHAR_LOG_DEBUG("ShortestPath parameters: start=" + std::to_string(bind_data->start_id) +
-                                 ", end=" + std::to_string(bind_data->end_id) + ", table=" + table_name);
-
         GraphArTimingScope lookup_timer(GraphArPoint::CatalogLookup);
+        auto table_name = input.inputs[2].GetValue<string>();
+
         auto qname = QualifiedName::Parse(table_name);
         auto catalog_name = qname.Catalog();
         auto schema_name = qname.Schema();
@@ -96,22 +115,23 @@ unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, Table
 
         auto& entry = Catalog::GetEntry(context, CatalogType::TABLE_ENTRY, qname);
 
-        auto& table_entry = entry.template Cast<GraphArTableEntry>();
-        auto table_info = table_entry.GetTableInfo();
-        if (table_info == nullptr) {
-            throw InvalidInputException("Table info for '" + table_name + "' is expired.");
+        if (entry.ParentCatalog().GetCatalogType() != GraphArCatalog::TYPE) {
+            throw BinderException("Table '%s' is not in a GraphAr catalog", table_name);
         }
-        auto type_info = table_info->GetTypeInfo();
+        if (entry.type != CatalogType::TABLE_ENTRY) {
+            throw BinderException("Table '%s' is not an edge table", table_name);
+        }
+        auto& table_entry = entry.Cast<GraphArTableEntry>();
+        const auto& table_info = table_entry.GetReadBindData();
+        const auto& type_info = table_info.GetTypeInfo();
 
         if (!std::holds_alternative<std::shared_ptr<graphar::EdgeInfo>>(type_info)) {
             throw InvalidInputException("Table '" + table_name + "' is not an edge table.");
         }
 
         bind_data->edge_info = std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info);
-        bind_data->graph_info = table_info->GetCatalog().GetGraphInfo();
-
-        bind_data->table_name = table_info->GetCatalog().GetName().GetIdentifierName() + "." +
-                                table_info->GetEntry().ParentSchema().name.GetIdentifierName() + "." + table_name;
+        bind_data->graph_info = table_info.GetGraphInfo();
+        bind_data->table_name = table_info.GetTableName();
 
         auto src_type = bind_data->edge_info->GetSrcType();
         auto dst_type = bind_data->edge_info->GetDstType();
@@ -140,63 +160,55 @@ unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, Table
 }
 
 unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& context, TableFunctionInitInput& input) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::InitGlobal");
-
     auto global_state = make_uniq<ShortestPathGlobalState>();
-    GraphArStageScope stage(global_state->timings, GraphArPoint::Init, context);
     const auto& bind_data = input.bind_data->Cast<ShortestPathBindData>();
+    GraphArStageScope stage(global_state->timings, GraphArPoint::Init, context);
     {
         GraphArTimingScope analytics_timer(GraphArPoint::InitUsageAnalytics);
-        usage_analytics::EmitGraphOperationEvent(context, "shortest_path", bind_data.GetTableName());
+        usage_analytics::EmitGraphOperationEvent(context, "shortest_path", bind_data.table_name);
     }
 
-    global_state->start_id = bind_data.start_id;
-    global_state->end_id = bind_data.end_id;
-    global_state->path_found = false;
-    global_state->current_step = 0;
-
-    std::optional<GraphArTimingScope> collections_timer(std::in_place, GraphArPoint::EdgesCollection);
-    // Create forward edges collection (ordered by source for efficient forward traversal)
-    auto forward_edges_result = graphar::EdgesCollection::Make(
-        bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
-        bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_source);
-
-    if (forward_edges_result.has_error()) {
-        throw InvalidInputException(
-            "Failed to create forward edges collection for: " + bind_data.edge_info->GetSrcType() + "--" +
-            bind_data.edge_info->GetEdgeType() + "->" + bind_data.edge_info->GetDstType());
+    if (!bind_data.edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_source) ||
+        !bind_data.edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_dest)) {
+        throw InvalidInputException("Shortest path requires ordered_by_source and ordered_by_dest adjacency lists");
     }
 
-    // Create backward edges collection (ordered by destination for efficient backward traversal)
-    auto backward_edges_result = graphar::EdgesCollection::Make(
-        bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
-        bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_dest);
-
-    if (backward_edges_result.has_error()) {
-        throw InvalidInputException(
-            "Failed to create backward edges collection for: " + bind_data.edge_info->GetSrcType() + "--" +
-            bind_data.edge_info->GetEdgeType() + "->" + bind_data.edge_info->GetDstType());
-    }
-
-    global_state->forward_edges = forward_edges_result.value();
-    global_state->backward_edges = backward_edges_result.value();
-    collections_timer.reset();
-
-    TypeInfoPtr vertex_type_info = bind_data.vertex_info;
-    auto vertex_count = GetCountClass::GetCount(vertex_type_info, bind_data.graph_info->GetPrefix());
+    const auto vertex_count = GraphArCounts(bind_data.vertex_info, bind_data.graph_info->GetPrefix()).VertexCount();
 
     if (bind_data.start_id < 0 || bind_data.end_id < 0 || bind_data.start_id >= vertex_count ||
         bind_data.end_id >= vertex_count) {
-        global_state->path_found = false;
         return std::move(global_state);
     }
 
     if (bind_data.start_id == bind_data.end_id) {
-        global_state->path_found = true;
         global_state->path = {bind_data.start_id};
     } else {
+        std::optional<GraphArTimingScope> collections_timer(std::in_place, GraphArPoint::EdgesCollection);
+        auto forward_edges_result = graphar::EdgesCollection::Make(
+            bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
+            bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_source);
+
+        if (forward_edges_result.has_error()) {
+            throw InvalidInputException(
+                "Failed to create forward edges collection for: " + bind_data.edge_info->GetSrcType() + "--" +
+                bind_data.edge_info->GetEdgeType() + "->" + bind_data.edge_info->GetDstType());
+        }
+
+        auto backward_edges_result = graphar::EdgesCollection::Make(
+            bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
+            bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_dest);
+
+        if (backward_edges_result.has_error()) {
+            throw InvalidInputException(
+                "Failed to create backward edges collection for: " + bind_data.edge_info->GetSrcType() + "--" +
+                bind_data.edge_info->GetEdgeType() + "->" + bind_data.edge_info->GetDstType());
+        }
+
+        auto forward_edges = forward_edges_result.value();
+        auto backward_edges = backward_edges_result.value();
+        collections_timer.reset();
+
         // Bidirectional BFS: search from both start and end
-        GraphArTimingScope bfs_timer(GraphArPoint::Bfs);
         std::vector<bool> visited_forward(vertex_count, false);
         std::vector<bool> visited_backward(vertex_count, false);
         std::vector<graphar::IdType> parent_forward(vertex_count, std::numeric_limits<graphar::IdType>::max());
@@ -215,19 +227,26 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
         graphar::IdType meeting_vertex = std::numeric_limits<graphar::IdType>::max();
         bool found = false;
 
+        std::optional<GraphArTimingScope> bfs_timer(std::in_place, GraphArPoint::Bfs);
         // Alternate between forward and backward search
         while (!q_forward.empty() && !q_backward.empty() && !found) {
             // Expand forward frontier (level by level)
             auto forward_level_size = q_forward.size();
             for (idx_t i = 0; i < forward_level_size && !found; i++) {
+                context.InterruptCheck();
                 auto curr = q_forward.front();
                 q_forward.pop();
 
                 // Use find_src to get iterator for edges from curr
-                auto forward_iter = global_state->forward_edges->find_src(curr, global_state->forward_edges->begin());
+                auto forward_iter = forward_edges->find_src(curr, forward_edges->begin());
 
-                if (forward_iter != global_state->forward_edges->end()) {
+                if (forward_iter != forward_edges->end()) {
+                    idx_t scanned = 0;
                     do {
+                        if (++scanned == STANDARD_VECTOR_SIZE) {
+                            context.InterruptCheck();
+                            scanned = 0;
+                        }
                         auto dst = forward_iter.destination();
                         if (dst >= 0 && dst < vertex_count && !visited_forward[dst]) {
                             visited_forward[dst] = true;
@@ -250,15 +269,20 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
             // Expand backward frontier (level by level)
             auto backward_level_size = q_backward.size();
             for (idx_t i = 0; i < backward_level_size && !found; i++) {
+                context.InterruptCheck();
                 auto curr = q_backward.front();
                 q_backward.pop();
 
                 // Use find_dst to get iterator for edges to curr
-                auto backward_iter =
-                    global_state->backward_edges->find_dst(curr, global_state->backward_edges->begin());
+                auto backward_iter = backward_edges->find_dst(curr, backward_edges->begin());
 
-                if (backward_iter != global_state->backward_edges->end()) {
+                if (backward_iter != backward_edges->end()) {
+                    idx_t scanned = 0;
                     do {
+                        if (++scanned == STANDARD_VECTOR_SIZE) {
+                            context.InterruptCheck();
+                            scanned = 0;
+                        }
                         auto src = backward_iter.source();
                         if (src >= 0 && src < vertex_count && !visited_backward[src]) {
                             visited_backward[src] = true;
@@ -276,10 +300,9 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                 }
             }
         }
+        bfs_timer.reset();
 
         if (found) {
-            global_state->path_found = true;
-
             // Reconstruct path: start -> meeting_vertex (forward) + meeting_vertex -> end (backward)
             std::vector<graphar::IdType> forward_path;
             auto curr = meeting_vertex;
@@ -290,16 +313,12 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
             forward_path.push_back(bind_data.start_id);
             std::reverse(forward_path.begin(), forward_path.end());
 
-            std::vector<graphar::IdType> backward_path;
             curr = meeting_vertex;
             while (curr != bind_data.end_id) {
                 curr = parent_backward[curr];
-                backward_path.push_back(curr);
+                forward_path.push_back(curr);
             }
-
-            // Combine paths
-            forward_path.insert(forward_path.end(), backward_path.begin(), backward_path.end());
-            global_state->path = forward_path;
+            global_state->path = std::move(forward_path);
         }
     }
 
@@ -307,41 +326,29 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
 }
 
 void ShortestPath::Function(ClientContext& context, TableFunctionInput& data_p, DataChunk& output) {
-    DUCKDB_GRAPHAR_LOG_TRACE("ShortestPath::Function");
-
-    auto& bind_data = data_p.bind_data->Cast<ShortestPathBindData>();
-    auto& global_state = data_p.global_state->Cast<ShortestPathGlobalState>();
-    GraphArStageScope stage(global_state.timings, GraphArPoint::Execute, context);
-
-    if (!global_state.path_found || global_state.current_step >= global_state.path.size()) {
+    auto& state = data_p.global_state->Cast<ShortestPathGlobalState>();
+    GraphArStageScope stage(state.timings, GraphArPoint::Execute, context);
+    if (state.current_step == state.path.size()) {
         output.SetChildCardinality(0);
         return;
     }
-
-    output.SetChildCardinality(1);
-    auto& step_vector = output.data[0];
-    auto& vertex_vector = output.data[1];
-
-    step_vector.SetVectorType(VectorType::FLAT_VECTOR);
-    vertex_vector.SetVectorType(VectorType::FLAT_VECTOR);
-
-    auto step_data = FlatVector::GetDataMutable<int64_t>(step_vector);
-    auto vertex_data = FlatVector::GetDataMutable<int64_t>(vertex_vector);
-
-    step_data[0] = static_cast<int64_t>(global_state.current_step);
-    vertex_data[0] = static_cast<int64_t>(global_state.path[global_state.current_step]);
-
-    global_state.current_step++;
+    const auto count = std::min<idx_t>(STANDARD_VECTOR_SIZE, state.path.size() - state.current_step);
+    auto* steps = FlatVector::GetDataMutable<int64_t>(output.data[0]);
+    auto* vertices = FlatVector::GetDataMutable<int64_t>(output.data[1]);
+    std::iota(steps, steps + count, static_cast<int64_t>(state.current_step));
+    std::copy_n(state.path.begin() + state.current_step, count, vertices);
+    state.current_step += count;
+    output.SetChildCardinality(count);
 }
 
 TableFunction ShortestPath::GetFunction() {
     // Graph-path overload: shortest_path(start, end, graph_path, src=..., type=..., dst=...).
-    TableFunction func(Identifier(GetFunctionName()), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR},
+    TableFunction func(Identifier("shortest_path"), {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR},
                        Function, BindGraphPath, InitGlobal);
-    func.get_metrics = GraphArGetMetrics;
     func.GetSignature().AddKeywordOnly("src", LogicalType::VARCHAR);
     func.GetSignature().AddKeywordOnly("type", LogicalType::VARCHAR);
     func.GetSignature().AddKeywordOnly("dst", LogicalType::VARCHAR);
+    func.get_metrics = GraphArGetMetrics;
     return func;
 }
 
@@ -349,16 +356,13 @@ TableFunctionSet ShortestPath::GetFunctions() {
     // Supports two signatures:
     // 1. shortest_path(start_id, end_id, edge_table_name) - uses catalog lookup
     // 2. shortest_path(start_id, end_id, graph_path, src=..., type=..., dst=...) - uses YAML path
-    TableFunctionSet shortest_path_set((Identifier(GetFunctionName())));
-
-    TableFunction func_yaml = GetFunction();
-    shortest_path_set.AddFunction(func_yaml);
-    TableFunction func_catalog(Identifier(GetFunctionName()),
-                               {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR}, Function, BindCatalog,
-                               InitGlobal);
+    TableFunctionSet set(Identifier("shortest_path"));
+    set.AddFunction(GetFunction());
+    TableFunction func_catalog("", {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR}, Function,
+                               BindCatalog, InitGlobal);
     func_catalog.get_metrics = GraphArGetMetrics;
-    shortest_path_set.AddFunction(func_catalog);
-    return shortest_path_set;
+    set.AddFunction(func_catalog);
+    return set;
 }
 
 void ShortestPath::Register(ExtensionLoader& loader) { loader.RegisterFunction(GetFunctions()); }

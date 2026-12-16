@@ -2,15 +2,15 @@
 
 #include <duckdb/catalog/catalog_entry/table_catalog_entry.hpp>
 
-#include <graphar/graph_info.h>
-
 namespace duckdb {
 
-struct GraphArTableInformation;
+class ReadBindData;
 
 class GraphArTableEntry : public TableCatalogEntry {
 public:
-    GraphArTableEntry(Catalog& catalog, unique_ptr<SchemaCatalogEntry> schema, CreateTableInfo& info);
+    GraphArTableEntry(Catalog& catalog, SchemaCatalogEntry& schema, CreateTableInfo& info,
+                      unique_ptr<ReadBindData> bind_data);
+    ~GraphArTableEntry() override;
 
 public:
     const ColumnList& GetColumns() const override;
@@ -18,22 +18,17 @@ public:
     unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, column_t column_id) override;
 
     TableFunction GetScanFunction(ClientContext& context, unique_ptr<FunctionData>& bind_data) override;
-    TableFunction GetScanFunction(ClientContext& context, unique_ptr<FunctionData>& bind_data,
-                                  const EntryLookupInfo& lookup) override;
 
     TableStorageInfo GetStorageInfo(ClientContext& context) override;
 
     void BindUpdateConstraints(Binder& binder, LogicalGet& get, LogicalProjection& proj, LogicalUpdate& update,
                                ClientContext& context) override;
 
-    void SetTableInfo(shared_ptr<GraphArTableInformation> table_info_) { table_info = table_info_; }
-
-    shared_ptr<GraphArTableInformation> GetTableInfo() const { return table_info.lock(); }
+    const ReadBindData& GetReadBindData() const { return *read_bind_data; }
 
 private:
-    unique_ptr<SchemaCatalogEntry> schema;
     ColumnList columns;
-    weak_ptr<GraphArTableInformation> table_info;
+    unique_ptr<ReadBindData> read_bind_data;
 };
 
 }  // namespace duckdb

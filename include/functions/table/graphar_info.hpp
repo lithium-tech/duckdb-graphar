@@ -2,16 +2,13 @@
 
 #include "functions/function_base.hpp"
 
+#include <duckdb/function/function_set.hpp>
 #include <duckdb/function/table_function.hpp>
+#include <duckdb/main/extension/extension_loader.hpp>
 
 #include <atomic>
-#include <duckdb.hpp>
 
 namespace duckdb {
-
-class GraphArInfoBindData : public GraphArBindData {
-public:
-};
 
 class GraphArVersionData : public GraphArGlobalState {
 public:
@@ -28,7 +25,6 @@ public:
     static void Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output);
     static TableFunctionSet GetFunctions();
     static void Register(ExtensionLoader& loader) { loader.RegisterFunction(GetFunctions()); }
-    static std::string GetFunctionName() { return "graphar_info"; }
 };
 
 }  // namespace duckdb

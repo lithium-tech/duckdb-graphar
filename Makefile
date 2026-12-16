@@ -59,10 +59,10 @@ GRAPHAR_INSTALLED = $(GRAPHAR_DIR)/.installed
 # untouched so DuckDB's CMake reports its own git-derived version (dev<N>).
 #
 # `?=` keeps a user-provided value: e.g. `make release OVERRIDE_GIT_DESCRIBE=v1.5.0`
-# pins v1.5.0, while the default pins v2.0.0. MAKECMDGOALS is empty for `make`
+# pins v1.5.0, while the default pins v2.0.1. MAKECMDGOALS is empty for `make`
 # (no goal) and "release" only for an explicit `make release`.
 ifeq ($(filter release,$(MAKECMDGOALS)),release)
-OVERRIDE_GIT_DESCRIBE ?= v2.0.0
+OVERRIDE_GIT_DESCRIBE ?= v2.0.1
 endif
 
 ARROW_ROOT=$(ARROW_INSTALL_DIR)

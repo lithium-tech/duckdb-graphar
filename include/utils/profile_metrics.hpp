@@ -1,16 +1,16 @@
 #pragma once
 
+#include <duckdb/common/time_point.hpp>
 #include <duckdb/function/table_function.hpp>
 #include <duckdb/main/profiler/profiling_utils.hpp>
 #include <duckdb/main/query_profiler.hpp>
 
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdint>
 #include <exception>
 #include <iterator>
-#include <mutex>
+#include <optional>
 #include <string>
 
 namespace GraphArMetrics {
@@ -21,48 +21,39 @@ namespace GraphArMetrics {
 // A point reports "<key>: <seconds>" and "<key>_count: <calls>", summed over all
 // threads of the scan, so a parallel stage can take more time than the query.
 // Times are inclusive: "stage.*" covers the whole callback, the other points
-// are parts of it. "reader.*" and "get_count.*" are shared code and show up in
-// whichever stage called them.
-#define GRAPHAR_TIMED_POINTS(X)                         \
-    X(Bind, "stage.bind")                               \
-    X(LoadGraphInfo, "bind.load_graph_info")            \
-    X(LoadEdgeInfo, "bind.load_edge_info")              \
-    X(CatalogLookup, "bind.catalog_lookup")             \
-    X(SetBindData, "bind.set_bind_data")                \
-    X(ParseStatistics, "bind.parse_statistics")         \
-    X(BindUsageAnalytics, "bind.usage_analytics")       \
-    X(PushdownFilter, "stage.pushdown_filter")          \
-    X(ExtractVids, "pushdown_filter.extract_vids")      \
-    X(Cardinality, "stage.cardinality")                 \
-    X(Statistics, "stage.statistics")                   \
-    X(Init, "stage.init")                               \
-    X(InitUsageAnalytics, "init.usage_analytics")       \
-    X(CreateBaseReaders, "init.create_readers")         \
-    X(SetFilter, "init.set_filter")                     \
-    X(HopState, "init.hop_state")                       \
-    X(EdgesCollection, "init.edges_collection")         \
-    X(Bfs, "init.bfs")                                  \
-    X(InitLocal, "stage.init_local")                    \
-    X(CreateConnection, "init_local.create_connection") \
-    X(CreateReaders, "init_local.create_readers")       \
-    X(Execute, "stage.execute")                         \
-    X(CheckNewFile, "execute.check_new_file")           \
-    X(LockWait, "execute.lock_wait")                    \
-    X(AcquirePath, "execute.acquire_path")              \
-    X(GetRowsNum, "execute.get_rows_num")               \
-    X(GetChunk, "execute.get_chunk")                    \
-    X(MoveReaders, "execute.move_readers")              \
-    X(NextVertex, "execute.next_vertex")                \
-    X(CollectDst, "execute.collect_dst")                \
-    X(ReadDegrees, "execute.read_degrees")              \
-    X(NestedQuery, "reader.nested_query")               \
-    X(GraphArGetChunk, "reader.graphar_get_chunk")      \
-    X(ArrowToDuck, "reader.arrow_to_duck")              \
-    X(FilterByRange, "reader.filter_by_range")          \
-    X(ReadOffsets, "reader.read_offsets")               \
-    X(EdgeChunkNum, "reader.edge_chunk_num")            \
-    X(GetCount, "get_count.total")                      \
-    X(GetCountRead, "get_count.read_files")
+// are parts of it.
+#define GRAPHAR_TIMED_POINTS(X)                      \
+    X(Bind, "stage.bind")                            \
+    X(LoadGraphInfo, "bind.load_graph_info")         \
+    X(LoadEdgeInfo, "bind.load_edge_info")           \
+    X(CatalogLookup, "bind.catalog_lookup")          \
+    X(SetBindData, "bind.set_bind_data")             \
+    X(ParseStatistics, "bind.parse_statistics")      \
+    X(BindUsageAnalytics, "bind.usage_analytics")    \
+    X(Cardinality, "stage.cardinality")              \
+    X(Statistics, "stage.statistics")                \
+    X(Init, "stage.init")                            \
+    X(InitUsageAnalytics, "init.usage_analytics")    \
+    X(CreateReaders, "init.create_readers")          \
+    X(EdgesCollection, "init.edges_collection")      \
+    X(Bfs, "init.bfs")                               \
+    X(InitLocal, "stage.init_local")                 \
+    X(Execute, "stage.execute")                      \
+    X(AcquireTask, "execute.acquire_task")           \
+    X(PrepareTask, "execute.prepare_task")           \
+    X(PruneTask, "execute.prune_task")               \
+    X(StartTask, "execute.start_task")               \
+    X(ReadTask, "execute.read_task")                 \
+    X(OpenFile, "execute.open_file")                 \
+    X(ReadChunk, "execute.read_chunk")               \
+    X(Fetch, "reader.fetch")                         \
+    X(ApplyFilters, "execute.filter")                \
+    X(CollectNeighbors, "execute.collect_neighbors") \
+    X(ResetTask, "execute.reset_task")               \
+    X(ReadDegrees, "execute.read_degrees")           \
+    X(ArrowToDuck, "reader.arrow_to_duck")           \
+    X(ReadCountFile, "counts.read_file")             \
+    X(ReadOffsets, "reader.read_offsets")
 
 enum class Point : size_t {
 #define GRAPHAR_TIMED_POINT_ENUM(NAME, KEY) NAME,
@@ -79,8 +70,6 @@ inline constexpr const char* POINT_KEYS[] = {
 #undef GRAPHAR_TIMED_POINT_KEY
 };
 static_assert(std::size(POINT_KEYS) == POINT_COUNT);
-
-inline constexpr const char* ToString(Point point) { return POINT_KEYS[static_cast<size_t>(point)]; }
 
 // Suffix of the key with the number of calls of a point.
 inline constexpr const char* CALLS_SUFFIX = "_count";
@@ -189,14 +178,14 @@ public:
     explicit GraphArTimingScope(GraphArPoint point)
         : timings(GraphArTimings::Current()), point(point), exceptions(std::uncaught_exceptions()) {
         if (timings && timings->Enabled()) {
-            start = Clock::now();
+            start = TimePoint::Tick();
         } else {
             timings = nullptr;
         }
     }
     ~GraphArTimingScope() {
         if (timings && std::uncaught_exceptions() == exceptions) {
-            timings->Record(point, std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
+            timings->Record(point, start.ElapsedNanos());
         }
     }
 
@@ -204,12 +193,10 @@ public:
     GraphArTimingScope& operator=(const GraphArTimingScope&) = delete;
 
 private:
-    using Clock = std::chrono::steady_clock;
-
     GraphArTimings* timings;
     GraphArPoint point;
     int exceptions;
-    Clock::time_point start;
+    TimePoint start;
 };
 
 //! A whole table-function callback: makes `timings` the target and times the
@@ -219,25 +206,34 @@ public:
     GraphArStageScope(GraphArTimings& timings, GraphArPoint point, ClientContext& context)
         : target(&timings, context), scope(point) {}
 
+    GraphArStageScope(const GraphArStageScope&) = delete;
+    GraphArStageScope& operator=(const GraphArStageScope&) = delete;
+
 private:
     GraphArTimingTarget target;
     GraphArTimingScope scope;
 };
 
-//! Locks a mutex; the wait is timed as execute.lock_wait.
-class GraphArTimedLock {
+//! Times Init of a scan whose global state does all of its work in the
+//! constructor. The points are kept here, then handed to the state with CopyTo.
+class GraphArInitScope {
 public:
-    explicit GraphArTimedLock(std::mutex& mutex_p) : mutex(mutex_p) {
-        GraphArTimingScope wait(GraphArPoint::LockWait);
-        mutex.lock();
-    }
-    ~GraphArTimedLock() { mutex.unlock(); }
+    explicit GraphArInitScope(ClientContext& context)
+        : target(&timings, context), scope(std::in_place, GraphArPoint::Init) {}
 
-    GraphArTimedLock(const GraphArTimedLock&) = delete;
-    GraphArTimedLock& operator=(const GraphArTimedLock&) = delete;
+    //! Ends the Init scope and copies the points to the timings of the new global state.
+    void CopyTo(GraphArTimings& state) {
+        scope.reset();
+        state = timings;
+    }
+
+    GraphArInitScope(const GraphArInitScope&) = delete;
+    GraphArInitScope& operator=(const GraphArInitScope&) = delete;
 
 private:
-    std::mutex& mutex;
+    GraphArTimings timings;
+    GraphArTimingTarget target;
+    std::optional<GraphArTimingScope> scope;
 };
 
 //! Adds the time of a block to a query-level metric (see ATTACH_METRIC), for
@@ -247,13 +243,20 @@ public:
     GraphArQueryTimer(ClientContext& context, const char* metric)
         : timer(QueryProfiler::Get(context).StartTimerInternal(metric)) {}
 
+    GraphArQueryTimer(const GraphArQueryTimer&) = delete;
+    GraphArQueryTimer& operator=(const GraphArQueryTimer&) = delete;
+
 private:
     MetricsTimer timer;
 };
 
+//! Adds the timed points of the bind data and the global state to the scan.
 void GraphArGetMetrics(TableFunctionGetMetricsInput& input);
 
-//! Lists the query-level metrics in duckdb_metrics().
+//! The same, after the reader metrics of the shared chunk-based scanner.
+void GraphArGetScanMetrics(TableFunctionGetMetricsInput& input);
+
+//! Lists the query-level metrics in duckdb_available_metrics().
 void GraphArRegisterMetrics(ExtensionLoader& loader);
 
 }  // namespace duckdb

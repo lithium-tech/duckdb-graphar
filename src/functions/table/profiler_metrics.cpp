@@ -1,4 +1,5 @@
 #include "functions/function_base.hpp"
+#include "readers/edge_scan.hpp"
 
 #include <duckdb/main/extension/extension_loader.hpp>
 #include <duckdb/main/profiler/metric_info.hpp>
@@ -25,8 +26,8 @@ void GraphArTimingTotals::WriteTo(OperatorMetrics& metrics) const {
 }
 
 void GraphArGetMetrics(TableFunctionGetMetricsInput& input) {
-    // Bind-time and run-time points live in different objects but share keys
-    // (e.g. get_count.*), and the operator keeps only the first value per key.
+    // Bind-time and run-time points live in different objects and are summed,
+    // as the operator keeps only one value per key.
     GraphArTimingTotals totals;
     if (auto bind_data = dynamic_cast<const GraphArBindData*>(input.bind_data.get())) {
         bind_data->timings.AddTo(totals);
@@ -35,6 +36,13 @@ void GraphArGetMetrics(TableFunctionGetMetricsInput& input) {
         global_state->timings.AddTo(totals);
     }
     totals.WriteTo(input.operator_metrics);
+}
+
+void GraphArGetScanMetrics(TableFunctionGetMetricsInput& input) {
+    if (input.local_state) {
+        graphar_scan::GraphScanLocal::GetMetrics(input);
+    }
+    GraphArGetMetrics(input);
 }
 
 void GraphArRegisterMetrics(ExtensionLoader& loader) {

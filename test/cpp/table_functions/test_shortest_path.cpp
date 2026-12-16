@@ -1,13 +1,13 @@
 #define CATCH_CONFIG_MAIN
-#include <catch2/catch_test_macros.hpp>
-#include <catch2/catch_template_test_macros.hpp>
-#include <catch2/benchmark/catch_benchmark.hpp>
 
-#include <filesystem>
-#include <iostream>
+#include "functions/table/shortest_path.hpp"
 
 #include "table_functions_fixture.hpp"
-#include "functions/table/shortest_path.hpp"
+
+#include <catch2/catch_template_test_macros.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include <duckdb/common/vector/flat_vector.hpp>
 
 using namespace duckdb;
 using namespace graphar;
@@ -78,14 +78,16 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute 
     REQUIRE(return_types == vector<LogicalType>({LogicalType::BIGINT, LogicalType::BIGINT}));
     INFO("Finish bind test");
 
-    TableFunctionInitInput func_init_input(bind_data.get(), vector<column_t>(), {}, nullptr);
+    auto copied = bind_data->Copy();
+    REQUIRE(bind_data->Equals(*copied));
+    TableFunctionInitInput func_init_input(copied.get(), vector<column_t>(), {}, nullptr);
     INFO("Prepare func_init_input");
 
     unique_ptr<GlobalTableFunctionState> gstate;
     REQUIRE_NOTHROW(gstate = shortest_path_func.init_global(*TestFixture::conn.context, func_init_input));
     INFO("Finish init global state");
 
-    TableFunctionInput func_input(bind_data.get(), nullptr, gstate);
+    TableFunctionInput func_input(copied.get(), nullptr, gstate);
     INFO("Prepare func_input");
 
     DataChunk res;
@@ -95,6 +97,7 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute 
 
     INFO("Execute test");
     REQUIRE_NOTHROW(shortest_path_func.function(*TestFixture::conn.context, func_input, tmp));
+    REQUIRE(tmp.size() == 2);
     while (tmp.size() > 0){
         res.Append(tmp, VectorAppendMode::ALLOW_RESIZE);
         tmp.Reset();
