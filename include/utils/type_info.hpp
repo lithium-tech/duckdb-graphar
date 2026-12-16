@@ -2,13 +2,23 @@
 
 #include <graphar/graph_info.h>
 
+#include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 
+namespace graphar {
+class FileSystem;
+}  // namespace graphar
+
 namespace duckdb {
+
+class ClientContext;
 
 using TypeInfoPtr = std::variant<std::shared_ptr<graphar::VertexInfo>, std::shared_ptr<graphar::EdgeInfo>>;
 
@@ -23,13 +33,33 @@ public:
     GraphArCounts(TypeInfoPtr info, std::string prefix) : info(std::move(info)), prefix(std::move(prefix)) {
         if (!this->prefix.empty() && this->prefix.back() != '/') this->prefix += '/';
     }
-    int64_t VertexCount();
-    int64_t VertexCount(graphar::AdjListType adjacency);
-    int64_t EdgeCount(graphar::AdjListType adjacency, int64_t chunk);
+    // One reader per count-consuming operation. Cached counts remain snapshot-scoped;
+    // the reader owns only the I/O configuration and resources of this operation.
+    class Reader {
+    public:
+        Reader(ClientContext& context, GraphArCounts& counts);
+        int64_t VertexCount();
+        int64_t VertexCount(graphar::AdjListType adjacency);
+        int64_t EdgeCount(graphar::AdjListType adjacency, int64_t chunk);
+
+    private:
+        int64_t ReadCount(graphar::Result<std::string> relative);
+        ClientContext& context;
+        GraphArCounts& counts;
+        const bool use_arrow;
+        std::mutex filesystem_lock;
+        std::shared_ptr<graphar::FileSystem> arrow_fs;
+        std::string arrow_prefix;
+    };
+
+    int64_t VertexCount(ClientContext& context);
     std::optional<int64_t> KnownTotal();
-    std::optional<int64_t> KnownOrSinglePartitionTotal();
+    std::optional<graphar::AdjListType> KnownTotalLayout();
+    int64_t EdgeTotal(ClientContext& context);
 
 private:
+    class EdgeCountTask;
+
     struct CountEntry {
         std::once_flag once;
         int64_t value = 0;
@@ -46,6 +76,7 @@ private:
     std::mutex lock;
     CountEntry vertices;
     std::optional<int64_t> total;
+    std::optional<graphar::AdjListType> total_layout;
     std::map<graphar::AdjListType, LayoutCounts> layouts;
 };
 

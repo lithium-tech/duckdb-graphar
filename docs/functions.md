@@ -90,57 +90,48 @@ attached GraphAr catalog.
   machinery. Output-only property data cursors are opened lazily after a window
   has surviving rows.
 
-Layout selection estimates selectivity from the VID domain, not exact edge
-counts for both orientations. With `preserve_insertion_order=true`, scan
-batches follow partition, file and physical row order within the chosen layout.
-Use `ORDER BY` for a specified result order across layouts or query plans. The Parquet backend binds and invokes DuckDB's
-registered single-file reader directly in the executing ClientContext, without
-an internal SQL query. Projected columns are matched by name. Physical row
-bounds and intersecting row groups restrict each opened file independently;
-rows within selected groups may still be decoded outside the CSR selection.
-Exact-type scalar predicate statistics may exclude whole physical row groups
-from candidate ranges; floating-point and nested types are not used for this
-pruning. Remaining rows are still evaluated by the regular filters. Optional
-YAML integer min/max statistics supplied by the dataset must conservatively
-bound all non-NULL values in the corresponding snapshot. Floating-point YAML
-bounds are not exported to the optimizer because NaN and rounding may make
-those bounds non-conservative. When file-level parallelism is insufficient,
-all-Parquet tasks can be split at boundaries shared by every projected group. This may read output group footers
-before their data is needed. If there are no useful shared boundaries, the
-task remains file-based to avoid duplicate row-group decoding.
-Arrow reads a projected file table but casts only requested windows and compacts
-output-only columns before conversion. The explicit DuckDB CSV compatibility
-path still uses a streaming SQL query with named column projection. Native
-Parquet cursor calls are synchronous; no additional cross-row-group read-ahead
-scheduler is installed.
+Layout selection uses the VID domain to estimate selectivity. An unrestricted
+scan prefers an adjacency layout with complete count metadata, if available.
+With `preserve_insertion_order=true`, batches follow partition, file and
+physical row order within the chosen layout. Use `ORDER BY` to guarantee a
+specific result order across layouts or plans.
+
+Parquet reads use DuckDB's native single-file reader in the executing query
+context. Projected columns are matched by name. Physical row ranges and
+exact-type scalar statistics can exclude whole row groups; decoding within a
+selected group may extend beyond the CSR selection. Floating-point and nested
+statistics are not used for this pruning.
+YAML integer min/max statistics must conservatively bound all non-NULL values.
+Floating-point YAML bounds are not exported. Files can be split at row-group
+boundaries shared by projected groups when more parallelism is needed; this
+may open output-group metadata before reading their data.
+Arrow reads materialize a projected file table. The explicit CSV topology path
+in `two_hop` uses a streaming DuckDB query.
+
+Full and selective vertex/edge scans and both physical hop phases prepare
+partitions incrementally. A complete partition uses its count file rather than
+CSR offsets. Selective Parquet CSR mapping uses a forward stream; full degree
+chunks stream sequentially. Runtime membership prunes only intervals whose
+statistics prove rejection, with remaining predicates evaluated by DuckDB.
+This may read more data than exact membership selection.
 
 Unfiltered `COUNT(*)` and queries with no physical projected or predicate
-columns use metadata-only scan tasks, without opening topology or property files.
-This also applies to vertex counts. Full and selective vertex/edge scans and
-both physical phases of a hop prepare partitions incrementally on DuckDB workers.
-CSR mapping can resume inside a partition or a long adjacency range; one complete
-physical file selection is produced at a time, with at most one mapped range
-of lookahead. Pending partition and prepared-file queues are bounded by the
-worker count. Offset tables, one sparse-frontier sort per active partition,
-file-local ranges and split tasks still depend on physical chunk sizes.
-Hop roots are validated before execution; subsequent data-file and offset
-errors may be discovered only when their partitions are read. The second phase
-starts after the root producer is exhausted and all issued root tasks complete.
-Root readers are returned to the shared scan state before emitting an output
-batch. Projected root vectors are copied into the output so that a reader can
-resume on another worker without modifying previously emitted rows. A worker
-with no available work uses DuckDB's blockable-task state: registrations are
-released when a root reader becomes available, on phase publication or on
-failure. No waiting worker depends on a later invocation of a source callback
-that has already returned rows. The second phase retains its pipeline-local
-readers and reference-based output, and workers are not retired at phase
-boundaries. When no physical groups are required in phase two, workers first
-collect one row count per non-empty frontier partition, then generate balanced
-logical tasks on demand. No additional topology/property files are opened for
-that pass. Counts are shared within a bound snapshot
-and within attached table metadata. GraphAr files must remain unchanged while
-the snapshot is attached or a prepared statement is in use. Reattach or rebind
-after replacing the files. Attached table names must be unique under DuckDB's
+columns use metadata-only tasks without opening topology or property files.
+Hop roots are validated before execution; later data-file and offset errors
+may be reported when their partitions are read. The second hop phase begins
+after root tasks and their frontier merges complete, including in synchronous
+execution.
+
+Planning queues are bounded by worker count, not by total query bytes. VID
+ranges, row-group indices and sparse/dense frontier storage use DuckDB's buffer
+allocator and are not independently spillable. File-local buffers, Arrow
+materialization and snapshot metadata also consume memory.
+
+Counts are shared within a bound or attached snapshot. GraphAr files must
+remain unchanged while attached or in use by a prepared statement. Reattach
+or rebind after replacing files.
+
+Attached table names must be unique under DuckDB's
 case-insensitive name lookup. A duplicate generated name rejects catalog table
 loading as a whole; with lazy loading this may first be reported on catalog
 access rather than at `ATTACH`. A view cannot replace an existing table or view;
@@ -153,21 +144,24 @@ provide MVCC for view DDL. Replacement, alteration and dropping are not supporte
 For transactional view DDL, create views in a regular DuckDB catalog over the
 attached GraphAr tables.
 
-Exact edge cardinality is available for an empty or single-partition layout,
-or once all counts of a layout have been observed. Otherwise it is unknown. Neither cardinality estimation nor catalog storage
-information forces a full count-file scan. Counts are emitted through the
-metadata-only scan, not folded into a planning-time aggregate: the pinned
-DuckDB aggregate optimizer does not account for multi-column pushed filters
-in that rewrite. Scan workers reserve partitions independently and load counts and offsets
-outside the dispatcher lock.
+The optimizer receives exact edge cardinality. Cold planning may read vertex
+counts to choose an adjacency layout and all partition edge counts of that
+layout, even for a selective query. Partition count reads run on bounded
+DuckDB tasks; subsequent planning in the same snapshot reuses the total. In
+explicit Arrow mode each count-consuming operation shares its filesystem
+across cold count reads; cached counts need no I/O client. If a required count
+file cannot be read or is invalid, planning fails, even for a selective query
+or a query with `LIMIT` whose scan would not read that partition. Catalog
+storage information reports the known edge total or NULL without initiating
+a cold count scan. Counts are emitted through metadata-only scan tasks,
+preserving pushed predicate semantics.
 
-DuckDB profiling receives candidate rows and native Parquet row-group metrics,
-plus the selected layout and reader. `row_groups_scanned` counts native reader
-work; `total_row_groups_to_scan` counts selected row groups of opened cursors,
-not all row groups in the dataset. Compare equivalent projections with and
-without predicates to assess pruning. Candidate rows are not decoded rows or
-physical bytes, and Arrow file allocations are not fully represented by DuckDB
-buffer-manager metrics.
+DuckDB profiling reports candidate rows, the selected layout and reader, and
+native Parquet metrics. `row_groups_scanned` counts reader work, including CSR
+and repeated reads; `total_row_groups_to_scan` counts selected groups of opened
+cursors. `bytes_scanned` reports compressed Parquet column data processed by
+native readers, not total physical I/O. It excludes SDK metadata, count files
+and Arrow reads. Candidate rows are not decoded rows or physical bytes.
 
 #### Examples
 
@@ -241,8 +235,11 @@ The result is indexed by the source vertex type's VID domain. For an edge
 connecting different vertex types, destination VIDs refer to different
 vertices, even when both domains have the same size. `in_degree` is therefore
 `NULL` for that relationship. Recognized constant VID
-filters restrict the requested vertex ranges, although a touched offset file
-may still be read in full. DuckDB evaluates the pushed predicates over the
+filters restrict the requested vertex ranges. Parquet chunks use native
+physical-row selection in `auto` and `duckdb` modes. Full degree chunks stream
+sequentially through the native scan, with contiguous degree arithmetic within
+each batch. Explicit Arrow mode and non-Parquet offsets may still read a touched
+file in full. DuckDB evaluates the pushed predicates over the
 resulting vectors. Projection pushdown avoids computing degree columns not
 needed by the query.
 

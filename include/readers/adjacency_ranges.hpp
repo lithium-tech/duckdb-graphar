@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <memory_resource>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -11,13 +12,14 @@
 namespace duckdb::graphar_scan {
 
 using RowRange = std::pair<int64_t, int64_t>;
+using RowRanges = std::pmr::vector<RowRange>;
 
 // Half-open ranges within a physical chunk (vertex or edge), or a logical row partition when no files are read.
 // Logical partitions use edge_chunk only as a task subdivision index, never as a physical path.
 struct ChunkTask {
     int64_t vertex_chunk;
     int64_t edge_chunk;
-    std::vector<RowRange> ranges;
+    RowRanges ranges;
 };
 
 inline int64_t CheckedRangeLength(int64_t begin, int64_t end) {
@@ -34,6 +36,8 @@ public:
     PhysicalPartition(int64_t chunk, int64_t chunk_size) : chunk(chunk), chunk_size(chunk_size) {}
     PhysicalPartition(int64_t chunk, int64_t chunk_size, int64_t rows)
         : chunk(chunk), chunk_size(chunk_size), current{0, rows}, exhausted(true) {}
+
+    void SetMemoryResource(std::pmr::memory_resource* resource) { memory = resource; }
 
     bool Empty() const { return exhausted && current.first == current.second; }
 
@@ -69,7 +73,7 @@ public:
         };
         if (!refill()) return std::nullopt;
         const auto file = current.first / chunk_size;
-        ChunkTask task{chunk, file, {}};
+        ChunkTask task{chunk, file, RowRanges(memory)};
         do {
             const auto begin = current.first % chunk_size;
             const auto count = std::min(current.second - current.first, chunk_size - begin);
@@ -92,6 +96,7 @@ private:
     RowRange current{0, 0};
     uint64_t emitted = 0;
     bool exhausted = false;
+    std::pmr::memory_resource* memory = std::pmr::get_default_resource();
 };
 
 inline void AddLogicalRows(int64_t& total, int64_t rows) {
@@ -108,7 +113,7 @@ inline int64_t LogicalTaskSize(int64_t rows, size_t workers) {
 }
 
 // Trim only after windows have been coalesced. Keep their internal gaps and batch origins.
-inline void TrimWindows(std::vector<RowRange>& windows, const std::vector<RowRange>& ranges) {
+inline void TrimWindows(RowRanges& windows, const RowRanges& ranges) {
     size_t r = 0, out = 0;
     for (auto window : windows) {
         while (r < ranges.size() && ranges[r].second <= window.first) ++r;
@@ -124,8 +129,8 @@ inline void TrimWindows(std::vector<RowRange>& windows, const std::vector<RowRan
 }
 
 // The scan processes whole vector windows, including gaps within a window.
-inline std::vector<RowRange> CoverWindows(const std::vector<RowRange>& ranges, int64_t width) {
-    std::vector<RowRange> result;
+inline RowRanges CoverWindows(const RowRanges& ranges, int64_t width) {
+    RowRanges result(ranges.get_allocator().resource());
     if (ranges.empty()) return result;
     const auto limit = ranges.back().second;
     for (const auto& range : ranges) {
@@ -145,31 +150,39 @@ inline std::vector<RowRange> CoverWindows(const std::vector<RowRange>& ranges, i
 
 // The visitor returns false when no further row groups are needed.
 template <class Visit>
-inline void VisitIntersectingRowGroups(const std::vector<RowRange>& ranges, const std::vector<RowRange>& groups,
-                                       int64_t start, Visit visit) {
+inline void VisitIntersectingRowGroups(const RowRanges& ranges, const RowRanges& groups, int64_t start, Visit visit) {
     size_t r = 0;
     while (r < ranges.size() && ranges[r].second <= start) ++r;
     if (r == ranges.size() || groups.empty()) return;
-    // Row groups have ordered physical ends. Skip the prefix before the first requested row.
-    const auto first_row = std::max(ranges[r].first, start);
+    // Row groups have ordered physical ends. Jump over gaps between requested ranges,
+    // not just the initial prefix. Adjacent groups still use a linear walk.
     size_t g = 0;
-    if (groups.front().second <= first_row) {
-        const auto first_group =
-            std::upper_bound(groups.begin(), groups.end(), first_row,
-                             [](int64_t row, const RowRange& group) { return row < group.second; });
-        g = first_group - groups.begin();
-    }
-    for (; g < groups.size() && r < ranges.size(); ++g) {
+    while (g < groups.size() && r < ranges.size()) {
         while (r < ranges.size() && ranges[r].second <= groups[g].first) ++r;
-        if (r < ranges.size() && groups[g].first < groups[g].second &&
-            std::max(ranges[r].first, start) < groups[g].second && !visit(g))
-            return;
+        if (r == ranges.size()) return;
+        const auto first_row = std::max(ranges[r].first, start);
+        if (groups[g].second <= first_row) {
+            // Exponentially bracket the gap before binary search. This keeps small
+            // gaps cheap even in files containing many row groups.
+            const auto remaining = groups.size() - g;
+            size_t lo = 1, hi = 1;
+            while (hi < remaining && groups[g + hi].second <= first_row) {
+                lo = hi + 1;
+                hi += std::min(hi, remaining - hi);
+            }
+            g = std::upper_bound(groups.begin() + g + lo, groups.begin() + g + hi, first_row,
+                                 [](int64_t row, const RowRange& group) { return row < group.second; }) -
+                groups.begin();
+            continue;
+        }
+        if (groups[g].first < groups[g].second && !visit(g)) return;
+        ++g;
     }
 }
 
-inline std::vector<size_t> IntersectingRowGroups(const std::vector<RowRange>& ranges,
-                                                 const std::vector<RowRange>& groups, int64_t start = 0) {
-    std::vector<size_t> selected;
+inline std::pmr::vector<size_t> IntersectingRowGroups(const RowRanges& ranges, const RowRanges& groups,
+                                                      int64_t start = 0) {
+    std::pmr::vector<size_t> selected(ranges.get_allocator().resource());
     VisitIntersectingRowGroups(ranges, groups, start, [&](size_t index) {
         selected.push_back(index);
         return true;
@@ -177,7 +190,7 @@ inline std::vector<size_t> IntersectingRowGroups(const std::vector<RowRange>& ra
     return selected;
 }
 
-inline bool HasMultipleIntersectingRowGroups(const std::vector<RowRange>& ranges, const std::vector<RowRange>& groups) {
+inline bool HasMultipleIntersectingRowGroups(const RowRanges& ranges, const RowRanges& groups) {
     if (groups.size() <= 1) return false;
     size_t count = 0;
     VisitIntersectingRowGroups(ranges, groups, 0, [&](size_t) { return ++count < 2; });
@@ -185,9 +198,9 @@ inline bool HasMultipleIntersectingRowGroups(const std::vector<RowRange>& ranges
 }
 
 // Only shared row-group boundaries can split a task without duplicating decoding.
-inline std::vector<RowRange> CommonRowGroups(const std::vector<RowRange>& left, const std::vector<RowRange>& right) {
-    if (left.empty() || right.empty()) return {};
-    std::vector<RowRange> result;
+inline RowRanges CommonRowGroups(const RowRanges& left, const RowRanges& right) {
+    RowRanges result(left.get_allocator().resource());
+    if (left.empty() || right.empty()) return result;
     int64_t begin = 0;
     const auto end = std::min(left.back().second, right.back().second);
     size_t i = 0, j = 0;
@@ -205,8 +218,8 @@ inline std::vector<RowRange> CommonRowGroups(const std::vector<RowRange>& left, 
     return result;
 }
 
-inline std::vector<RowRange> IntersectRanges(const std::vector<RowRange>& left, const std::vector<RowRange>& right) {
-    std::vector<RowRange> result;
+inline RowRanges IntersectRanges(const RowRanges& left, const RowRanges& right) {
+    RowRanges result(left.get_allocator().resource());
     size_t i = 0, j = 0;
     while (i < left.size() && j < right.size()) {
         const auto lo = std::max(left[i].first, right[j].first);
@@ -227,7 +240,7 @@ inline std::vector<RowRange> IntersectRanges(const std::vector<RowRange>& left, 
 
 // Split only at physical row-group boundaries, not at arbitrary row offsets.
 // An empty result means the caller retains the original task.
-inline std::vector<ChunkTask> SplitTask(const ChunkTask& task, const std::vector<RowRange>& groups, size_t workers) {
+inline std::vector<ChunkTask> SplitTask(const ChunkTask& task, const RowRanges& groups, size_t workers) {
     if (workers <= 1) return {};
     const auto selected = IntersectingRowGroups(task.ranges, groups);
     if (selected.size() <= 1) return {};
@@ -238,7 +251,7 @@ inline std::vector<ChunkTask> SplitTask(const ChunkTask& task, const std::vector
         const auto end_group = std::min(g + per_task, selected.size()) - 1;
         const auto begin = groups[selected[g]].first;
         const auto end = groups[selected[end_group]].second;
-        ChunkTask part{task.vertex_chunk, task.edge_chunk, {}};
+        ChunkTask part{task.vertex_chunk, task.edge_chunk, RowRanges(task.ranges.get_allocator().resource())};
         while (r < task.ranges.size() && task.ranges[r].second <= begin) ++r;
         for (size_t i = r; i < task.ranges.size() && task.ranges[i].first < end; ++i) {
             const auto lo = std::max(begin, task.ranges[i].first);
@@ -252,7 +265,7 @@ inline std::vector<ChunkTask> SplitTask(const ChunkTask& task, const std::vector
 
 // Monotone cursor; emitted positions are relative to the window.
 template <class Emit>
-inline void SelectWindow(const std::vector<RowRange>& ranges, size_t& cursor, int64_t begin, int64_t end, Emit emit) {
+inline void SelectWindow(const RowRanges& ranges, size_t& cursor, int64_t begin, int64_t end, Emit emit) {
     while (cursor < ranges.size() && ranges[cursor].second <= begin) {
         ++cursor;
     }

@@ -11,21 +11,53 @@ class VidRanges {
 public:
     static constexpr int64_t limit = std::numeric_limits<int64_t>::max();
     VidRanges() = default;
-    explicit VidRanges(std::vector<RowRange> input) {
-        std::sort(input.begin(), input.end());
-        for (const auto& range : input) Append(range.first, range.second);
+    VidRanges(const VidRanges&) = delete;
+    VidRanges& operator=(const VidRanges&) = delete;
+    VidRanges(VidRanges&&) = default;
+    VidRanges& operator=(VidRanges&&) = default;
+    explicit VidRanges(RowRanges&& input) : ranges(std::move(input)) {
+        std::sort(ranges.begin(), ranges.end());
+        size_t used = 0;
+        for (auto range : ranges) {
+            range.first = std::max<int64_t>(0, range.first);
+            if (range.first >= range.second) continue;
+            if (used && range.first <= ranges[used - 1].second) {
+                ranges[used - 1].second = std::max(ranges[used - 1].second, range.second);
+            } else {
+                ranges[used++] = range;
+            }
+        }
+        if (used != ranges.size()) {
+            ranges.resize(used);
+            // Release the original input capacity after coalescing; shrink_to_fit is non-binding.
+            ranges.shrink_to_fit();
+        }
     }
-    static VidRanges Full() { return VidRanges({{0, limit}}); }
+    static VidRanges Full(std::pmr::memory_resource* memory = std::pmr::get_default_resource()) {
+        return VidRanges(RowRanges({{0, limit}}, memory));
+    }
     bool IsFull() const { return ranges.size() == 1 && ranges[0] == RowRange{0, limit}; }
     bool Empty() const { return ranges.empty(); }
-    const std::vector<RowRange>& Ranges() const { return ranges; }
+    const RowRanges& Ranges() const { return ranges; }
     uint64_t Count() const {
         uint64_t result = 0;
         for (const auto& r : ranges) result += r.second - r.first;
         return result;
     }
+    void Intersect(VidRanges&& other) {
+        if (this != &other && IsFull() && ranges.get_allocator() == other.ranges.get_allocator()) {
+            ranges = std::move(other.ranges);
+            return;
+        }
+        Intersect(static_cast<const VidRanges&>(other));
+    }
     void Intersect(const VidRanges& other) {
-        VidRanges result;
+        if (other.IsFull() || this == &other) return;
+        if (IsFull()) {
+            ranges.assign(other.ranges.begin(), other.ranges.end());
+            return;
+        }
+        VidRanges result{RowRanges(ranges.get_allocator().resource())};
         size_t i = 0, j = 0;
         while (i < ranges.size() && j < other.ranges.size()) {
             result.Append(std::max(ranges[i].first, other.ranges[j].first),
@@ -48,7 +80,7 @@ private:
             ranges.emplace_back(lo, hi);
         }
     }
-    std::vector<RowRange> ranges;
+    RowRanges ranges;
 };
 
 // Reserve partition descriptors in physical order without copying the underlying VID intervals.
@@ -116,44 +148,6 @@ private:
     int64_t rows = 0;
     int64_t position = 0;
     size_t next_range = 0;
-};
-
-// Resume membership evaluation one vector-sized batch at a time. Coalesce surviving VIDs
-// across batch boundaries so an all-pass interval still maps to a single CSR range.
-class VidRangeRefinement {
-public:
-    void Reset(RowRange range) {
-        position = range.first;
-        end = range.second;
-        batch.clear();
-        next = 0;
-    }
-
-    bool Empty() const { return position == end && next == batch.size(); }
-
-    template <class Select>
-    bool Next(int64_t batch_size, RowRange& range, Select select) {
-        auto available = [&] {
-            while (next == batch.size() && position < end) {
-                batch.clear();
-                next = 0;
-                const auto begin = position;
-                position += std::min(batch_size, end - position);
-                select(begin, position, [&](RowRange selected) { batch.push_back(selected); });
-            }
-            return next != batch.size();
-        };
-        if (!available()) return false;
-        range = batch[next++];
-        while (available() && batch[next].first == range.second) range.second = batch[next++].second;
-        return true;
-    }
-
-private:
-    int64_t position = 0;
-    int64_t end = 0;
-    std::vector<RowRange> batch;
-    size_t next = 0;
 };
 
 }  // namespace duckdb::graphar_scan

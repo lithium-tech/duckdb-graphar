@@ -60,7 +60,7 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadVertices::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
-    auto count = bd.GetCounts()->VertexCount();
+    auto count = bd.GetCounts()->VertexCount(context);
     return make_uniq<NodeStatistics>(count, count);
 }
 unique_ptr<GlobalTableFunctionState> ReadVertices::InitScan(ClientContext& context, TableFunctionInitInput& input) {
@@ -71,7 +71,7 @@ unique_ptr<GlobalTableFunctionState> ReadVertices::InitScan(ClientContext& conte
     EmitScanEvent(context, bind);
     return make_uniq<graphar_scan::VertexTableScanGlobal>(context, vertex, bind.graph_info->GetPrefix(), types,
                                                           bind.flatten_prop_names, bind.GetCounts(),
-                                                          graphar_scan::BuildScanSpec(input, 1));
+                                                          graphar_scan::BuildScanSpec(context, input, 1));
 }
 
 unique_ptr<LocalTableFunctionState> ReadVertices::InitScanLocal(ExecutionContext& context, TableFunctionInitInput&,

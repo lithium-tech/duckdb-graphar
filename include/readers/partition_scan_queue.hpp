@@ -17,11 +17,13 @@ namespace duckdb::graphar_scan {
 template <class Task, class Partition = PhysicalPartition>
 class PartitionScanQueue {
 public:
-    PartitionScanQueue(int64_t partitions, int64_t chunk_size, uint64_t workers, bool split_file)
+    PartitionScanQueue(int64_t partitions, int64_t chunk_size, uint64_t workers, bool split_file,
+                       std::pmr::memory_resource* memory = std::pmr::get_default_resource())
         : partitions(partitions),
           chunk_size(chunk_size),
           workers(workers),
-          split_file(split_file && partitions > 0 && workers / partitions > 1) {}
+          split_file(split_file && partitions > 0 && workers / partitions > 1),
+          memory(memory) {}
 
     template <class Count, class Prepare, class Check>
     bool Next(Count count, Prepare prepare, Task& task, uint64_t& task_id, Check check) {
@@ -104,7 +106,8 @@ public:
                     if constexpr (InlineAdvance) {
                         Load(
                             guard, check, [&] { return read(std::move(selected)); },
-                            [&](auto mapped) {
+                            [&](auto&& mapped) {
+                                mapped.Files().SetMemoryResource(memory);
                                 entry.partition.emplace(std::move(mapped));
                                 entry.loading = false;
                             });
@@ -114,10 +117,11 @@ public:
                             guard, check,
                             [&] {
                                 auto mapped = read(std::move(selected));
+                                mapped.Files().SetMemoryResource(memory);
                                 auto first = advance(mapped);
                                 return std::make_pair(std::move(mapped), std::move(first));
                             },
-                            [&](auto mapped) {
+                            [&](auto&& mapped) {
                                 entry.partition.emplace(std::move(mapped.first));
                                 entry.ready = std::move(mapped.second);
                                 entry.loading = false;
@@ -164,6 +168,7 @@ private:
     const int64_t chunk_size;
     const uint64_t workers;
     const bool split_file;
+    std::pmr::memory_resource* const memory;
     std::mutex lock;
     std::condition_variable changed;
     std::deque<Pending> pending;

@@ -30,12 +30,13 @@ TableFunction GraphArTableEntry::GetScanFunction(ClientContext&, unique_ptr<Func
     return ReadEdges::GetScanFunction();
 }
 
-TableStorageInfo GraphArTableEntry::GetStorageInfo(ClientContext&) {
+TableStorageInfo GraphArTableEntry::GetStorageInfo(ClientContext& context) {
     TableStorageInfo result;
     const auto& counts = read_bind_data->GetCounts();
     if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(read_bind_data->GetTypeInfo())) {
-        result.cardinality = counts->VertexCount();
-    } else if (auto count = counts->KnownOrSinglePartitionTotal()) {
+        result.cardinality = counts->VertexCount(context);
+    } else if (auto count = counts->KnownTotal()) {
+        // Catalog introspection must not complete a cold edge relation.
         result.cardinality = *count;
     }
     return result;

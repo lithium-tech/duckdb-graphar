@@ -72,6 +72,7 @@ add_test(NAME ${DUCKDB_EXTENSION_NAME}_unittest COMMAND unittest_graphar
          WORKING_DIRECTORY "${EXTENSION_ROOT_DIR}")
 
 # Pure CSR/frontier tests require neither DuckDB nor GraphAr at runtime.
+# Frontier uses the project's existing header-only Boost.Unordered implementation.
 foreach(kernel_test IN ITEMS adjacency_ranges hop_frontier)
     add_executable(graphar_${kernel_test}_test ../standalone/test_${kernel_test}.cpp)
     target_include_directories(graphar_${kernel_test}_test PRIVATE "${EXTENSION_ROOT_DIR}/include")
@@ -81,3 +82,4 @@ endforeach()
 
 find_package(Threads REQUIRED)
 target_link_libraries(graphar_adjacency_ranges_test PRIVATE Threads::Threads)
+target_link_libraries(graphar_hop_frontier_test PRIVATE Threads::Threads Boost::headers)

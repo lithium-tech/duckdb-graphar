@@ -63,9 +63,8 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
-    auto count = bd.GetCounts()->KnownOrSinglePartitionTotal();
-    if (!count) return nullptr;
-    return make_uniq<NodeStatistics>(*count, *count);
+    const auto count = bd.GetCounts()->EdgeTotal(context);
+    return make_uniq<NodeStatistics>(count, count);
 }
 //-------------------------------------------------------------------
 // Execution-time scan (also used by attached GraphAr edge tables)
@@ -76,9 +75,9 @@ unique_ptr<GlobalTableFunctionState> ReadEdges::InitScan(ClientContext& context,
     vector<LogicalType> types;
     for (const auto& type : bind.flatten_prop_types) types.push_back(GraphArFunctions::graphArT2duckT(type));
     EmitScanEvent(context, bind);
+    auto spec = graphar_scan::BuildEdgeScanSpec(context, *edge, input, bind.GetCounts()->KnownTotalLayout());
     return make_uniq<graphar_scan::EdgeTableScanGlobal>(context, edge, bind.graph_info->GetPrefix(), types,
-                                                        bind.flatten_prop_names, bind.GetCounts(),
-                                                        graphar_scan::BuildEdgeScanSpec(*edge, input));
+                                                        bind.flatten_prop_names, bind.GetCounts(), std::move(spec));
 }
 
 unique_ptr<LocalTableFunctionState> ReadEdges::InitScanLocal(ExecutionContext& context, TableFunctionInitInput&,
