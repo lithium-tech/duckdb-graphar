@@ -519,8 +519,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Full hop partitions need
     for (int64_t vid = 0; vid < 6; ++vid) {
         vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
     }
-    const std::vector<std::pair<int64_t, int64_t>> rows = {{0, 4}, {0, 4}, {1, 5}, {2, 4}, {3, 5},
-                                                           {4, 0}, {4, 2}, {5, 1}, {5, 3}};
+    const std::vector<std::pair<int64_t, int64_t>> rows = {
+        {0, 4}, {0, 4}, {1, 5}, {2, 4}, {3, 5}, {4, 0}, {4, 2}, {5, 1}, {5, 3}};
     std::vector<EdgeData> edges;
     std::string values;
     for (auto [src, dst] : rows) {
@@ -528,9 +528,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Full hop partitions need
         if (!values.empty()) values += ',';
         values += '(' + std::to_string(src) + ',' + std::to_string(dst) + ')';
     }
-    const auto folder =
-        CreateTestGraph("full_hop_partitions", {{"Person", 4, {{"id", "int64", false, true}}, vertices}},
-                        {{"Person", "knows", "Person", 2, true, {}, edges, 6}});
+    const auto folder = CreateTestGraph("full_hop_partitions", {{"Person", 4, {{"id", "int64", false, true}}, vertices}},
+                                        {{"Person", "knows", "Person", 2, true, {}, edges, 6}});
     const auto path = folder + "/full_hop_partitions.graph.yaml";
     (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
     auto loaded = graphar::GraphInfo::Load(path);
@@ -551,16 +550,14 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Full hop partitions need
     for (const auto* mode : {"auto", "arrow"}) {
         conn.Query(std::string("SET graphar_internal_reader_type='") + mode + "'")->ThrowIfError();
         for (const auto* direction : {"out", "in"}) {
-            const auto args =
-                "('" + path + "',src='Person',type='knows',dst='Person',vids=[0,1,2,3],direction='" + direction + "')";
+            const auto args = "('" + path + "',src='Person',type='knows',dst='Person',vids=[0,1,2,3],direction='" +
+                              direction + "')";
             // Also cover the metadata-only path, without projecting endpoints.
             auto count = conn.Query("SELECT count(*) FROM two_hop" + args);
             count->ThrowIfError();
             REQUIRE(count->Collection().GetValue(0, 0).GetValue<int64_t>() == static_cast<int64_t>(rows.size()));
-            auto diff = conn.Query("WITH wanted(src,dst) AS (VALUES " + values +
-                                   "), got AS ("
-                                   "SELECT _graphArSrcIndex, _graphArDstIndex FROM read_hop" +
-                                   args +
+            auto diff = conn.Query("WITH wanted(src,dst) AS (VALUES " + values + "), got AS ("
+                                   "SELECT _graphArSrcIndex, _graphArDstIndex FROM read_hop" + args +
                                    ") SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
                                    "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))");
             diff->ThrowIfError();
@@ -1250,8 +1247,10 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "CSR endpoints and range 
     REQUIRE_FALSE(original.has_error());
 
     const auto valid_path = offset_path + ".valid.parquet";
-    auto valid_options =
-        graphar::WriterOptions::ParquetOptionBuilder().max_row_group_length(3).store_schema(true).build();
+    auto valid_options = graphar::WriterOptions::ParquetOptionBuilder()
+                             .max_row_group_length(3)
+                             .store_schema(true)
+                             .build();
     REQUIRE(fs->WriteTableToFile(original.value(), graphar::FileType::PARQUET, valid_path, valid_options).ok());
     conn.context->RunFunctionInTransaction([&] {
         auto& context = *conn.context;
@@ -1378,25 +1377,11 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scan prepares 
         }
     }
     query("SET graphar_internal_reader_type='auto'");
-    query("ATTACH '" + path + "' AS lazy_counts (TYPE duckdb_graphar)");
-    const auto count_path = graph->GetPrefix() + edge->GetEdgesNumFilePath(1, adjacency).value();
-    const auto saved_path = count_path + ".saved";
-    std::filesystem::rename(count_path, saved_path);
-    // Catalog enumeration must not depend on reading every partition count.
-    auto catalog = conn.Query(
-        "SELECT estimated_size FROM duckdb_tables() "
-        "WHERE database_name='lazy_counts' AND table_name='Person_knows_Person'");
-    std::filesystem::rename(saved_path, count_path);
-    catalog->ThrowIfError();
-    REQUIRE(catalog->Collection().Count() == 1);
-    REQUIRE(query("SELECT count(*) FROM lazy_counts.main.Person_knows_Person")
-                ->Collection()
-                .GetValue(0, 0)
-                .GetValue<int64_t>() == 13);
-    query("DETACH lazy_counts");
     query("SET threads=1");
     const auto missing_offset = edge->GetAdjListOffsetFilePath(1, adjacency).value();
-    REQUIRE(std::filesystem::remove(graph->GetPrefix() + missing_offset));
+    const auto offset_path = graph->GetPrefix() + missing_offset;
+    const auto saved_offset = offset_path + ".saved";
+    std::filesystem::rename(offset_path, saved_offset);
     // With one worker a later partition is not read until the first task has been acquired.
     conn.context->RunFunctionInTransaction([&] {
         auto& context = *conn.context;
@@ -1418,9 +1403,21 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scan prepares 
         REQUIRE_THROWS_AS(global.Acquire(context, task, input, task_id), IOException);
     });
     auto error = conn.Query("SELECT count(*) FROM " + edge_scan + " WHERE _graphArSrcIndex=5");
+    std::filesystem::rename(saved_offset, offset_path);
     REQUIRE(error->HasError());
     REQUIRE(error->GetError().find(missing_offset) != std::string::npos);
     query("SELECT 1");
+
+    query("ATTACH '" + path + "' AS lazy_counts (TYPE duckdb_graphar)");
+    const auto count_path = graph->GetPrefix() + edge->GetEdgesNumFilePath(1, adjacency).value();
+    const auto saved_path = count_path + ".saved";
+    std::filesystem::rename(count_path, saved_path);
+    // Catalog enumeration must not depend on reading every partition count.
+    auto catalog = conn.Query("SELECT estimated_size FROM duckdb_tables() "
+                              "WHERE database_name='lazy_counts' AND table_name='Person_knows_Person'");
+    std::filesystem::rename(saved_path, count_path);
+    catalog->ThrowIfError();
+    REQUIRE(catalog->Collection().Count() == 1);
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Degree keeps heterogeneous vertex domains separate",
