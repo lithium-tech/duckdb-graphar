@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <exception>
 #include <iterator>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -22,11 +23,16 @@ namespace GraphArMetrics {
 // threads of the scan, so a parallel stage can take more time than the query.
 // Times are inclusive: "stage.*" covers the whole callback, the other points
 // are parts of it.
+//
+// Every call into the GraphAr library is timed with GraphArLibraryScope: as
+// its own point and as part of "library.total", where a call inside another
+// one is counted once.
 #define GRAPHAR_TIMED_POINTS(X)                      \
     X(Bind, "stage.bind")                            \
     X(LoadGraphInfo, "bind.load_graph_info")         \
     X(LoadEdgeInfo, "bind.load_edge_info")           \
     X(CatalogLookup, "bind.catalog_lookup")          \
+    X(LoadTables, "catalog.load_tables")             \
     X(SetBindData, "bind.set_bind_data")             \
     X(ParseStatistics, "bind.parse_statistics")      \
     X(BindUsageAnalytics, "bind.usage_analytics")    \
@@ -37,6 +43,9 @@ namespace GraphArMetrics {
     X(CreateReaders, "init.create_readers")          \
     X(EdgesCollection, "init.edges_collection")      \
     X(Bfs, "init.bfs")                               \
+    X(BfsFind, "bfs.find_edges")                     \
+    X(BfsReadEndpoint, "bfs.read_endpoint")          \
+    X(BfsNextEdge, "bfs.next_edge")                  \
     X(InitLocal, "stage.init_local")                 \
     X(Execute, "stage.execute")                      \
     X(AcquireTask, "execute.acquire_task")           \
@@ -53,7 +62,10 @@ namespace GraphArMetrics {
     X(ReadDegrees, "execute.read_degrees")           \
     X(ArrowToDuck, "reader.arrow_to_duck")           \
     X(ReadCountFile, "counts.read_file")             \
-    X(ReadOffsets, "reader.read_offsets")
+    X(ReadOffsets, "reader.read_offsets")            \
+    X(ReadFile, "reader.read_file")                  \
+    X(OpenFileSystem, "reader.open_file_system")     \
+    X(Library, "library.total")
 
 enum class Point : size_t {
 #define GRAPHAR_TIMED_POINT_ENUM(NAME, KEY) NAME,
@@ -74,9 +86,17 @@ static_assert(std::size(POINT_KEYS) == POINT_COUNT);
 // Suffix of the key with the number of calls of a point.
 inline constexpr const char* CALLS_SUFFIX = "_count";
 
-// Query-level metrics (outside of any table-function operator).
+// Query-level metric "graphar.<key>": the time of the point, summed over the
+// scans of the query.
+const std::string& TimeMetric(size_t point);
+// Query-level metric "graphar.<key>_count": the calls of the point in the query.
+const std::string& CountMetric(size_t point);
+
+// Query-level metrics outside of any timed point.
 inline constexpr const char* ATTACH_METRIC = "graphar.attach";
 inline constexpr const char* LOAD_TABLES_METRIC = "graphar.load_tables";
+// Looking up entries of attached catalogs; the first lookup creates the tables.
+inline constexpr const char* CATALOG_METRIC = "graphar.catalog";
 }  // namespace GraphArMetrics
 
 namespace duckdb {
@@ -131,6 +151,11 @@ public:
         }
     }
 
+    //! Adds what was recorded since the last call to the query-level metrics
+    //! graphar.<key> and graphar.<key>_count. Thread-safe: threads that report
+    //! the same timings at once take turns.
+    void ReportTo(ClientContext& context);
+
     //! Where the timed points of the current thread go (null: nowhere).
     static GraphArTimings*& Current() {
         thread_local GraphArTimings* current = nullptr;
@@ -138,16 +163,14 @@ public:
     }
 
 private:
-    void CopyFrom(const GraphArTimings& other) {
-        for (size_t i = 0; i < cells.size(); i++) {
-            cells[i].nanos.store(other.cells[i].nanos.load(std::memory_order_relaxed), std::memory_order_relaxed);
-            cells[i].calls.store(other.cells[i].calls.load(std::memory_order_relaxed), std::memory_order_relaxed);
-        }
-        enabled.store(other.Enabled(), std::memory_order_relaxed);
-    }
+    void CopyFrom(const GraphArTimings& other);
 
     std::array<Cell, GraphArMetrics::POINT_COUNT> cells;
     std::atomic<bool> enabled{false};
+    std::mutex reporting;
+    //! Last values reported to the query-level metrics; guarded by `reporting`.
+    std::array<int64_t, GraphArMetrics::POINT_COUNT> reported_nanos{};
+    std::array<int64_t, GraphArMetrics::POINT_COUNT> reported_calls{};
 };
 
 //! Sends the timed points of this thread to `timings` (null: drops them) for
@@ -183,21 +206,68 @@ public:
             timings = nullptr;
         }
     }
-    ~GraphArTimingScope() {
-        if (timings && std::uncaught_exceptions() == exceptions) {
-            timings->Record(point, start.ElapsedNanos());
-        }
-    }
+    ~GraphArTimingScope() { Add(point); }
 
     GraphArTimingScope(const GraphArTimingScope&) = delete;
     GraphArTimingScope& operator=(const GraphArTimingScope&) = delete;
+
+protected:
+    //! Adds the time of this scope to `target`. The time is measured at the
+    //! first call only.
+    void Add(GraphArPoint target) {
+        if (!timings) {
+            return;
+        }
+        if (!measured) {
+            measured = true;
+            nanos = std::uncaught_exceptions() == exceptions ? start.ElapsedNanos() : -1;
+        }
+        if (nanos >= 0) {
+            timings->Record(target, nanos);
+        }
+    }
 
 private:
     GraphArTimings* timings;
     GraphArPoint point;
     int exceptions;
     TimePoint start;
+    bool measured = false;
+    int64_t nanos = 0;
 };
+
+//! Times a block as a call into the GraphAr library: as `point` and, when no
+//! other library call encloses it on this thread, as library.total. The total
+//! is the time spent inside the library; nested calls are not counted twice.
+class GraphArLibraryScope : public GraphArTimingScope {
+public:
+    explicit GraphArLibraryScope(GraphArPoint point) : GraphArTimingScope(point), outermost(Depth()++ == 0) {}
+    ~GraphArLibraryScope() {
+        if (outermost) {
+            Add(GraphArPoint::Library);
+        }
+        Depth()--;
+    }
+
+    GraphArLibraryScope(const GraphArLibraryScope&) = delete;
+    GraphArLibraryScope& operator=(const GraphArLibraryScope&) = delete;
+
+private:
+    //! Number of library calls that enclose the current point of this thread.
+    static int& Depth() {
+        thread_local int depth = 0;
+        return depth;
+    }
+
+    bool outermost;
+};
+
+//! Runs a call into the GraphAr library, timed as `point` (see GraphArLibraryScope).
+template <typename Call>
+decltype(auto) GraphArLibraryCall(GraphArPoint point, Call&& call) {
+    GraphArLibraryScope timer(point);
+    return call();
+}
 
 //! A whole table-function callback: makes `timings` the target and times the
 //! callback as `point`.
@@ -250,7 +320,8 @@ private:
     MetricsTimer timer;
 };
 
-//! Adds the timed points of the bind data and the global state to the scan.
+//! Adds the timed points of the bind data and the global state to the scan,
+//! and reports them as the query-level metrics graphar.<key>.
 void GraphArGetMetrics(TableFunctionGetMetricsInput& input);
 
 //! The same, after the reader metrics of the shared chunk-based scanner.

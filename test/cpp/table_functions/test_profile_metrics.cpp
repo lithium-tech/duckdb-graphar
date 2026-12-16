@@ -7,6 +7,7 @@
 #include <duckdb.hpp>
 #include <filesystem>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -25,6 +26,9 @@ using ExtraInfo = std::map<std::string, std::string>;
 // The tests run from the repository root (see test/cpp/CMakeLists.txt), but
 // the graph info must be given by an absolute path.
 std::string GraphPath() { return std::filesystem::absolute("data/snap-musae-github/graphar/Git.graph.yaml").string(); }
+
+// Times are reported rounded to a microsecond.
+constexpr double ROUNDING = 0.000003;
 
 void FindTableScan(const ProfilingNode& node, ExtraInfo& result) {
     const auto& metrics = node.GetOperatorMetrics();
@@ -54,8 +58,9 @@ ExtraInfo ScanExtraInfo(Connection& con, const std::string& query) {
     return info;
 }
 
-// The graphar.* metrics of the last statement, in seconds.
-std::map<std::string, double> QueryMetrics(Connection& con) {
+// The graphar.* metrics of the last statement: timings in seconds, counters as
+// numbers.
+std::map<std::string, double> LastQueryMetrics(Connection& con) {
     std::map<std::string, double> metrics;
     QueryProfiler::Get(*con.context)
         .GetFinalizedProfileUnderLock([&](duckdb::optional_ptr<const duckdb::GatheredMetrics> gathered,
@@ -64,9 +69,12 @@ std::map<std::string, double> QueryMetrics(Connection& con) {
                 return;
             }
             for (const auto& [key, value] : gathered->GetMetrics()) {
-                if (key.rfind("graphar.", 0) == 0) {
-                    metrics[key] = value.GetValue<double>();
+                if (key.rfind("graphar.", 0) != 0) {
+                    continue;
                 }
+                metrics[key] = value.type().id() == duckdb::LogicalTypeId::UBIGINT
+                                   ? static_cast<double>(value.GetValue<uint64_t>())
+                                   : value.GetValue<double>();
             }
         });
     return metrics;
@@ -88,6 +96,19 @@ int64_t Calls(const ExtraInfo& info, const char* key) {
     return it == info.end() ? 0 : std::stoll(it->second);
 }
 
+// Seconds of `key`, or 0 when the point did not fire.
+double Seconds(const ExtraInfo& info, const char* key) {
+    auto it = info.find(key);
+    return it == info.end() ? 0.0 : std::stod(it->second);
+}
+
+int64_t Scalar(Connection& con, const std::string& query) {
+    auto result = con.Query(query);
+    INFO((result->HasError() ? result->GetError() : std::string()));
+    REQUIRE_FALSE(result->HasError());
+    return result->Collection().GetValue(0, 0).GetValue<int64_t>();
+}
+
 // A vertex scan that reads a property file: count(*) alone is answered from
 // the vertex count alone, without opening any file.
 std::string VertexScan() {
@@ -98,10 +119,10 @@ TEST_CASE ("read_vertices reports every stage of the scan", "[graphar_profile]")
     Session session(1);
     auto info = ScanExtraInfo(session.con, VertexScan());
 
-    for (const char* key :
-         {"stage.bind", "bind.load_graph_info", "bind.set_bind_data", "stage.init", "init.usage_analytics",
-          "stage.init_local", "stage.execute", "execute.acquire_task", "execute.start_task", "execute.read_task",
-          "execute.open_file", "execute.read_chunk", "reader.fetch", "execute.filter", "counts.read_file"}) {
+    for (const char* key : {"stage.bind", "bind.load_graph_info", "bind.set_bind_data", "stage.init",
+                            "init.usage_analytics", "stage.init_local", "stage.execute", "execute.acquire_task",
+                            "execute.start_task", "execute.read_task", "execute.open_file", "execute.read_chunk",
+                            "reader.fetch", "execute.filter", "counts.read_file", "library.total"}) {
         INFO(key);
         REQUIRE(info.count(key) == 1);
         REQUIRE(Calls(info, key) >= 1);
@@ -144,6 +165,100 @@ TEST_CASE ("Every thread of a scan adds to the same timings", "[graphar_profile]
     CHECK(totals.calls[static_cast<size_t>(Point::Bind)] == 0);
 }
 
+TEST_CASE ("Every point is a query-level metric", "[graphar_profile]") {
+    Session session(1);
+    REQUIRE(ScanExtraInfo(session.con, VertexScan()).count("stage.bind") == 1);
+    auto metrics = LastQueryMetrics(session.con);
+    REQUIRE(metrics.count("graphar.stage.bind") == 1);
+    REQUIRE(metrics["graphar.stage.bind_count"] == 1);
+    REQUIRE(metrics["graphar.stage.init_count"] == 1);
+    REQUIRE(metrics["graphar.library.total_count"] >= 1);
+    REQUIRE(metrics["graphar.execute.read_chunk_count"] >= 1);
+
+    // Two scans of one query are summed.
+    const auto other = "SELECT count(*) FROM read_vertices('" + GraphPath() + "', type='Person') WHERE id >= 1";
+    REQUIRE(ScanExtraInfo(session.con, VertexScan() + " UNION ALL " + other).count("stage.bind") == 1);
+    REQUIRE(LastQueryMetrics(session.con)["graphar.stage.bind_count"] == 2);
+
+    // The metrics are listed, so they can be selected with tracked_metrics.
+    REQUIRE(Scalar(session.con,
+                   "SELECT count(*) FROM duckdb_available_metrics() WHERE metric_name IN "
+                   "('graphar.stage.bind', 'graphar.stage.bind_count', 'graphar.library.total', 'graphar.attach', "
+                   "'graphar.load_tables', 'graphar.catalog')") == 6);
+}
+
+TEST_CASE ("Time spent in the GraphAr library is reported with the scan", "[graphar_profile]") {
+    Session session(1);
+    auto info = ScanExtraInfo(session.con, VertexScan());
+
+    // With the native Parquet reader the library loads the graph info and the
+    // vertex count; the data files are read by DuckDB.
+    REQUIRE(Calls(info, "library.total") >= 2);
+    REQUIRE(Seconds(info, "library.total") + ROUNDING >=
+            Seconds(info, "bind.load_graph_info") + Seconds(info, "counts.read_file"));
+    // Library calls are made by the stages of the scan, so they fit into them.
+    double stages = 0;
+    for (const char* key :
+         {"stage.bind", "stage.cardinality", "stage.statistics", "stage.init", "stage.init_local", "stage.execute"}) {
+        stages += Seconds(info, key);
+    }
+    REQUIRE(stages > 0);
+    REQUIRE(Seconds(info, "library.total") <= stages + ROUNDING);
+}
+
+TEST_CASE ("Files read through the GraphAr library are part of library.total", "[graphar_profile]") {
+    Session session(1);
+    REQUIRE_FALSE(session.con.Query("SET graphar_internal_reader_type='arrow'")->HasError());
+    auto info = ScanExtraInfo(session.con, VertexScan());
+
+    REQUIRE(Calls(info, "reader.open_file_system") >= 1);
+    REQUIRE(Calls(info, "reader.read_file") >= 1);
+    REQUIRE(Calls(info, "reader.arrow_to_duck") >= 1);
+    REQUIRE(Seconds(info, "library.total") + ROUNDING >= Seconds(info, "reader.read_file"));
+}
+
+TEST_CASE ("Nested calls into the GraphAr library count once for library.total", "[graphar_profile]") {
+    Session session(1);
+    using Point = duckdb::GraphArPoint;
+    auto index = [](Point point) { return static_cast<size_t>(point); };
+
+    duckdb::GraphArTimings timings;
+    duckdb::GraphArTimingTarget target(&timings, *session.con.context);
+    {
+        duckdb::GraphArLibraryScope outer(Point::ApplyFilters);
+        duckdb::GraphArLibraryScope inner(Point::ReadOffsets);
+    }
+    {
+        try {
+            duckdb::GraphArLibraryScope failing(Point::LoadGraphInfo);
+            throw std::runtime_error("load failed");
+        } catch (const std::runtime_error&) {
+            // The scope of the failed call must be left behind.
+        }
+    }
+    {
+        duckdb::GraphArLibraryScope after(Point::ReadOffsets);
+    }
+
+    duckdb::GraphArTimingTotals totals;
+    timings.AddTo(totals);
+    CHECK(totals.calls[index(Point::ApplyFilters)] == 1);
+    CHECK(totals.calls[index(Point::ReadOffsets)] == 2);
+    CHECK(totals.calls[index(Point::LoadGraphInfo)] == 0);
+    // The nested call is part of its outer call, the failed one is dropped.
+    CHECK(totals.calls[index(Point::Library)] == 2);
+    CHECK(totals.nanos[index(Point::Library)] <=
+          totals.nanos[index(Point::ApplyFilters)] + totals.nanos[index(Point::ReadOffsets)]);
+}
+
+TEST_CASE ("A failed call into the GraphAr library does not hide the next ones", "[graphar_profile]") {
+    Session session(1);
+    REQUIRE(session.con.Query("SELECT count(*) FROM read_vertices('" + GraphPath() + ".missing.yaml', type='Person')")
+                ->HasError());
+    auto info = ScanExtraInfo(session.con, VertexScan());
+    REQUIRE(Calls(info, "library.total") >= 1);
+}
+
 TEST_CASE ("A pushed-down filter is applied while scanning", "[graphar_profile]") {
     Session session(1);
     auto info = ScanExtraInfo(session.con, "SELECT count(*) FROM read_vertices('" + GraphPath() +
@@ -162,13 +277,6 @@ TEST_CASE ("Graph functions report their own steps", "[graphar_profile]") {
     REQUIRE(Calls(degree, "execute.read_degrees") >= 1);
     REQUIRE(Calls(degree, "reader.read_offsets") >= 1);
 
-    // 1 -> 2370 -> 184: the search runs on both adjacency lists.
-    auto shortest_path = ScanExtraInfo(session.con, "SELECT count(*) FROM shortest_path(1, 184, '" + graph +
-                                                        "', src='Person', type='knows', dst='Person')");
-    REQUIRE(Calls(shortest_path, "init.usage_analytics") == 1);
-    REQUIRE(Calls(shortest_path, "init.edges_collection") == 1);
-    REQUIRE(Calls(shortest_path, "init.bfs") == 1);
-
     auto two_hop =
         ScanExtraInfo(session.con, "SELECT count(*) FROM two_hop('" + graph + "', src='Person', type='knows', vid=1)");
     REQUIRE(Calls(two_hop, "stage.init") == 1);
@@ -176,30 +284,64 @@ TEST_CASE ("Graph functions report their own steps", "[graphar_profile]") {
     REQUIRE(Calls(two_hop, "execute.read_task") >= 1);
 }
 
-TEST_CASE ("Attaching a graph and creating its tables are reported", "[graphar_profile]") {
+TEST_CASE ("The shortest path search reports its calls into the GraphAr library", "[graphar_profile]") {
+    Session session(1);
+    // 1 -> 2370 -> 184: the search expands the frontier of both ends and walks
+    // past the first edge of vertex 1.
+    auto info = ScanExtraInfo(session.con, "SELECT count(*) FROM shortest_path(1, 184, '" + GraphPath() +
+                                               "', src='Person', type='knows', dst='Person')");
+    REQUIRE(Calls(info, "init.usage_analytics") == 1);
+    REQUIRE(Calls(info, "init.edges_collection") == 1);
+    REQUIRE(Calls(info, "init.bfs") == 1);
+    REQUIRE(Calls(info, "bfs.find_edges") >= 2);
+    REQUIRE(Calls(info, "bfs.read_endpoint") >= 2);
+    REQUIRE(Calls(info, "bfs.next_edge") >= 1);
+    // The search, the collections and the graph info are all library calls.
+    REQUIRE(Seconds(info, "library.total") + ROUNDING >=
+            Seconds(info, "init.bfs") + Seconds(info, "init.edges_collection") + Seconds(info, "bind.load_graph_info"));
+    // They all happen in bind and init.
+    REQUIRE(Seconds(info, "library.total") <= Seconds(info, "stage.bind") + Seconds(info, "stage.init") + ROUNDING);
+}
+
+TEST_CASE ("Attaching a graph and resolving its catalog are reported", "[graphar_profile]") {
     Session session(1);
     auto& con = session.con;
     // Only this coverage profiles statements without profiled operators, like ATTACH.
     REQUIRE_FALSE(con.Query("SET profiling_coverage='ALL'")->HasError());
+    const auto attach = "ATTACH '" + GraphPath() + "' AS test_db (TYPE duckdb_graphar)";
 
-    REQUIRE_FALSE(con.Query("ATTACH '" + GraphPath() + "' AS test_db (TYPE duckdb_graphar)")->HasError());
-    REQUIRE(QueryMetrics(con).count("graphar.attach") == 1);
+    REQUIRE_FALSE(con.Query(attach)->HasError());
+    auto attached = LastQueryMetrics(con);
+    REQUIRE(attached.count("graphar.attach") == 1);
+    // ATTACH has no scan: the graph info load is reported for the query.
+    REQUIRE(attached["graphar.library.total_count"] == 1);
+    REQUIRE(attached["graphar.library.total"] <= attached["graphar.attach"] + ROUNDING);
 
     // The tables are created by the first lookup, which is not part of the scan.
     auto table = ScanExtraInfo(con, "SELECT count(*) FROM test_db.Person");
     REQUIRE(Calls(table, "stage.execute") >= 1);
     REQUIRE(Calls(table, "bind.set_bind_data") == 0);
-    auto created = QueryMetrics(con);
+    auto created = LastQueryMetrics(con);
     REQUIRE(created.count("graphar.load_tables") == 1);
-    REQUIRE(created["graphar.load_tables"] >= 0.0);
+    REQUIRE(created.count("graphar.catalog") == 1);
+    REQUIRE(created["graphar.load_tables"] <= created["graphar.catalog"] + ROUNDING);
 
     REQUIRE(ScanExtraInfo(con, "SELECT count(*) FROM test_db.Person").count("stage.execute") == 1);
-    REQUIRE(QueryMetrics(con).count("graphar.load_tables") == 0);
+    auto resolved = LastQueryMetrics(con);
+    REQUIRE(resolved.count("graphar.catalog") == 1);
+    REQUIRE(resolved.count("graphar.load_tables") == 0);
 
-    // A function bound through the catalog reports the lookup.
+    // A fresh catalog: its tables are created by the first function bound through it.
+    // Attaching made it the default database, which cannot be detached.
+    REQUIRE_FALSE(con.Query("USE memory")->HasError());
+    REQUIRE_FALSE(con.Query("DETACH test_db")->HasError());
+    REQUIRE_FALSE(con.Query(attach)->HasError());
     auto hop = ScanExtraInfo(con, "SELECT count(*) FROM read_hop('Person_knows_Person', catalog='test_db', vid=1)");
     REQUIRE(Calls(hop, "bind.catalog_lookup") == 1);
-    REQUIRE(Calls(hop, "stage.bind") == 1);
+    REQUIRE(Calls(hop, "catalog.load_tables") == 1);
+    REQUIRE(Seconds(hop, "catalog.load_tables") <= Seconds(hop, "bind.catalog_lookup") + ROUNDING);
+    // The tables made by the catalog are not the bind data of this scan.
+    REQUIRE(Calls(hop, "bind.set_bind_data") == 1);
 }
 
 TEST_CASE ("Nothing is reported while profiling is off", "[graphar_profile]") {

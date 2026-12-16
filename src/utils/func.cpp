@@ -45,7 +45,7 @@ void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& sch
 }
 
 std::shared_ptr<graphar::GraphInfo> LoadGraphInfo(const std::string& path, ClientContext& context) {
-    GraphArTimingScope timer(GraphArPoint::LoadGraphInfo);
+    GraphArLibraryScope timer(GraphArPoint::LoadGraphInfo);
     auto maybe_graph_info = graphar::GraphInfo::Load(path);
     if (maybe_graph_info.has_error()) {
         throw IOException("Failed to load graph info from path: %s", path);

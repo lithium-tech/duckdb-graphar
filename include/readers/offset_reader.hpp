@@ -111,7 +111,8 @@ public:
                                     std::string(graphar::AdjListTypeToString(adj_list_type)));
         }
 
-        fs = graphar::FileSystemFromUriOrPath(prefix, &out_prefix).value();
+        fs = GraphArLibraryCall(GraphArPoint::OpenFileSystem,
+                                [&] { return graphar::FileSystemFromUriOrPath(prefix, &out_prefix).value(); });
         auto adjacent_list = edge_info->GetAdjacentList(adj_list_type);
         if (adjacent_list == nullptr) {
             throw InternalException("The adjacent list is not set for adj list type " +
@@ -134,7 +135,7 @@ public:
     // A planning producer owns its decoded chunk independently of the worker that read it.
     // Degree keeps the sequential OpenTable interface and its one-chunk cache.
     CsrOffsetChunk ReadChunk(graphar::IdType vid) const {
-        GraphArTimingScope timer(GraphArPoint::ReadOffsets);
+        GraphArLibraryScope timer(GraphArPoint::ReadOffsets);
         const auto offset_chunk_index = vid / vertex_chunk_size;
         auto offset_file_path = edge_info->GetAdjListOffsetFilePath(offset_chunk_index, adj_list_type).value();
         std::string path = out_prefix + offset_file_path;

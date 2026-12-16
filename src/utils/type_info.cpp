@@ -23,7 +23,7 @@ int64_t GraphArCounts::VertexCount() {
     std::call_once(vertices.once, [&] {
         int64_t count = 0;
         {
-            GraphArTimingScope timer(GraphArPoint::ReadCountFile);
+            GraphArLibraryScope timer(GraphArPoint::ReadCountFile);
             count =
                 ReadCount(graphar::util::GetVertexNum(prefix, std::get<std::shared_ptr<graphar::VertexInfo>>(info)));
         }
@@ -49,7 +49,7 @@ int64_t GraphArCounts::VertexCount(graphar::AdjListType adjacency) {
         if (size <= 0) throw IOException("Invalid GraphAr chunk size");
         int64_t count = 0;
         {
-            GraphArTimingScope timer(GraphArPoint::ReadCountFile);
+            GraphArLibraryScope timer(GraphArPoint::ReadCountFile);
             count = ReadCount(graphar::util::GetVertexNum(prefix, edge, adjacency));
         }
         std::lock_guard<std::mutex> guard(lock);
@@ -73,7 +73,7 @@ int64_t GraphArCounts::EdgeCount(graphar::AdjListType adjacency, int64_t chunk) 
     std::call_once(entry->once, [&] {
         int64_t count = 0;
         {
-            GraphArTimingScope timer(GraphArPoint::ReadCountFile);
+            GraphArLibraryScope timer(GraphArPoint::ReadCountFile);
             count = ReadCount(graphar::util::GetEdgeNum(prefix, std::get<std::shared_ptr<graphar::EdgeInfo>>(info),
                                                         adjacency, chunk));
         }

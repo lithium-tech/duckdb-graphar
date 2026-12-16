@@ -142,7 +142,7 @@ public:
         }
         bind_data.graph_path = file_path;
 
-        GraphArTimingScope load_timer(GraphArPoint::LoadEdgeInfo);
+        GraphArLibraryScope load_timer(GraphArPoint::LoadEdgeInfo);
         std::string yaml_content;
         {
             std::string no_url_path;

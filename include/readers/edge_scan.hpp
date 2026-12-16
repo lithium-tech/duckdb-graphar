@@ -408,14 +408,18 @@ public:
             stream = make_uniq<QueryResultStream<>>(std::move(submitted));
         } else {
             if (!filesystem) {
-                auto fs = graphar::FileSystemFromUriOrPath(global.prefix, &fs_prefix);
+                auto fs = GraphArLibraryCall(GraphArPoint::OpenFileSystem, [&] {
+                    return graphar::FileSystemFromUriOrPath(global.prefix, &fs_prefix);
+                });
                 if (fs.has_error()) throw IOException(fs.status().message());
                 filesystem = fs.value();
             }
             graphar::util::FilterOptions options;
             auto names = group.names;
             options.columns = std::ref(names);
-            auto table = filesystem->ReadFileToTable(fs_prefix + relative_path.value(), group.file_type, options);
+            auto table = GraphArLibraryCall(GraphArPoint::ReadFile, [&] {
+                return filesystem->ReadFileToTable(fs_prefix + relative_path.value(), group.file_type, options);
+            });
             context.InterruptCheck();
             if (table.has_error()) throw IOException(table.status().message());
             arrow_table = table.value();

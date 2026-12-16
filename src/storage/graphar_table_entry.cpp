@@ -2,6 +2,7 @@
 
 #include "functions/table/read_edges.hpp"
 #include "functions/table/read_vertices.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <duckdb/parser/parsed_data/create_table_info.hpp>
 #include <duckdb/storage/table_storage_info.hpp>
@@ -30,7 +31,8 @@ TableFunction GraphArTableEntry::GetScanFunction(ClientContext&, unique_ptr<Func
     return ReadEdges::GetScanFunction();
 }
 
-TableStorageInfo GraphArTableEntry::GetStorageInfo(ClientContext&) {
+TableStorageInfo GraphArTableEntry::GetStorageInfo(ClientContext& context) {
+    GraphArQueryTimer timer(context, GraphArMetrics::CATALOG_METRIC);
     TableStorageInfo result;
     const auto& counts = read_bind_data->GetCounts();
     if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(read_bind_data->GetTypeInfo())) {

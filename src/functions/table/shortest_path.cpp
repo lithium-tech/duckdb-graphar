@@ -183,7 +183,7 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
     if (bind_data.start_id == bind_data.end_id) {
         global_state->path = {bind_data.start_id};
     } else {
-        std::optional<GraphArTimingScope> collections_timer(std::in_place, GraphArPoint::EdgesCollection);
+        std::optional<GraphArLibraryScope> collections_timer(std::in_place, GraphArPoint::EdgesCollection);
         auto forward_edges_result = graphar::EdgesCollection::Make(
             bind_data.graph_info, bind_data.edge_info->GetSrcType(), bind_data.edge_info->GetEdgeType(),
             bind_data.edge_info->GetDstType(), graphar::AdjListType::ordered_by_source);
@@ -238,16 +238,18 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                 q_forward.pop();
 
                 // Use find_src to get iterator for edges from curr
-                auto forward_iter = forward_edges->find_src(curr, forward_edges->begin());
+                auto forward_iter = GraphArLibraryCall(
+                    GraphArPoint::BfsFind, [&] { return forward_edges->find_src(curr, forward_edges->begin()); });
 
-                if (forward_iter != forward_edges->end()) {
+                if (GraphArLibraryCall(GraphArPoint::BfsFind, [&] { return forward_iter != forward_edges->end(); })) {
                     idx_t scanned = 0;
                     do {
                         if (++scanned == STANDARD_VECTOR_SIZE) {
                             context.InterruptCheck();
                             scanned = 0;
                         }
-                        auto dst = forward_iter.destination();
+                        auto dst = GraphArLibraryCall(GraphArPoint::BfsReadEndpoint,
+                                                      [&] { return forward_iter.destination(); });
                         if (dst >= 0 && dst < vertex_count && !visited_forward[dst]) {
                             visited_forward[dst] = true;
                             parent_forward[dst] = curr;
@@ -260,7 +262,7 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                             }
                             q_forward.push(dst);
                         }
-                    } while (forward_iter.next_src());
+                    } while (GraphArLibraryCall(GraphArPoint::BfsNextEdge, [&] { return forward_iter.next_src(); }));
                 }
             }
 
@@ -274,16 +276,18 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                 q_backward.pop();
 
                 // Use find_dst to get iterator for edges to curr
-                auto backward_iter = backward_edges->find_dst(curr, backward_edges->begin());
+                auto backward_iter = GraphArLibraryCall(
+                    GraphArPoint::BfsFind, [&] { return backward_edges->find_dst(curr, backward_edges->begin()); });
 
-                if (backward_iter != backward_edges->end()) {
+                if (GraphArLibraryCall(GraphArPoint::BfsFind, [&] { return backward_iter != backward_edges->end(); })) {
                     idx_t scanned = 0;
                     do {
                         if (++scanned == STANDARD_VECTOR_SIZE) {
                             context.InterruptCheck();
                             scanned = 0;
                         }
-                        auto src = backward_iter.source();
+                        auto src =
+                            GraphArLibraryCall(GraphArPoint::BfsReadEndpoint, [&] { return backward_iter.source(); });
                         if (src >= 0 && src < vertex_count && !visited_backward[src]) {
                             visited_backward[src] = true;
                             parent_backward[src] = curr;
@@ -296,7 +300,7 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                             }
                             q_backward.push(src);
                         }
-                    } while (backward_iter.next_dst());
+                    } while (GraphArLibraryCall(GraphArPoint::BfsNextEdge, [&] { return backward_iter.next_dst(); }));
                 }
             }
         }

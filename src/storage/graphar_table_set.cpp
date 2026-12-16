@@ -29,6 +29,7 @@ std::string GetNameFromInfo(const std::shared_ptr<graphar::EdgeInfo>& info) {
 GraphArTableSet::GraphArTableSet(GraphArSchemaEntry& schema) : schema(schema) {}
 
 void GraphArTableSet::Scan(ClientContext& context, const std::function<void(CatalogEntry&)>& callback) {
+    GraphArQueryTimer timer(context, GraphArMetrics::CATALOG_METRIC);
     std::lock_guard<std::mutex> guard(entry_lock);
     LoadEntries(context);
     for (auto& entry : table_entries) callback(*entry.second);
@@ -109,8 +110,10 @@ void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& in
 void GraphArTableSet::LoadEntries(ClientContext& context) {
     if (loaded) return;
     GraphArQueryTimer timer(context, GraphArMetrics::LOAD_TABLES_METRIC);
-    // The tables are built once per catalog; this is not part of the scan
-    // that happened to trigger it.
+    // Goes to the bind of the scan that triggered it, if any. The tables are
+    // built once per catalog, so the points of their bind data below are not
+    // part of that scan.
+    GraphArTimingScope load_timer(GraphArPoint::LoadTables);
     GraphArTimingTarget no_target(nullptr, context);
     auto& catalog = schema.ParentCatalog().Cast<GraphArCatalog>();
     // Publish only after all tables have been successfully bound, including an empty graph.
@@ -122,6 +125,7 @@ void GraphArTableSet::LoadEntries(ClientContext& context) {
 }
 
 optional_ptr<CatalogEntry> GraphArTableSet::GetEntry(ClientContext& context, const EntryLookupInfo& lookup) {
+    GraphArQueryTimer timer(context, GraphArMetrics::CATALOG_METRIC);
     std::lock_guard<std::mutex> guard(entry_lock);
     LoadEntries(context);
     const auto& name = lookup.GetEntryName();
