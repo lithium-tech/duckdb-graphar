@@ -20,9 +20,7 @@ namespace duckdb {
 namespace {
 std::string GetNameFromInfo(const std::shared_ptr<graphar::VertexInfo>& info) { return info->GetType(); }
 
-std::string GetNameFromInfo(const std::shared_ptr<graphar::EdgeInfo>& info) {
-    return info->GetSrcType() + "_" + info->GetEdgeType() + "_" + info->GetDstType();
-}
+std::string GetNameFromInfo(const std::shared_ptr<graphar::EdgeInfo>& info) { return GetEdgeTableName(*info); }
 }  // namespace
 
 GraphArTableSet::GraphArTableSet(GraphArSchemaEntry& schema) : schema(schema) {}
@@ -78,6 +76,10 @@ void GraphArTableSet::FinishTransaction(GraphArTransaction& transaction, bool co
 
 template <typename InfoVector>
 void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& infos, TableEntries& entries) {
+    GraphArCounts::EdgeTotals totals;
+    if constexpr (std::is_same_v<InfoVector, graphar::EdgeInfoVector>) {
+        totals = GraphArCounts::ReadEdgeTotals(*catalog.GetGraphInfo());
+    }
     for (const auto& info : infos) {
         CreateTableInfo create_info;
         const auto name = GetNameFromInfo(info);
@@ -91,7 +93,7 @@ void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& in
             ReadVertices::SetBindData(catalog.GetGraphInfo(), info, *bind_data);
         } else {
             create_info.tags["type"] = "edge";
-            ReadEdges::SetBindData(catalog.GetGraphInfo(), info, *bind_data);
+            ReadEdges::SetBindData(catalog.GetGraphInfo(), info, *bind_data, &totals);
         }
         bind_data->SetTableName(catalog.GetName().GetIdentifierName() + "." + schema.name.GetIdentifierName() + "." +
                                 name);

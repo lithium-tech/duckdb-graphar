@@ -141,7 +141,7 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
     }
     bind_data->graph_info = maybe_graph_info.value();
 
-    auto edge_info = bind_data->graph_info->GetEdgeInfo(src_type, e_type, dst_type);
+    auto edge_info = GetExactEdgeInfo(*bind_data->graph_info, src_type, e_type, dst_type);
     if (!edge_info) {
         throw BinderException("Edges of this type are not found");
     }

@@ -15,11 +15,13 @@ namespace duckdb {
 // GetBindData
 //-------------------------------------------------------------------
 void ReadEdges::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
-                            std::shared_ptr<graphar::EdgeInfo> edge_info, ReadBindData& bind_data) {
+                            std::shared_ptr<graphar::EdgeInfo> edge_info, ReadBindData& bind_data,
+                            const GraphArCounts::EdgeTotals* totals) {
     if (edge_info->GetSrcChunkSize() <= 0 || edge_info->GetDstChunkSize() <= 0 || edge_info->GetChunkSize() <= 0) {
         throw BinderException("Invalid GraphAr chunk size");
     }
-    ReadBase::SetBindData(graph_info, edge_info, bind_data, GetFunctionName(), {SRC_GID_COLUMN, DST_GID_COLUMN});
+    ReadBase::SetBindData(graph_info, edge_info, bind_data, GetFunctionName(), {SRC_GID_COLUMN, DST_GID_COLUMN},
+                          totals);
 }
 //-------------------------------------------------------------------
 // Bind
@@ -41,7 +43,7 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
     }
     auto graph_info = maybe_graph_info.value();
 
-    auto edge_info = graph_info->GetEdgeInfo(src_type, e_type, dst_type);
+    auto edge_info = GetExactEdgeInfo(*graph_info, src_type, e_type, dst_type);
     if (!edge_info) {
         throw BinderException("Edges of this type are not found");
     }
@@ -63,7 +65,10 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
-    const auto count = bd.GetCounts()->EdgeTotal(context);
+    const auto& counts = bd.GetCounts();
+    const auto count = counts->EdgeTotal(context);
+    // Only a completed physical layout establishes a cardinality bound.
+    if (!counts->KnownTotalLayout()) return make_uniq<NodeStatistics>(count);
     return make_uniq<NodeStatistics>(count, count);
 }
 //-------------------------------------------------------------------

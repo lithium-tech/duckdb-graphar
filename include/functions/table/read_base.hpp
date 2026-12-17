@@ -102,7 +102,8 @@ template <typename ReadFinal>
 class ReadBase {
 public:
     static void SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info, TypeInfoPtr type_info,
-                            ReadBindData& bind_data, string function_name, vector<string> id_columns) {
+                            ReadBindData& bind_data, string function_name, vector<string> id_columns,
+                            const GraphArCounts::EdgeTotals* totals = nullptr) {
         const auto& prefix = graph_info->GetPrefix();
         if (!prefix.starts_with("s3://") && std::filesystem::path(prefix).is_relative()) {
             throw IOException(
@@ -125,7 +126,7 @@ public:
         bind_data.flatten_prop_names = std::move(names);
         bind_data.type_info = type_info;
         // A catalog hop already holds the table snapshot's counts.
-        if (!bind_data.counts) bind_data.counts = std::make_shared<GraphArCounts>(type_info, prefix);
+        if (!bind_data.counts) bind_data.counts = std::make_shared<GraphArCounts>(type_info, *graph_info, totals);
         if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info)) {
             const auto& vertex_info = std::get<std::shared_ptr<graphar::VertexInfo>>(type_info);
             bind_data.params = {vertex_info->GetType()};

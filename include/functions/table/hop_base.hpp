@@ -231,7 +231,7 @@ public:
         }
         bind_data.graph_info = maybe_graph_info.value();
 
-        bind_data.edge_info = bind_data.graph_info->GetEdgeInfo(src_type, e_type, dst_type);
+        bind_data.edge_info = GetExactEdgeInfo(*bind_data.graph_info, src_type, e_type, dst_type);
         if (!bind_data.edge_info) {
             throw BinderException("Edges of this type are not found");
         }
@@ -278,7 +278,7 @@ public:
             bind_data.excluded_vids = GetVids(ListValue::GetChildren(input.named_parameters.at("excluded_vids")));
         }
         if (!bind_data.counts) {
-            bind_data.counts = std::make_shared<GraphArCounts>(bind_data.edge_info, bind_data.graph_info->GetPrefix());
+            bind_data.counts = std::make_shared<GraphArCounts>(bind_data.edge_info, *bind_data.graph_info);
         }
     }
 

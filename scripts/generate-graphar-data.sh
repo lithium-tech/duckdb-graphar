@@ -8,6 +8,11 @@ fi
 
 # === Get Directory Paths ===
 ROOTDIR=$(dirname "$(dirname "$(readlink -f "$0")")")
+DUCKDB_BIN="$ROOTDIR/build/release/duckdb"
+if [[ ! -x "$DUCKDB_BIN" ]]; then
+    echo "Build the DuckDB GraphAr extension before generating test data" >&2
+    exit 1
+fi
 
 process_graph() {
     local GRAPH_DIR=$1
@@ -46,6 +51,19 @@ process_graph() {
 
         echo "version: gar/v1"
     } > "$GRAPH_INFO_FILE"
+
+    # All three Git fixtures have the same Person-knows-Person relation. Count the imported
+    # snapshot, not input rows; the extension uses partition counts for this projection.
+    local SQL_PATH=${GRAPH_INFO_FILE//\'/\'\'}
+    local EDGE_COUNT
+    EDGE_COUNT=$("$DUCKDB_BIN" -bail -no-init -noheader -list -c \
+        "SELECT count(*) FROM read_edges('$SQL_PATH', src='Person', type='knows', dst='Person');")
+    if [[ ! "$EDGE_COUNT" =~ ^[0-9]+$ ]]; then
+        echo "Invalid edge count for $GRAPH_INFO_FILE" >&2
+        return 1
+    fi
+    printf 'extra_info:\n  - key: graphar_duck.edge_counts.v1\n    value: |-\n      [["Person","knows","Person",%s]]\n' \
+        "$EDGE_COUNT" >> "$GRAPH_INFO_FILE"
 }
 
 process_graph "$ROOTDIR/data/snap-musae-github"

@@ -54,8 +54,16 @@ void ReadBindData::LoadStatistics() {
     const auto statistics = extra_info.find("statistics");
     if (statistics == extra_info.end()) return;
 
-    // SetBindData supplies one vertex label or the three components of an edge name.
-    const auto table_name_key = params.size() == 1 ? params[0] : params[0] + "_" + params[1] + "_" + params[2];
+    const auto table_name_key =
+        params.size() == 1 ? params[0] : GetEdgeTableName(*std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info));
+    // Statistics keys share a flattened namespace for vertex and edge relations.
+    size_t matches = 0;
+    for (const auto& vertex : graph_info->GetVertexInfos()) {
+        if (vertex && vertex->GetType() == table_name_key && ++matches > 1) return;
+    }
+    for (const auto& edge : graph_info->GetEdgeInfos()) {
+        if (edge && GetEdgeTableName(*edge) == table_name_key && ++matches > 1) return;
+    }
     try {
         Yaml::Node root;
         Yaml::Parse(root, statistics->second);

@@ -11,6 +11,8 @@
 
 #include <graphar/filesystem.h>
 
+#include <boost/json/parse.hpp>
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -18,6 +20,42 @@
 #include <utility>
 
 namespace duckdb {
+
+GraphArCounts::EdgeTotals GraphArCounts::ReadEdgeTotals(const graphar::GraphInfo& graph) {
+    EdgeTotals totals;
+    const auto& extra_info = graph.GetExtraInfo();
+    const auto metadata = extra_info.find("graphar_duck.edge_counts.v1");
+    if (metadata == extra_info.end()) return totals;
+    boost::system::error_code error;
+    const auto parsed = boost::json::parse(metadata->second, error);
+    if (error || !parsed.is_array()) return totals;
+    for (const auto& value : parsed.as_array()) {
+        if (!value.is_array()) continue;
+        const auto& record = value.as_array();
+        if (record.size() < 3 || !record[0].is_string() || !record[1].is_string() || !record[2].is_string()) continue;
+        auto key = std::make_tuple(std::string(record[0].as_string()), std::string(record[1].as_string()),
+                                   std::string(record[2].as_string()));
+        std::optional<int64_t> count;
+        if (record.size() == 4 && record[3].is_int64() && record[3].as_int64() >= 0) count = record[3].as_int64();
+        auto [it, inserted] = totals.try_emplace(std::move(key), count);
+        // Never trust a duplicated identity, even when both records carry the same count.
+        if (!inserted) it->second.reset();
+    }
+    return totals;
+}
+
+GraphArCounts::GraphArCounts(TypeInfoPtr info, const graphar::GraphInfo& graph, const EdgeTotals* totals)
+    : GraphArCounts(std::move(info), graph.GetPrefix()) {
+    const auto* edge = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&this->info);
+    if (!edge) return;
+    EdgeTotals local_totals;
+    if (!totals) {
+        local_totals = ReadEdgeTotals(graph);
+        totals = &local_totals;
+    }
+    const auto it = totals->find(std::make_tuple((*edge)->GetSrcType(), (*edge)->GetEdgeType(), (*edge)->GetDstType()));
+    if (it != totals->end()) total = it->second;
+}
 
 GraphArCounts::Reader::Reader(ClientContext& context, GraphArCounts& counts)
     : context(context), counts(counts), use_arrow(GraphArSettings::internal_reader_type(context) == "arrow") {}
@@ -122,11 +160,14 @@ int64_t GraphArCounts::Reader::VertexCount(graphar::AdjListType adjacency) {
         const auto count = ReadCount(edge->GetVerticesNumFilePath(adjacency));
         std::lock_guard<std::mutex> guard(counts.lock);
         const auto partitions = count / size + (count % size != 0);
+        if (!partitions && counts.total && *counts.total != 0) {
+            throw IOException("GraphAr edge total does not match partition counts");
+        }
         layout->vertices.value = count;
         layout->partitions = partitions;
-        if (!partitions && !counts.total) {
+        if (!partitions) {
             counts.total = 0;
-            counts.total_layout = adjacency;
+            if (!counts.total_layout) counts.total_layout = adjacency;
         }
     });
     context.BlockingInterruptCheck();
@@ -152,12 +193,16 @@ int64_t GraphArCounts::Reader::EdgeCount(graphar::AdjListType adjacency, int64_t
             throw IOException("GraphAr edge count exceeds BIGINT");
         const auto rows = layout->rows + count;
         const bool complete = layout->loaded + 1 == layout->partitions;
+        if (counts.total && (rows > *counts.total || (complete && rows != *counts.total))) {
+            throw IOException("GraphAr edge total does not match partition counts");
+        }
+        // Publish only after all checks: call_once retries a throwing callable.
         entry->value = count;
         layout->rows = rows;
         ++layout->loaded;
-        if (complete && !counts.total) {
+        if (complete) {
             counts.total = rows;
-            counts.total_layout = adjacency;
+            if (!counts.total_layout) counts.total_layout = adjacency;
         }
     });
     context.BlockingInterruptCheck();

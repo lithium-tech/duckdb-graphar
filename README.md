@@ -64,14 +64,14 @@ directory to query its vertex/edge tables:
 ```
 
 The `data/` directory is not tracked in full; the source datasets must be
-converted to GraphAr format before use. This is done by the same scripts the CI
-pipeline runs:
+converted to GraphAr format before use. Run the same scripts as CI after
+`make release`; data generation uses `build/release/duckdb`:
 
 ```bash
 # Install the GraphAr CLI (builds against the locally built arrow/graphar)
 ./scripts/install-cli.sh
 
-# Generate the GraphAr graphs into data/<graph>/graphar/ (e.g. Git.graph.yaml)
+# Generate the GraphAr graphs into data/<graph>/graphar/
 ./scripts/generate-graphar-data.sh
 ```
 
@@ -126,12 +126,13 @@ executing query context. Binary counts use DuckDB's filesystem except in
 explicit Arrow mode. Graph metadata and non-Parquet offset files use
 GraphAr/Arrow.
 
-Edge cardinality is exact. Cold planning may read all partition count files
-of one adjacency layout, including for selective queries. Count reads use
-bounded DuckDB tasks; known counts are reused within the bound or attached
-snapshot. Unreadable or invalid required count files fail planning rather than
-producing a fallback estimate. Catalog introspection does not initiate a cold
-edge count scan.
+Without optional edge-count metadata, cardinality is obtained from partition
+counts. Cold planning may read all partition count files of one adjacency
+layout, including for selective queries. Count reads use bounded DuckDB tasks;
+known counts are reused within the bound or attached snapshot. Unreadable or
+invalid required count files fail planning rather than producing a fallback
+estimate. See [optional edge cardinality metadata](docs/functions.md#optional-edge-cardinality-metadata)
+for avoiding cold partition count reads. Catalog introspection does not initiate a cold edge count scan.
 
 Planning ranges and frontier storage use DuckDB's buffer allocator but are
 not independently spillable. Arrow allocations and snapshot metadata are not

@@ -1249,13 +1249,12 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "CSR endpoints and range 
     auto original = fs->ReadFileToTable(offset_path, graphar::FileType::PARQUET);
     REQUIRE_FALSE(original.has_error());
 
-    const auto valid_path = offset_path + ".valid.parquet";
     auto valid_options =
         graphar::WriterOptions::ParquetOptionBuilder().max_row_group_length(3).store_schema(true).build();
-    REQUIRE(fs->WriteTableToFile(original.value(), graphar::FileType::PARQUET, valid_path, valid_options).ok());
+    REQUIRE(fs->WriteTableToFile(original.value(), graphar::FileType::PARQUET, offset_path, valid_options).ok());
     conn.context->RunFunctionInTransaction([&] {
         auto& context = *conn.context;
-        NativeCsrOffsetChunk offsets(context, ParquetFunction(context), valid_path);
+        NativeCsrOffsetChunk offsets(context, ParquetFunction(context), offset_path);
         OperatorMetrics totals;
         const std::array<int64_t, 5> endpoints{0, 1, 8, 9, 9};
         for (int64_t vid = 0; vid < 3; ++vid) {
@@ -1269,7 +1268,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "CSR endpoints and range 
         degrees.fill(-1);
         offsets.ReadDegrees(0, 4, degrees.data(), totals);
         REQUIRE(degrees == expected);
-        NativeCsrOffsetChunk sequential(context, ParquetFunction(context), valid_path, true);
+        NativeCsrOffsetChunk sequential(context, ParquetFunction(context), offset_path, true);
         degrees.fill(-1);
         sequential.ReadDegrees(0, 4, degrees.data(), totals);
         REQUIRE(degrees == expected);
@@ -1381,8 +1380,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scan prepares 
     query("SET threads=1");
     const auto missing_offset = edge->GetAdjListOffsetFilePath(1, adjacency).value();
     const auto offset_path = graph->GetPrefix() + missing_offset;
-    const auto saved_offset = offset_path + ".saved";
-    std::filesystem::rename(offset_path, saved_offset);
+    REQUIRE(std::filesystem::remove(offset_path));
     // With one worker a later partition is not read until the first task has been acquired.
     conn.context->RunFunctionInTransaction([&] {
         auto& context = *conn.context;
@@ -1404,20 +1402,17 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scan prepares 
         REQUIRE_THROWS_AS(global.Acquire(context, task, input, task_id), IOException);
     });
     auto error = conn.Query("SELECT count(*) FROM " + edge_scan + " WHERE _graphArSrcIndex=5");
-    std::filesystem::rename(saved_offset, offset_path);
     REQUIRE(error->HasError());
     REQUIRE(error->GetError().find(missing_offset) != std::string::npos);
     query("SELECT 1");
 
     query("ATTACH '" + path + "' AS lazy_counts (TYPE duckdb_graphar)");
     const auto count_path = graph->GetPrefix() + edge->GetEdgesNumFilePath(1, adjacency).value();
-    const auto saved_path = count_path + ".saved";
-    std::filesystem::rename(count_path, saved_path);
+    REQUIRE(std::filesystem::remove(count_path));
     // Catalog enumeration must not depend on reading every partition count.
     auto catalog = conn.Query(
         "SELECT estimated_size FROM duckdb_tables() "
         "WHERE database_name='lazy_counts' AND table_name='Person_knows_Person'");
-    std::filesystem::rename(saved_path, count_path);
     catalog->ThrowIfError();
     REQUIRE(catalog->Collection().Count() == 1);
 }

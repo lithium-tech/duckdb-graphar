@@ -64,7 +64,7 @@ unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, Tab
     bind_data->table_name = file_path;
 
     // Get edge info by type names
-    auto edge_info = bind_data->graph_info->GetEdgeInfo(src_type, e_type, dst_type);
+    auto edge_info = GetExactEdgeInfo(*bind_data->graph_info, src_type, e_type, dst_type);
     if (!edge_info) {
         throw BinderException("Edges of this type are not found: " + src_type + "_" + e_type + "_" + dst_type);
     }

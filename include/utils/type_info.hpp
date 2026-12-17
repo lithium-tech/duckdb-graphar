@@ -2,12 +2,15 @@
 
 #include <graphar/graph_info.h>
 
+#include <boost/container_hash/hash.hpp>
+
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -33,6 +36,11 @@ public:
     GraphArCounts(TypeInfoPtr info, std::string prefix) : info(std::move(info)), prefix(std::move(prefix)) {
         if (!this->prefix.empty() && this->prefix.back() != '/') this->prefix += '/';
     }
+    using EdgeKey = std::tuple<std::string, std::string, std::string>;
+    using EdgeTotals = std::unordered_map<EdgeKey, std::optional<int64_t>, boost::hash<EdgeKey>>;
+    GraphArCounts(TypeInfoPtr info, const graphar::GraphInfo& graph, const EdgeTotals* totals = nullptr);
+    static EdgeTotals ReadEdgeTotals(const graphar::GraphInfo& graph);
+
     // One reader per count-consuming operation. Cached counts remain snapshot-scoped;
     // the reader owns only the I/O configuration and resources of this operation.
     class Reader {
@@ -54,6 +62,7 @@ public:
 
     int64_t VertexCount(ClientContext& context);
     std::optional<int64_t> KnownTotal();
+    // A completed layout certifies the total against partition counts, not against data files.
     std::optional<graphar::AdjListType> KnownTotalLayout();
     int64_t EdgeTotal(ClientContext& context);
 

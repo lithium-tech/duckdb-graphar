@@ -144,17 +144,47 @@ provide MVCC for view DDL. Replacement, alteration and dropping are not supporte
 For transactional view DDL, create views in a regular DuckDB catalog over the
 attached GraphAr tables.
 
-The optimizer receives exact edge cardinality. Cold planning may read vertex
-counts to choose an adjacency layout and all partition edge counts of that
-layout, even for a selective query. Partition count reads run on bounded
-DuckDB tasks; subsequent planning in the same snapshot reuses the total. In
-explicit Arrow mode each count-consuming operation shares its filesystem
-across cold count reads; cached counts need no I/O client. If a required count
-file cannot be read or is invalid, planning fails, even for a selective query
-or a query with `LIMIT` whose scan would not read that partition. Catalog
-storage information reports the known edge total or NULL without initiating
-a cold count scan. Counts are emitted through metadata-only scan tasks,
-preserving pushed predicate semantics.
+Without edge-count metadata, the optimizer obtains exact edge cardinality from
+partition count files. Cold planning may read vertex counts to choose an
+adjacency layout and all partition edge counts of that layout, even for a
+selective query. Partition count reads run on bounded DuckDB tasks; subsequent
+planning in the same snapshot reuses the total. In explicit Arrow mode each
+count-consuming operation shares its filesystem across cold count reads;
+cached counts need no I/O client. If a required count file cannot be read or
+is invalid, planning fails, even for a selective query or a query with `LIMIT`
+whose scan would not read that partition. Catalog storage
+information (`duckdb_tables().estimated_size`) reports a declared edge total
+(which may not yet be verified against partition counts), a computed total, or
+NULL when unknown, without initiating a cold count scan. Counts are emitted
+through metadata-only scan tasks, preserving pushed predicate semantics.
+
+#### Optional edge cardinality metadata
+
+Declare edge totals in the graph YAML's `extra_info` sequence using the
+extension-specific key `graphar_duck.edge_counts.v1`:
+
+```yaml
+extra_info:
+  - key: graphar_duck.edge_counts.v1
+    value: |-
+      [
+        ["Person", "knows", "Person", 13],
+        ["Person", "likes", "Post", 0]
+      ]
+```
+
+The JSON string contains `[source type, edge type, destination type, count]`
+records. Labels are case-sensitive strings; counts are non-negative signed
+64-bit integers. The outer key must be unique. Missing metadata, unsupported
+versions, malformed or duplicate relation records use the normal exact count
+path for the affected relation.
+
+Publish totals from the completed graph, not input rows before import; keep
+metadata consistent with the read-only snapshot. Declared totals avoid cold
+partition count reads for cardinality estimation. They are estimates until a
+complete adjacency layout has been counted, at which point they also provide
+an upper bound. A detected disagreement with partition counts is an error;
+selective scans may not read all counts. This check does not validate data rows.
 
 DuckDB profiling reports candidate rows, the selected layout and reader, and
 native Parquet metrics. `row_groups_scanned` counts reader work, including CSR
