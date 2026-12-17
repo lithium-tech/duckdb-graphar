@@ -44,8 +44,10 @@ inline ScanSpec BuildEdgeScanSpec(ClientContext& context, const graphar::EdgeInf
 // A reserved table partition owns only its current CSR chunk and physical file cursor.
 // Any worker may resume it, exclusively, outside the queue lock.
 struct TablePartition {
-    TablePartition(int64_t chunk, int64_t size, int64_t rows) : files(chunk, size, rows), selected{chunk, 0, 0} {}
-    TablePartition(VidPartitions::Selection selected, int64_t size) : files(selected.chunk, size), selected(selected) {}
+    TablePartition(int64_t chunk, int64_t size, int64_t rows, std::pmr::memory_resource* memory)
+        : files(chunk, size, rows, memory), selected{chunk, 0, 0} {}
+    TablePartition(VidPartitions::Selection selected, int64_t size, std::pmr::memory_resource* memory)
+        : files(selected.chunk, size, memory), selected(selected) {}
 
     PhysicalPartition& Files() { return files; }
 
@@ -112,7 +114,7 @@ public:
 private:
     TablePartition ReadPartition(ClientContext& context, GraphScanLocal& local, VidPartitions::Selection selected) {
         context.InterruptCheck();
-        if (IsOrderedLayout(adjacency)) return TablePartition(selected, edge_chunk_size);
+        if (IsOrderedLayout(adjacency)) return TablePartition(selected, edge_chunk_size, memory.get());
         // Unordered layouts can only prune entire vertex partitions.
         const auto base = selected.chunk * vertex_chunk_size;
         auto& membership = local.PlanningMembership(membership_expressions);
@@ -120,7 +122,7 @@ private:
                                   FilterPropagateResult::FILTER_ALWAYS_FALSE
                               ? 0
                               : count_reader.EdgeCount(adjacency, selected.chunk);
-        return TablePartition(selected.chunk, edge_chunk_size, rows);
+        return TablePartition(selected.chunk, edge_chunk_size, rows, memory.get());
     }
 
     std::optional<ChunkTask> NextFile(ClientContext& context, GraphScanLocal& local, TablePartition& part) {
@@ -194,10 +196,11 @@ public:
         bool acquired;
         if (selection) {
             auto& local = input.local_state->Cast<GraphScanLocal>();
-            acquired = queue->Next([&](int64_t) { return selection->Reserve(); },
-                                   [&](auto selected) { return TablePartition(selected, vertex_chunk_size); },
-                                   [&](TablePartition& part) { return NextFile(context, local, part); }, prepare, task,
-                                   task_id, [&] { context.BlockingInterruptCheck(); });
+            acquired =
+                queue->Next([&](int64_t) { return selection->Reserve(); },
+                            [&](auto selected) { return TablePartition(selected, vertex_chunk_size, memory.get()); },
+                            [&](TablePartition& part) { return NextFile(context, local, part); }, prepare, task,
+                            task_id, [&] { context.BlockingInterruptCheck(); });
         } else {
             acquired = queue->Next(
                 [&](int64_t chunk) { return std::min(vertex_count - chunk * vertex_chunk_size, vertex_chunk_size); },

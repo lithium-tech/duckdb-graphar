@@ -11,6 +11,9 @@
 
 namespace duckdb::graphar_scan {
 
+// Interrupt() sets a flag, without notifying synchronous condition variables.
+inline constexpr auto interruption_poll_interval = std::chrono::milliseconds(50);
+
 // Reserve in physical order, load outside the lock, and publish in reservation order.
 // Each pending partition holds a resumable producer and at most one prepared physical file.
 // The only execution threads are the workers calling Next().
@@ -18,7 +21,7 @@ template <class Task, class Partition = PhysicalPartition>
 class PartitionScanQueue {
 public:
     PartitionScanQueue(int64_t partitions, int64_t chunk_size, uint64_t workers, bool split_file,
-                       std::pmr::memory_resource* memory = std::pmr::get_default_resource())
+                       std::pmr::memory_resource* memory)
         : partitions(partitions),
           chunk_size(chunk_size),
           workers(workers),
@@ -28,7 +31,7 @@ public:
     template <class Count, class Prepare, class Check>
     bool Next(Count count, Prepare prepare, Task& task, uint64_t& task_id, Check check) {
         return Next<true>([](int64_t chunk) { return chunk; },
-                          [&](int64_t chunk) { return Partition(chunk, chunk_size, count(chunk)); },
+                          [&](int64_t chunk) { return Partition(chunk, chunk_size, count(chunk), memory); },
                           [](Partition& part) { return part.Files().NextFile(); }, prepare, task, task_id, check);
     }
 
@@ -47,6 +50,7 @@ public:
                     auto& file = files.front();
                     if (file.next == file.tasks->size()) {
                         files.pop_front();
+                        changed.notify_all();
                         continue;
                     }
                     task = std::move((*file.tasks)[file.next++]);
@@ -62,6 +66,7 @@ public:
                     if (!head.ready) {
                         if (cursor.Empty()) {
                             pending.pop_front();
+                            changed.notify_all();
                             continue;
                         }
                         if (cursor.CanAdvanceInline()) {
@@ -81,7 +86,8 @@ public:
                         split_file ? workers / std::max<uint64_t>(partitions, cursor.FileCount()) : 1;
                     auto physical = std::move(*head.ready);
                     head.ready.reset();
-                    if (cursor.Empty()) pending.pop_front();
+                    const bool partition_done = cursor.Empty();
+                    if (partition_done) pending.pop_front();
                     // Without an earlier unpublished file, the unsplit task is already next in order.
                     if (parallelism <= 1 && files.empty()) {
                         task = Task(std::move(physical));
@@ -90,6 +96,7 @@ public:
                         return true;
                     }
                     auto& file = files.emplace_back();
+                    if (partition_done) changed.notify_all();
                     if (parallelism <= 1) {
                         file.tasks.emplace();
                         file.tasks->emplace_back(std::move(physical));
@@ -107,7 +114,6 @@ public:
                         Load(
                             guard, check, [&] { return read(std::move(selected)); },
                             [&](auto&& mapped) {
-                                mapped.Files().SetMemoryResource(memory);
                                 entry.partition.emplace(std::move(mapped));
                                 entry.loading = false;
                             });
@@ -117,7 +123,6 @@ public:
                             guard, check,
                             [&] {
                                 auto mapped = read(std::move(selected));
-                                mapped.Files().SetMemoryResource(memory);
                                 auto first = advance(mapped);
                                 return std::make_pair(std::move(mapped), std::move(first));
                             },
@@ -132,7 +137,7 @@ public:
                 if (pending.empty() && files.empty() && next_partition == partitions) return false;
                 // DuckDB interruption does not notify this condition variable.
                 // Publication still wakes workers immediately; polling is only for cancellation.
-                changed.wait_for(guard, std::chrono::milliseconds(50));
+                changed.wait_for(guard, interruption_poll_interval);
             }
         } catch (...) {
             if (!guard.owns_lock()) guard.lock();

@@ -259,10 +259,6 @@ public:
             throw BinderException("GraphAr traversal direction must be 'out' or 'in'");
         }
         const auto adjacency = bind_data.Adjacency();
-        const auto chunk_size = direction == "out" ? edge.GetSrcChunkSize() : edge.GetDstChunkSize();
-        if (chunk_size <= 0 || edge.GetChunkSize() <= 0) {
-            throw BinderException("Invalid GraphAr chunk size");
-        }
         if (!edge.HasAdjacentListType(adjacency)) {
             throw BinderException("GraphAr two-hop traversal requires " +
                                   std::string(graphar::AdjListTypeToString(adjacency)) + " adjacency");

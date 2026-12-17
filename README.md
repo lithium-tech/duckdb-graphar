@@ -122,22 +122,17 @@ SET graphar_internal_reader_type = 'auto'; -- default
 explicit CSV topology path in `two_hop`. The shared scanner used by vertex,
 edge and hop functions selects the backend per projected physical group.
 Parquet data and CSR offsets use DuckDB's native single-file reader in the
-executing query context. Binary counts use DuckDB's filesystem except in
-explicit Arrow mode. Graph metadata and non-Parquet offset files use
-GraphAr/Arrow.
+executing query context. In `auto`, binary counts use DuckDB's filesystem for
+relations with Parquet property groups or Parquet adjacency lists, and
+GraphAr/Arrow otherwise.
+Explicit modes select their corresponding count filesystem. Graph metadata and
+non-Parquet offset files use GraphAr/Arrow.
 
-Without optional edge-count metadata, cardinality is obtained from partition
-counts. Cold planning may read all partition count files of one adjacency
-layout, including for selective queries. Count reads use bounded DuckDB tasks;
-known counts are reused within the bound or attached snapshot. Unreadable or
-invalid required count files fail planning rather than producing a fallback
-estimate. See [optional edge cardinality metadata](docs/functions.md#optional-edge-cardinality-metadata)
-for avoiding cold partition count reads. Catalog introspection does not initiate a cold edge count scan.
+See [edge cardinality and optional totals](docs/functions.md#optional-edge-cardinality-metadata)
+for planning costs and metadata that avoids cold partition count reads.
 
-Planning ranges and frontier storage use DuckDB's buffer allocator but are
-not independently spillable. Arrow allocations and snapshot metadata are not
-covered by this accounting. GraphAr does not provide a strict per-query byte
-budget beyond DuckDB's own memory management.
+See [scan execution and memory](docs/functions.md#read_edges) for memory accounting
+and scan constraints.
 
 **Security:** GraphAr SDK metadata and compatibility reads may bypass DuckDB's
 filesystem restrictions. Do not rely on DuckDB's external-access settings or
@@ -188,8 +183,7 @@ When building with CMake directly, both suites are gated by two options:
 `-DBUILD_EXTENSION_UNIT_TESTS` (for the extension's C++ unit-test binary).
 Both default to enabled via the Makefile.
 
-The standalone CSR range and frontier tests under `test/standalone/` (the
-frontier test uses the existing Boost headers)
+The standalone CSR range and frontier tests under `test/standalone/`
 are also built when extension unit tests are enabled. Run the existing
 executables directly from an already built release tree (as CI does):
 

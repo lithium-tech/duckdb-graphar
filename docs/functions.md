@@ -101,7 +101,17 @@ context. Projected columns are matched by name. Physical row ranges and
 exact-type scalar statistics can exclude whole row groups; decoding within a
 selected group may extend beyond the CSR selection. Floating-point and nested
 statistics are not used for this pruning.
-YAML integer min/max statistics must conservatively bound all non-NULL values.
+The optional `statistics` value in GraphInfo `extra_info` is a YAML sequence
+of relation-to-column mappings. For example, the value can contain:
+
+```yaml
+- Person:
+    age:
+      min: 0
+      max: 120
+```
+
+Integer min/max statistics must conservatively bound all non-NULL values.
 Floating-point YAML bounds are not exported. Files can be split at row-group
 boundaries shared by projected groups when more parallelism is needed; this
 may open output-group metadata before reading their data.
@@ -125,7 +135,8 @@ execution.
 Planning queues are bounded by worker count, not by total query bytes. VID
 ranges, row-group indices and sparse/dense frontier storage use DuckDB's buffer
 allocator and are not independently spillable. File-local buffers, Arrow
-materialization and snapshot metadata also consume memory.
+materialization and snapshot metadata also consume memory; DuckDB's accounting
+is not a strict per-query byte budget.
 
 Counts are shared within a bound or attached snapshot. GraphAr files must
 remain unchanged while attached or in use by a prepared statement. Reattach
@@ -144,19 +155,16 @@ provide MVCC for view DDL. Replacement, alteration and dropping are not supporte
 For transactional view DDL, create views in a regular DuckDB catalog over the
 attached GraphAr tables.
 
-Without edge-count metadata, the optimizer obtains exact edge cardinality from
-partition count files. Cold planning may read vertex counts to choose an
-adjacency layout and all partition edge counts of that layout, even for a
-selective query. Partition count reads run on bounded DuckDB tasks; subsequent
-planning in the same snapshot reuses the total. In explicit Arrow mode each
-count-consuming operation shares its filesystem across cold count reads;
-cached counts need no I/O client. If a required count file cannot be read or
-is invalid, planning fails, even for a selective query or a query with `LIMIT`
-whose scan would not read that partition. Catalog storage
-information (`duckdb_tables().estimated_size`) reports a declared edge total
-(which may not yet be verified against partition counts), a computed total, or
-NULL when unknown, without initiating a cold count scan. Counts are emitted
-through metadata-only scan tasks, preserving pushed predicate semantics.
+Without edge-count metadata, planning reads the vertex count of the first
+available adjacency layout and its edge count if it has exactly one partition.
+An empty layout has zero edges. For a multi-partition layout, cardinality stays
+unknown until a full layout is counted during execution. DuckDB uses its own
+fallback estimate in that case. Publish declared totals for large graphs to
+give the optimizer an estimate without count-file I/O.
+Catalog storage information (`duckdb_tables().estimated_size`) reports a
+declared or computed total, or NULL when unknown, without initiating reads.
+Counts are emitted through metadata-only scan tasks, preserving pushed predicate
+semantics.
 
 #### Optional edge cardinality metadata
 
@@ -175,9 +183,9 @@ extra_info:
 
 The JSON string contains `[source type, edge type, destination type, count]`
 records. Labels are case-sensitive strings; counts are non-negative signed
-64-bit integers. The outer key must be unique. Missing metadata, unsupported
-versions, malformed or duplicate relation records use the normal exact count
-path for the affected relation.
+64-bit integers. The `graphar_duck.edge_counts.v1` key must occur at most once
+in `extra_info`. Missing metadata, unsupported versions, malformed or duplicate
+relation records use the bounded planning path for the affected relation.
 
 Publish totals from the completed graph, not input rows before import; keep
 metadata consistent with the read-only snapshot. Declared totals avoid cold

@@ -1,7 +1,6 @@
 #include "functions/table/read_base.hpp"
 
 #include <charconv>
-#include <exception>
 #include <mini-yaml/yaml/Yaml.hpp>
 
 namespace duckdb {
@@ -52,7 +51,7 @@ bool ValidateAndConvertStats(const std::string& min_str, const std::string& max_
 void ReadBindData::LoadStatistics() {
     const auto& extra_info = graph_info->GetExtraInfo();
     const auto statistics = extra_info.find("statistics");
-    if (statistics == extra_info.end()) return;
+    if (statistics == extra_info.end() || statistics->second.empty()) return;
 
     const auto table_name_key =
         params.size() == 1 ? params[0] : GetEdgeTableName(*std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info));
@@ -64,43 +63,59 @@ void ReadBindData::LoadStatistics() {
     for (const auto& edge : graph_info->GetEdgeInfos()) {
         if (edge && GetEdgeTableName(*edge) == table_name_key && ++matches > 1) return;
     }
-    try {
-        Yaml::Node root;
-        Yaml::Parse(root, statistics->second);
-        for (auto table_it = root.Begin(); table_it != root.End(); table_it++) {
-            auto& table_node = (*table_it).second;
-            for (auto map_it = table_node.Begin(); map_it != table_node.End(); map_it++) {
-                if ((*map_it).first != table_name_key) continue;
-                auto& columns_node = (*map_it).second;
-                for (auto column_it = columns_node.Begin(); column_it != columns_node.End(); column_it++) {
-                    const std::string column_name = (*column_it).first;
-                    const auto it = std::find(flatten_prop_names.begin(), flatten_prop_names.end(), column_name);
-                    if (it == flatten_prop_names.end()) continue;
+    LoadStatistics(statistics->second, {{table_name_key, this}});
+}
 
-                    auto& column_node = (*column_it).second;
-                    std::string min_val, max_val;
-                    for (auto stat_it = column_node.Begin(); stat_it != column_node.End(); stat_it++) {
-                        if ((*stat_it).first == "min") {
-                            min_val = (*stat_it).second.As<std::string>();
-                        } else if ((*stat_it).first == "max") {
-                            max_val = (*stat_it).second.As<std::string>();
-                        }
+void ReadBindData::LoadStatistics(const std::string& yaml,
+                                  const std::unordered_map<std::string, ReadBindData*>& bindings) {
+    if (bindings.empty()) return;
+    Yaml::Node parsed;
+    try {
+        Yaml::Parse(parsed, yaml);
+    } catch (const Yaml::Exception&) {
+        return;
+    }
+    const auto& root = parsed;
+    if (!root.IsSequence()) return;
+
+    for (auto table_it = root.Begin(), table_end = root.End(); table_it != table_end; table_it++) {
+        const auto& table_node = (*table_it).second;
+        if (!table_node.IsMap()) continue;
+        for (auto map_it = table_node.Begin(), map_end = table_node.End(); map_it != map_end; map_it++) {
+            const auto& [table_name, columns_node] = *map_it;
+            if (!columns_node.IsMap()) continue;
+            const auto target = bindings.find(table_name);
+            if (target == bindings.end()) continue;
+            auto& bind = *target->second;
+            for (auto column_it = columns_node.Begin(), column_end = columns_node.End(); column_it != column_end;
+                 column_it++) {
+                const auto& [column_name, column_node] = *column_it;
+                if (!column_node.IsMap()) continue;
+                const auto it = std::find(bind.flatten_prop_names.begin(), bind.flatten_prop_names.end(), column_name);
+                if (it == bind.flatten_prop_names.end()) continue;
+
+                std::string min_val, max_val;
+                for (auto stat_it = column_node.Begin(), stat_end = column_node.End(); stat_it != stat_end; stat_it++) {
+                    const auto& [key, value] = *stat_it;
+                    if (!value.IsScalar()) continue;
+                    if (key == "min") {
+                        min_val = value.As<std::string>();
+                    } else if (key == "max") {
+                        max_val = value.As<std::string>();
                     }
-                    if (min_val.empty() || max_val.empty()) continue;
-                    const auto col_idx = it - flatten_prop_names.begin();
-                    const auto duck_type = GraphArFunctions::graphArT2duckT(flatten_prop_types[col_idx]);
-                    Value typed_min, typed_max;
-                    if (ValidateAndConvertStats(min_val, max_val, duck_type, typed_min, typed_max)) {
-                        auto& stats = stats_map.at(column_name);
-                        stats.min_val = std::move(typed_min);
-                        stats.max_val = std::move(typed_max);
-                        stats.has_min_max = true;
-                    }
+                }
+                if (min_val.empty() || max_val.empty()) continue;
+                const auto col_idx = it - bind.flatten_prop_names.begin();
+                const auto duck_type = GraphArFunctions::graphArT2duckT(bind.flatten_prop_types[col_idx]);
+                Value typed_min, typed_max;
+                if (ValidateAndConvertStats(min_val, max_val, duck_type, typed_min, typed_max)) {
+                    auto& stats = bind.column_stats[col_idx];
+                    stats.min_val = std::move(typed_min);
+                    stats.max_val = std::move(typed_max);
+                    stats.has_min_max = true;
                 }
             }
         }
-    } catch (const std::exception&) {
-        // Statistics are optional; retain unknown bounds for unparsed columns.
     }
 }
 

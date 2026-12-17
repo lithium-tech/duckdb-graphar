@@ -108,8 +108,7 @@ private:
 class NativeCsrOffsetChunk {
 public:
     NativeCsrOffsetChunk(ClientContext& context, const shared_ptr<const TableFunction>& definition,
-                         const std::string& path, bool sequential = false,
-                         std::pmr::memory_resource* memory = std::pmr::get_default_resource())
+                         const std::string& path, bool sequential, std::pmr::memory_resource* memory)
         : thread(context),
           execution(context, thread, nullptr),
           file(std::make_shared<graphar_scan::NativeParquetFile>(
@@ -239,7 +238,7 @@ class OffsetReader {
 public:
     OffsetReader(const std::shared_ptr<graphar::EdgeInfo> edge_info, const std::string& prefix,
                  graphar::AdjListType adj_list_type, shared_ptr<const TableFunction> parquet_function,
-                 std::pmr::memory_resource* memory = std::pmr::get_default_resource())
+                 std::pmr::memory_resource* memory)
         : edge_info(edge_info),
           adj_list_type(adj_list_type),
           prefix(prefix),

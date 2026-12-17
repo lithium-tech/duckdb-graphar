@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
-#include <mutex>
 #include <optional>
 
 namespace duckdb::graphar_scan {
@@ -35,10 +34,7 @@ inline shared_ptr<const TableFunction> ParquetFunction(ClientContext& context) {
         Catalog::TryAutoLoad(context, "parquet");
         entry = Catalog::GetEntry<TableFunctionCatalogEntry>(context, name, OnEntryNotFound::THROW_EXCEPTION);
     }
-    if (entry->functions.functions.size() != 1) {
-        throw InternalException("Expected one native single-file Parquet function");
-    }
-    return entry->functions.functions.front();
+    return entry->functions.GetFunctionByArguments(context, {LogicalType::VARCHAR});
 }
 
 class NativeParquetFile {
@@ -46,9 +42,8 @@ public:
     enum class Purpose { DATA, CSR_SELECTIVE, CSR_SEQUENTIAL };
 
     NativeParquetFile(ClientContext& context, const shared_ptr<const TableFunction>& definition,
-                      const std::string& path, const std::vector<std::string>& projected_names,
-                      Purpose purpose = Purpose::DATA,
-                      std::pmr::memory_resource* memory = std::pmr::get_default_resource())
+                      const std::string& path, const std::vector<std::string>& projected_names, Purpose purpose,
+                      std::pmr::memory_resource* memory)
         : function(definition), row_groups(memory) {
         // The single-file bind accepts a literal path, not a glob.
         vector<Value> inputs{Value(path)};
@@ -117,7 +112,6 @@ public:
     bool PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
                      const ExpressionFilter& filter, RowRanges& ranges, RowRanges& windows) const {
         // Parquet min/max alone do not describe NaN or a conversion to another logical type.
-        std::lock_guard<std::mutex> guard(stats_lock);
         const auto& type = types[projection];
         if (partition_stats.empty() || row_groups.empty() || type != logical_type || type.IsNested() ||
             type.InternalType() == PhysicalType::FLOAT || type.InternalType() == PhysicalType::DOUBLE)
@@ -156,7 +150,6 @@ public:
     // each has independent global/local state. Partition statistics borrow the
     // metadata reader, not the transferred scan reader, and outlive all cursors.
     BoundTableFunction function;
-    mutable std::mutex stats_lock;
     unique_ptr<FunctionData> bind_data;
     vector<column_t> columns;
     vector<LogicalType> types;
@@ -192,7 +185,7 @@ public:
         const auto& row_groups = this->file->row_groups;
         if (!row_groups.empty()) {
             // A full-file window needs no row-group index vector or IN filter.
-            // Retain the selective path for empty groups, including its metric semantics.
+            // Empty groups must not contribute to the selected group count.
             if (windows.size() == 1 && start <= row_groups.front().first &&
                 windows.front().first <= row_groups.front().first &&
                 windows.front().second >= row_groups.back().second &&
@@ -269,8 +262,7 @@ private:
 };
 
 struct ScanTask : ChunkTask {
-    explicit ScanTask(std::pmr::memory_resource* memory = std::pmr::get_default_resource())
-        : ChunkTask{0, 0, RowRanges(memory)}, scan_windows(memory) {}
+    explicit ScanTask(std::pmr::memory_resource* memory) : ChunkTask{0, 0, RowRanges(memory)}, scan_windows(memory) {}
     explicit ScanTask(ChunkTask task) : ChunkTask(std::move(task)), scan_windows(ranges.get_allocator().resource()) {}
     std::vector<std::shared_ptr<NativeParquetFile>> parquet_files;
     RowRanges scan_windows;

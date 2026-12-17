@@ -29,7 +29,7 @@ public:
         }
         if (used != ranges.size()) {
             ranges.resize(used);
-            // Release the original input capacity after coalescing; shrink_to_fit is non-binding.
+            // Avoid retaining capacity for discarded ranges.
             ranges.shrink_to_fit();
         }
     }
@@ -45,41 +45,15 @@ public:
         return result;
     }
     void Intersect(VidRanges&& other) {
-        if (this != &other && IsFull() && ranges.get_allocator() == other.ranges.get_allocator()) {
+        if (other.IsFull()) return;
+        if (IsFull()) {
             ranges = std::move(other.ranges);
             return;
         }
-        Intersect(static_cast<const VidRanges&>(other));
-    }
-    void Intersect(const VidRanges& other) {
-        if (other.IsFull() || this == &other) return;
-        if (IsFull()) {
-            ranges.assign(other.ranges.begin(), other.ranges.end());
-            return;
-        }
-        VidRanges result{RowRanges(ranges.get_allocator().resource())};
-        size_t i = 0, j = 0;
-        while (i < ranges.size() && j < other.ranges.size()) {
-            result.Append(std::max(ranges[i].first, other.ranges[j].first),
-                          std::min(ranges[i].second, other.ranges[j].second));
-            if (ranges[i].second < other.ranges[j].second)
-                ++i;
-            else
-                ++j;
-        }
-        ranges = std::move(result.ranges);
+        ranges = IntersectRanges(ranges, other.ranges);
     }
 
 private:
-    void Append(int64_t lo, int64_t hi) {
-        lo = std::max<int64_t>(0, lo);
-        if (lo >= hi) return;
-        if (!ranges.empty() && lo <= ranges.back().second) {
-            ranges.back().second = std::max(ranges.back().second, hi);
-        } else {
-            ranges.emplace_back(lo, hi);
-        }
-    }
     RowRanges ranges;
 };
 

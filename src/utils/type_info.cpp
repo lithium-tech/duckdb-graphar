@@ -4,22 +4,30 @@
 #include "utils/func.hpp"
 
 #include <duckdb/common/exception.hpp>
+#include <duckdb/common/exception/binder_exception.hpp>
 #include <duckdb/common/file_system.hpp>
 #include <duckdb/main/client_context.hpp>
-#include <duckdb/main/database.hpp>
-#include <duckdb/parallel/task_executor.hpp>
 
 #include <graphar/filesystem.h>
 
 #include <boost/json/parse.hpp>
 
-#include <algorithm>
-#include <atomic>
 #include <cstring>
 #include <limits>
 #include <utility>
 
 namespace duckdb {
+
+GraphArCounts::GraphArCounts(TypeInfoPtr info, std::string prefix) : info(std::move(info)), prefix(std::move(prefix)) {
+    if (const auto* edge = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&this->info)) {
+        if ((*edge)->GetChunkSize() <= 0 || (*edge)->GetSrcChunkSize() <= 0 || (*edge)->GetDstChunkSize() <= 0) {
+            throw BinderException("Invalid GraphAr chunk size");
+        }
+    } else if (std::get<std::shared_ptr<graphar::VertexInfo>>(this->info)->GetChunkSize() <= 0) {
+        throw BinderException("Invalid GraphAr chunk size");
+    }
+    if (!this->prefix.empty() && this->prefix.back() != '/') this->prefix += '/';
+}
 
 GraphArCounts::EdgeTotals GraphArCounts::ReadEdgeTotals(const graphar::GraphInfo& graph) {
     EdgeTotals totals;
@@ -58,7 +66,20 @@ GraphArCounts::GraphArCounts(TypeInfoPtr info, const graphar::GraphInfo& graph, 
 }
 
 GraphArCounts::Reader::Reader(ClientContext& context, GraphArCounts& counts)
-    : context(context), counts(counts), use_arrow(GraphArSettings::internal_reader_type(context) == "arrow") {}
+    : context(context), counts(counts), use_arrow([&] {
+          const auto mode = GraphArSettings::internal_reader_type(context);
+          if (mode != "auto") return mode == "arrow";
+          for (const auto& group : GetPropertyGroups(counts.info)) {
+              if (group && group->GetFileType() == graphar::FileType::PARQUET) return false;
+          }
+          if (const auto* edge = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&counts.info)) {
+              for (auto adjacency : all_adj_list_types) {
+                  const auto list = (*edge)->GetAdjacentList(adjacency);
+                  if (list && list->GetFileType() == graphar::FileType::PARQUET) return false;
+              }
+          }
+          return true;
+      }()) {}
 
 int64_t GraphArCounts::Reader::ReadCount(graphar::Result<std::string> relative) {
     if (relative.has_error()) throw IOException(relative.status().message());
@@ -93,43 +114,6 @@ int64_t GraphArCounts::Reader::ReadCount(graphar::Result<std::string> relative) 
     return count;
 }
 
-class GraphArCounts::EdgeCountTask final : public BaseExecutorTask {
-public:
-    EdgeCountTask(TaskExecutor& executor, ClientContext& context, GraphArCounts& counts, Reader& reader,
-                  graphar::AdjListType adjacency, std::atomic<uint64_t>& next, uint64_t partitions)
-        : BaseExecutorTask(executor),
-          context(context),
-          counts(counts),
-          reader(reader),
-          adjacency(adjacency),
-          next(next),
-          partitions(partitions) {}
-
-    static void ReadCounts(ClientContext& context, GraphArCounts& counts, Reader& reader,
-                           graphar::AdjListType adjacency, std::atomic<uint64_t>& next, uint64_t partitions,
-                           TaskExecutor* executor = nullptr) {
-        while (true) {
-            if (executor && (executor->HasError() || executor->IsCancelled())) return;
-            context.BlockingInterruptCheck();
-            if (counts.KnownTotal()) return;
-            const auto chunk = next.fetch_add(1, std::memory_order_relaxed);
-            if (chunk >= partitions) return;
-            reader.EdgeCount(adjacency, static_cast<int64_t>(chunk));
-        }
-    }
-
-    void ExecuteTask() override { ReadCounts(context, counts, reader, adjacency, next, partitions, &executor); }
-    string TaskType() const override { return "GraphArEdgeCountTask"; }
-
-private:
-    ClientContext& context;
-    GraphArCounts& counts;
-    Reader& reader;
-    graphar::AdjListType adjacency;
-    std::atomic<uint64_t>& next;
-    uint64_t partitions;
-};
-
 int64_t GraphArCounts::VertexCount(ClientContext& context) { return Reader(context, *this).VertexCount(); }
 
 int64_t GraphArCounts::Reader::VertexCount() {
@@ -156,7 +140,6 @@ int64_t GraphArCounts::Reader::VertexCount(graphar::AdjListType adjacency) {
                                   adjacency == graphar::AdjListType::unordered_by_source
                               ? edge->GetSrcChunkSize()
                               : edge->GetDstChunkSize();
-        if (size <= 0) throw IOException("Invalid GraphAr chunk size");
         const auto count = ReadCount(edge->GetVerticesNumFilePath(adjacency));
         std::lock_guard<std::mutex> guard(counts.lock);
         const auto partitions = count / size + (count % size != 0);
@@ -181,7 +164,6 @@ int64_t GraphArCounts::Reader::EdgeCount(graphar::AdjListType adjacency, int64_t
     {
         std::lock_guard<std::mutex> guard(counts.lock);
         layout = &counts.layouts.at(adjacency);
-        if (chunk < 0 || chunk >= layout->partitions) throw IOException("Invalid GraphAr edge partition");
         // Entries live for the snapshot; rehashing does not invalidate references to them.
         entry = &layout->edges.try_emplace(chunk).first->second;
     }
@@ -219,49 +201,22 @@ std::optional<graphar::AdjListType> GraphArCounts::KnownTotalLayout() {
     return total_layout;
 }
 
-int64_t GraphArCounts::EdgeTotal(ClientContext& context) {
-    if (auto count = KnownTotal()) return *count;
-    context.BlockingInterruptCheck();
+std::optional<int64_t> GraphArCounts::EdgeTotal(ClientContext& context) {
+    if (auto count = KnownTotal()) return count;
     Reader reader(context, *this);
     const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(info);
-    std::optional<graphar::AdjListType> best;
-    int64_t partitions = 0;
-    int64_t missing = std::numeric_limits<int64_t>::max();
-    // All layouts hold the same edges; pick the one with the fewest count files left to read.
+    // Do not enumerate partition counts merely to estimate a multi-partition relation.
     for (auto adjacency : all_adj_list_types) {
         if (!edge->HasAdjacentListType(adjacency)) continue;
-        context.BlockingInterruptCheck();
         reader.VertexCount(adjacency);
-        std::lock_guard<std::mutex> guard(lock);
-        if (total) return *total;
-        const auto& layout = layouts.at(adjacency);
-        const auto remaining = layout.partitions - layout.loaded;
-        if (!best || remaining < missing) {
-            best = adjacency;
-            partitions = layout.partitions;
-            missing = remaining;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            if (total || layouts.at(adjacency).partitions != 1) return total;
         }
-        // No non-empty unfinished layout can require fewer reads.
-        if (missing == 1) break;
+        reader.EdgeCount(adjacency, 0);
+        return KnownTotal();
     }
-    if (!best) throw IOException("GraphAr edge has no adjacency layout");
-    // EdgeCount coalesces concurrent readers per entry and publishes the total
-    // once a layout is complete; the lock is not held across I/O.
-    const auto workers = static_cast<int64_t>(
-        std::min<uint64_t>(std::max<idx_t>(1, context.db->NumberOfThreads()), static_cast<uint64_t>(missing)));
-    std::atomic<uint64_t> next{0};
-    if (workers <= 1) {
-        EdgeCountTask::ReadCounts(context, *this, reader, *best, next, partitions);
-    } else {
-        TaskExecutor executor(context);
-        for (int64_t worker = 0; worker < workers; ++worker) {
-            executor.ScheduleTask(make_uniq<EdgeCountTask>(executor, context, *this, reader, *best, next, partitions));
-        }
-        executor.WorkOnTasks();
-    }
-    context.BlockingInterruptCheck();
-    if (auto count = KnownTotal()) return *count;
-    throw InternalException("GraphAr edge total was not published");
+    throw IOException("GraphAr edge has no adjacency layout");
 }
 
 }  // namespace duckdb

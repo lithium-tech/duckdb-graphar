@@ -10,7 +10,6 @@
 #include <memory_resource>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 
@@ -106,18 +105,17 @@ public:
     }
 
     void Merge(ChunkVertices&& other) {
-        if (this == &other) return;
         std::lock_guard<std::mutex> guard(merge_lock);
-        if (words != other.words || sparse.get_allocator() != other.sparse.get_allocator()) {
-            throw std::invalid_argument("Incompatible GraphAr frontier chunks");
-        }
         if (other.bits.empty()) {
             if (bits.empty()) {
                 // Retain the larger table; size growth to the union.
                 if (sparse.size() < other.sparse.size()) sparse.swap(other.sparse);
                 if (other.sparse.size() > sparse.max_load() - sparse.size()) {
                     auto size = sparse.size();
-                    for (auto index : other.sparse) size += !sparse.contains(index);
+                    for (auto index : other.sparse) {
+                        size += !sparse.contains(index);
+                        if (size >= words) break;
+                    }
                     if (size >= words) {
                         MakeDense();
                     } else if (size > sparse.max_load()) {
@@ -291,17 +289,8 @@ public:
         bool initialized = false;
     };
 
-    void Merge(ChunkFrontier&& other) {
-        Merge(std::move(other), [] {});
-    }
-
     template <class Check>
     void Merge(ChunkFrontier&& other, Check check) {
-        if (this == &other) return;
-        // Moving map nodes also moves ownership of their resource-backed bitmaps.
-        if (memory != other.memory || chunk_size != other.chunk_size) {
-            throw std::invalid_argument("Incompatible GraphAr frontiers");
-        }
         // Only Merge may run concurrently on the destination. Source frontiers
         // are exclusive to their worker. Moving map nodes preserves references;
         // no reader or eraser may access the destination until the phase barrier.
@@ -329,10 +318,6 @@ public:
     template <class Check>
     void Exclude(const ChunkFrontier& other, Check check) {
         check();
-        if (this == &other) {
-            chunks.clear();
-            return;
-        }
         for (const auto& [chunk, vertices] : other.chunks) {
             check();
             const auto it = chunks.find(chunk);

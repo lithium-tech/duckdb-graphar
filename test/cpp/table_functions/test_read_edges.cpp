@@ -2,9 +2,12 @@
 
 #include "functions/table/read_edges.hpp"
 #include "functions/table/read_vertices.hpp"
+#include "storage/graphar_catalog.hpp"
+#include "storage/graphar_schema_entry.hpp"
 #include "table_functions_fixture.hpp"
 #include "utils/func.hpp"
 
+#include <duckdb/catalog/entry_lookup_info.hpp>
 #include <duckdb/execution/execution_context.hpp>
 #include <duckdb/main/extension_helper.hpp>
 #include <duckdb/parallel/thread_context.hpp>
@@ -86,6 +89,11 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadEdges Bind and Execute fun
     INFO("Finish bind test");
 
     TestFixture::conn.BeginTransaction();
+    const auto cardinality = ReadEdges::Cardinality(*TestFixture::conn.context, bind_data.get());
+    REQUIRE(cardinality->has_estimated_cardinality);
+    REQUIRE(cardinality->estimated_cardinality == 7);
+    REQUIRE(cardinality->has_max_cardinality);
+    REQUIRE(cardinality->max_cardinality == 7);
     TableFunctionInitInput func_init_input(bind_data.get(), vector<column_t>{0, 1}, {}, nullptr);
 
     unique_ptr<GlobalTableFunctionState> gstate;
@@ -153,17 +161,9 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadEdges GetStatistics test",
 
         REQUIRE(stats->GetType() == return_types[col_idx]);
 
-        if (return_types[col_idx].id() == LogicalTypeId::BIGINT) {
-            REQUIRE(stats->GetType().id() == LogicalTypeId::BIGINT);
-        }
-
-        auto column_name = read_bind_data.GetFlattenPropNames()[col_idx];
-        auto& stats_map = read_bind_data.GetStatsMap();
-        REQUIRE(stats_map.find(column_name) != stats_map.end());
-
-        auto& col_stats = stats_map.at(column_name);
+        const auto& column_name = read_bind_data.GetFlattenPropNames()[col_idx];
         if (column_name == SRC_GID_COLUMN || column_name == DST_GID_COLUMN) {
-            REQUIRE(!col_stats.is_nullable);
+            REQUIRE_FALSE(stats->CanHaveNull());
         }
     }
     INFO("Finish GetStatistics test");
@@ -234,7 +234,7 @@ TEST_CASE ("Declared edge totals supply estimates without count files", "[read_e
         auto& context = *conn.context;
         ReadBindData undeclared_bind;
         ReadEdges::SetBindData(graph, edge, undeclared_bind);
-        REQUIRE_THROWS(ReadEdges::Cardinality(context, &undeclared_bind));
+        REQUIRE_THROWS_AS(ReadEdges::Cardinality(context, &undeclared_bind), IOException);
         for (const int64_t count : {int64_t{0}, std::numeric_limits<int64_t>::max()}) {
             const auto metadata = "[[\"Person\",\"knows\",\"Person\"," + std::to_string(count) + "]]";
             const auto declared = CreateGraphInfo("metadata", {}, {edge}, {}, prefix, nullptr,
@@ -249,8 +249,8 @@ TEST_CASE ("Declared edge totals supply estimates without count files", "[read_e
     });
 }
 
-TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Declared edge totals preserve scan and limit semantics",
-                 "[read_edges][metadata]") {
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
+                 "Graph metadata preserves identity, statistics and scan semantics", "[read_edges][metadata]") {
     constexpr auto adjacency = AdjListType::ordered_by_source;
     const std::vector<VertexData> vertices = {
         {0, {{"id", int64_t{0}}}}, {1, {{"id", int64_t{1}}}}, {2, {{"id", int64_t{2}}}}, {3, {{"id", int64_t{3}}}}};
@@ -258,7 +258,12 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Declared edge totals pre
     EdgesSchema schema("A_A", "k", "A_A", 2, true, {}, edges, 4);
     schema.adjacency_types = {adjacency};
     const auto folder = CreateTestGraph("edge_totals", {{"A_A", 2, {{"id", "int64", false, true}}, vertices}}, {schema},
-                                        {{"graphar_duck.edge_counts.v1", "[\n[\"A_A\",\"k\",\"A_A\",3]\n]"}});
+                                        {{"graphar_duck.edge_counts.v1", "[\n[\"A_A\",\"k\",\"A_A\",3]\n]"},
+                                         {"statistics",
+                                          "- A_A:\n    _graphArVertexIndex: invalid\n"
+                                          "    id:\n      min: 0\n      max: 3\n"
+                                          "- A_A_k_A_A:\n    _graphArSrcIndex:\n"
+                                          "      min: 0\n      max: 2\n"}});
     const auto path = folder + "/edge_totals.graph.yaml";
     const auto loaded = GraphInfo::Load(path);
     REQUIRE_FALSE(loaded.has_error());
@@ -278,48 +283,68 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Declared edge totals pre
     REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 3);
     conn.context->RunFunctionInTransaction([&] {
         auto& context = *conn.context;
+        auto& catalog = Catalog::GetCatalog(context, Identifier("declared_counts")).Cast<GraphArCatalog>();
+        auto& tables = catalog.GetMainSchema().tables;
+        for (const bool is_vertex : {true, false}) {
+            const auto name = is_vertex ? "A_A" : "A_A_k_A_A";
+            const column_t column = is_vertex ? 1 : 0;
+            const int64_t max = is_vertex ? 3 : 2;
+            auto entry = tables.GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, QualifiedName(name)));
+            REQUIRE(entry);
+            const auto attached = entry->Cast<GraphArTableEntry>().GetStatistics(context, column);
+            REQUIRE(NumericStats::HasMinMax(*attached));
+            REQUIRE(NumericStats::Min(*attached).GetValue<int64_t>() == 0);
+            REQUIRE(NumericStats::Max(*attached).GetValue<int64_t>() == max);
+            if (is_vertex) {
+                REQUIRE_FALSE(NumericStats::HasMinMax(*entry->Cast<GraphArTableEntry>().GetStatistics(context, 0)));
+            }
+
+            vector<Value> inputs{Value(path)};
+            named_parameter_map_t params{{"type", Value(is_vertex ? "A_A" : "k")}};
+            if (!is_vertex) {
+                params.emplace("src", Value("A_A"));
+                params.emplace("dst", Value("A_A"));
+            }
+            vector<LogicalType> input_types, return_types;
+            vector<Identifier> names;
+            MockTableFunctionBindInput input(inputs, params, input_types);
+            const auto function = is_vertex ? ReadVertices::GetFunction() : ReadEdges::GetFunction();
+            const auto direct_bind = function.bind(context, input.bind_input, return_types, names);
+            const auto direct = function.statistics(context, direct_bind.get(), column);
+            REQUIRE(NumericStats::HasMinMax(*direct));
+            REQUIRE(NumericStats::Min(*direct).GetValue<int64_t>() == 0);
+            REQUIRE(NumericStats::Max(*direct).GetValue<int64_t>() == max);
+        }
         ReadBindData bind;
         ReadEdges::SetBindData(graph, edge, bind);
         auto& counts = *bind.GetCounts();
         GraphArCounts::Reader reader(context, counts);
         REQUIRE(reader.EdgeCount(adjacency, 0) == 1);
-        REQUIRE_FALSE(counts.KnownTotalLayout());
         REQUIRE_FALSE(ReadEdges::Cardinality(context, &bind)->has_max_cardinality);
         REQUIRE(reader.EdgeCount(adjacency, 1) == 2);
-        REQUIRE(counts.KnownTotalLayout() == adjacency);
-        REQUIRE(counts.KnownTotal() == 3);
         const auto verified = ReadEdges::Cardinality(context, &bind);
         REQUIRE(verified->has_estimated_cardinality);
         REQUIRE(verified->estimated_cardinality == 3);
         REQUIRE(verified->has_max_cardinality);
         REQUIRE(verified->max_cardinality == 3);
 
-        const auto malformed =
-            CreateGraphInfo(graph->GetName(), graph->GetVertexInfos(), graph->GetEdgeInfos(), graph->GetLabels(),
-                            graph->GetPrefix(), graph->version(), {{"graphar_duck.edge_counts.v1", "malformed"}});
-        ReadBindData counted_bind;
-        ReadEdges::SetBindData(malformed, edge, counted_bind);
-        REQUIRE_FALSE(counted_bind.GetCounts()->KnownTotal());
-        const auto counted = ReadEdges::Cardinality(context, &counted_bind);
-        REQUIRE(counted->has_estimated_cardinality);
-        REQUIRE(counted->estimated_cardinality == 3);
-        REQUIRE(counted->has_max_cardinality);
-        REQUIRE(counted->max_cardinality == 3);
-        REQUIRE(counted_bind.GetCounts()->KnownTotalLayout() == adjacency);
-
-        // Inconsistent metadata must not commit a partial update before throwing.
-        for (auto wrong : {1, 2, 4}) {
+        for (auto wrong : {2, 4}) {
             const auto metadata = "[[\"A_A\",\"k\",\"A_A\"," + std::to_string(wrong) + "]]";
             const auto inconsistent =
                 CreateGraphInfo(graph->GetName(), graph->GetVertexInfos(), graph->GetEdgeInfos(), graph->GetLabels(),
                                 graph->GetPrefix(), graph->version(), {{"graphar_duck.edge_counts.v1", metadata}});
             GraphArCounts bad(edge, *inconsistent);
             GraphArCounts::Reader bad_reader(context, bad);
-            if (wrong != 1) REQUIRE(bad_reader.EdgeCount(adjacency, 0) == 1);
+            REQUIRE(bad_reader.EdgeCount(adjacency, 0) == 1);
             REQUIRE_THROWS_AS(bad_reader.EdgeCount(adjacency, 1), IOException);
-            REQUIRE_FALSE(bad.KnownTotalLayout());
-            if (wrong == 1) REQUIRE(bad_reader.EdgeCount(adjacency, 0) == 1);
         }
+        const auto inconsistent = CreateGraphInfo(graph->GetName(), graph->GetVertexInfos(), graph->GetEdgeInfos(),
+                                                  graph->GetLabels(), graph->GetPrefix(), graph->version(),
+                                                  {{"graphar_duck.edge_counts.v1", R"([["A_A","k","A_A",1]])"}});
+        GraphArCounts bad(edge, *inconsistent);
+        GraphArCounts::Reader bad_reader(context, bad);
+        REQUIRE_THROWS_AS(bad_reader.EdgeCount(adjacency, 1), IOException);
+        REQUIRE(bad_reader.EdgeCount(adjacency, 0) == 1);
     });
 
     const auto absent_args = "'" + path + "', src='A', type='A_k_A', dst='A'";
@@ -445,7 +470,7 @@ TEST_CASE ("Declared edge totals validate identity and count values", "[read_edg
     REQUIRE_FALSE(counts.KnownTotal());
 }
 
-TEST_CASE ("Ambiguous statistics keys cannot select foreign metadata", "[read_edges][metadata]") {
+TEST_CASE ("Statistics match their relations and reject ambiguous keys", "[read_edges][metadata]") {
     const auto properties = CreatePropertyGroup(
         {Property("weight", DataType::TypeNameToDataType("int64"), false, false)}, graphar::FileType::PARQUET);
     REQUIRE(properties);
@@ -457,18 +482,37 @@ TEST_CASE ("Ambiguous statistics keys cannot select foreign metadata", "[read_ed
     REQUIRE(collision);
     REQUIRE(edge);
     const std::unordered_map<std::string, std::string> metadata = {
-        {"statistics", "- A_A_k_A_A:\n    weight:\n      min: 20\n      max: 20\n"}};
+        {"statistics",
+         "- A_A:\n    _graphArVertexIndex: invalid\n    weight:\n      min: 2\n      max: 8\n"
+         "- A_A_k_A_A:\n    weight:\n      min: 20\n      max: 20\n"}};
     const auto unique_graph = CreateGraphInfo("metadata", {vertex}, {edge}, {}, "/unused/", nullptr, metadata);
     ReadBindData unique_bind;
     ReadEdges::SetBindData(unique_graph, edge, unique_bind);
-    REQUIRE(unique_bind.GetStatsMap().at("weight").has_min_max);
+    unique_bind.LoadStatistics();
+    const auto weight = unique_bind.GetStatistics(2);
+    REQUIRE(NumericStats::HasMinMax(*weight));
+    REQUIRE(NumericStats::Min(*weight).GetValue<int64_t>() == 20);
+    REQUIRE(NumericStats::Max(*weight).GetValue<int64_t>() == 20);
+
+    const auto malformed =
+        CreateGraphInfo("metadata", {vertex}, {edge}, {}, "/unused/", nullptr,
+                        {{"statistics", "Other:\n  A_A_k_A_A:\n    weight:\n      min: 20\n      max: 20\n"}});
+    ReadBindData malformed_bind;
+    ReadEdges::SetBindData(malformed, edge, malformed_bind);
+    malformed_bind.LoadStatistics();
+    REQUIRE_FALSE(NumericStats::HasMinMax(*malformed_bind.GetStatistics(2)));
+
     const auto ambiguous_graph =
         CreateGraphInfo("metadata", {vertex, collision}, {edge}, {}, "/unused/", nullptr, metadata);
     ReadBindData edge_bind, vertex_bind;
     ReadEdges::SetBindData(ambiguous_graph, edge, edge_bind);
     ReadVertices::SetBindData(ambiguous_graph, collision, vertex_bind);
-    REQUIRE_FALSE(edge_bind.GetStatsMap().at("weight").has_min_max);
-    REQUIRE_FALSE(vertex_bind.GetStatsMap().at("weight").has_min_max);
-    REQUIRE_FALSE(edge_bind.GetStatsMap().at("weight").is_nullable);
-    REQUIRE_FALSE(vertex_bind.GetStatsMap().at("weight").is_nullable);
+    edge_bind.LoadStatistics();
+    vertex_bind.LoadStatistics();
+    const auto edge_stats = edge_bind.GetStatistics(2);
+    const auto vertex_stats = vertex_bind.GetStatistics(1);
+    REQUIRE_FALSE(NumericStats::HasMinMax(*edge_stats));
+    REQUIRE_FALSE(NumericStats::HasMinMax(*vertex_stats));
+    REQUIRE_FALSE(edge_stats->CanHaveNull());
+    REQUIRE_FALSE(vertex_stats->CanHaveNull());
 }

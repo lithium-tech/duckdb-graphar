@@ -199,7 +199,7 @@ private:
             // acquisition, root reader or phase transition will notify us;
             // periodically check interruption if that I/O has not completed.
             context.BlockingInterruptCheck();
-            phase_changed.wait_for(guard, std::chrono::milliseconds(50));
+            phase_changed.wait_for(guard, interruption_poll_interval);
         }
     }
 
@@ -233,9 +233,10 @@ private:
     };
 
     struct HopPartition {
-        HopPartition(int64_t chunk, int64_t size, int64_t rows) : files(chunk, size, rows), chunk(chunk) {}
-        HopPartition(Selection selected, int64_t size)
-            : files(static_cast<int64_t>(selected.chunk), size), chunk(selected.chunk) {
+        HopPartition(int64_t chunk, int64_t size, int64_t rows, std::pmr::memory_resource* memory)
+            : files(chunk, size, rows, memory), chunk(chunk) {}
+        HopPartition(Selection selected, int64_t size, std::pmr::memory_resource* memory)
+            : files(static_cast<int64_t>(selected.chunk), size, memory), chunk(selected.chunk) {
             if (selected.borrowed)
                 vids.emplace(*selected.borrowed);
             else
@@ -296,21 +297,22 @@ private:
     bool NextPhysical(ClientContext& context, TableFunctionInput& input, ScanTask& task, idx_t& task_id,
                       bool root_phase) {
         auto& local = input.local_state->Cast<GraphScanLocal>();
-        return queue->Next([&](int64_t) { return Reserve(root_phase); },
-                           [&](Selection selected) { return HopPartition(std::move(selected), edge_chunk_size); },
-                           [&](HopPartition& part) {
-                               context.InterruptCheck();
-                               idx_t work = 0;
-                               auto check = [&] {
-                                   if (work++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
-                               };
-                               return part.files.NextFile(
-                                   [&](RowRange& range) { return PullRange(context, local, part, range, check); });
-                           },
-                           [&](ChunkTask physical, uint64_t parallelism) {
-                               return PrepareTask(context, std::move(physical), parallelism, root_phase);
-                           },
-                           task, task_id, [&] { context.BlockingInterruptCheck(); });
+        return queue->Next(
+            [&](int64_t) { return Reserve(root_phase); },
+            [&](Selection selected) { return HopPartition(std::move(selected), edge_chunk_size, memory.get()); },
+            [&](HopPartition& part) {
+                context.InterruptCheck();
+                idx_t work = 0;
+                auto check = [&] {
+                    if (work++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
+                };
+                return part.files.NextFile(
+                    [&](RowRange& range) { return PullRange(context, local, part, range, check); });
+            },
+            [&](ChunkTask physical, uint64_t parallelism) {
+                return PrepareTask(context, std::move(physical), parallelism, root_phase);
+            },
+            task, task_id, [&] { context.BlockingInterruptCheck(); });
     }
 
     // Metadata-only scans need exact global cardinality before balancing. Use the same workers and
@@ -320,7 +322,7 @@ private:
         return queue->Next<true>([&](int64_t) { return Reserve(false); },
                                  [&](Selection selected) {
                                      context.InterruptCheck();
-                                     HopPartition part(std::move(selected), edge_chunk_size);
+                                     HopPartition part(std::move(selected), edge_chunk_size, memory.get());
                                      idx_t work = 0;
                                      auto check = [&] {
                                          if (work++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
@@ -331,7 +333,8 @@ private:
                                          // Disjoint, validated ranges in one partition sum to at most the last offset.
                                          rows += range.second - range.first;
                                      }
-                                     return HopPartition(static_cast<int64_t>(part.chunk), VidRanges::limit, rows);
+                                     return HopPartition(static_cast<int64_t>(part.chunk), VidRanges::limit, rows,
+                                                         memory.get());
                                  },
                                  [](HopPartition& part) { return part.files.NextFile(); },
                                  [&](ChunkTask physical, uint64_t parallelism) {
@@ -344,7 +347,7 @@ private:
         return queue->Next<true>([&](int64_t index) { return logical_counts[index]; },
                                  [&](RowRange count) {
                                      context.InterruptCheck();
-                                     return HopPartition(count.first, logical_size, count.second);
+                                     return HopPartition(count.first, logical_size, count.second, memory.get());
                                  },
                                  [](HopPartition& part) { return part.files.NextFile(); },
                                  [&](ChunkTask physical, uint64_t parallelism) {

@@ -33,11 +33,10 @@ inline int64_t CheckedRangeLength(int64_t begin, int64_t end) {
 // Retain at most one mapped range beyond the next physical file, even for a huge CSR run.
 class PhysicalPartition {
 public:
-    PhysicalPartition(int64_t chunk, int64_t chunk_size) : chunk(chunk), chunk_size(chunk_size) {}
-    PhysicalPartition(int64_t chunk, int64_t chunk_size, int64_t rows)
-        : chunk(chunk), chunk_size(chunk_size), current{0, rows}, exhausted(true) {}
-
-    void SetMemoryResource(std::pmr::memory_resource* resource) { memory = resource; }
+    PhysicalPartition(int64_t chunk, int64_t chunk_size, std::pmr::memory_resource* memory)
+        : chunk(chunk), chunk_size(chunk_size), memory(memory) {}
+    PhysicalPartition(int64_t chunk, int64_t chunk_size, int64_t rows, std::pmr::memory_resource* memory)
+        : chunk(chunk), chunk_size(chunk_size), current{0, rows}, exhausted(true), memory(memory) {}
 
     bool Empty() const { return exhausted && current.first == current.second; }
 
@@ -96,7 +95,7 @@ private:
     RowRange current{0, 0};
     uint64_t emitted = 0;
     bool exhausted = false;
-    std::pmr::memory_resource* memory = std::pmr::get_default_resource();
+    std::pmr::memory_resource* const memory;
 };
 
 inline void AddLogicalRows(int64_t& total, int64_t rows) {

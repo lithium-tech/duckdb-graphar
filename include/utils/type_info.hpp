@@ -33,9 +33,7 @@ inline const graphar::PropertyGroupVector& GetPropertyGroups(const TypeInfoPtr& 
 // Counts belong to a read-only GraphAr snapshot, not to a process-wide path cache.
 class GraphArCounts {
 public:
-    GraphArCounts(TypeInfoPtr info, std::string prefix) : info(std::move(info)), prefix(std::move(prefix)) {
-        if (!this->prefix.empty() && this->prefix.back() != '/') this->prefix += '/';
-    }
+    GraphArCounts(TypeInfoPtr info, std::string prefix);
     using EdgeKey = std::tuple<std::string, std::string, std::string>;
     using EdgeTotals = std::unordered_map<EdgeKey, std::optional<int64_t>, boost::hash<EdgeKey>>;
     GraphArCounts(TypeInfoPtr info, const graphar::GraphInfo& graph, const EdgeTotals* totals = nullptr);
@@ -48,6 +46,7 @@ public:
         Reader(ClientContext& context, GraphArCounts& counts);
         int64_t VertexCount();
         int64_t VertexCount(graphar::AdjListType adjacency);
+        // chunk belongs to the vertex partition domain of adjacency.
         int64_t EdgeCount(graphar::AdjListType adjacency, int64_t chunk);
 
     private:
@@ -64,11 +63,10 @@ public:
     std::optional<int64_t> KnownTotal();
     // A completed layout certifies the total against partition counts, not against data files.
     std::optional<graphar::AdjListType> KnownTotalLayout();
-    int64_t EdgeTotal(ClientContext& context);
+    // At most one layout vertex count and one partition edge count during cold planning.
+    std::optional<int64_t> EdgeTotal(ClientContext& context);
 
 private:
-    class EdgeCountTask;
-
     struct CountEntry {
         std::once_flag once;
         int64_t value = 0;

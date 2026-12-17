@@ -13,6 +13,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 
 using PropertyValue = std::variant<int32_t, int64_t, float, double, std::string, bool>;
@@ -24,7 +25,7 @@ struct PropertySchema {
     bool is_primary;
 
     PropertySchema(std::string name, std::string data_type, bool is_nullable, bool is_primary)
-        : name(name), data_type(data_type), is_nullable(is_nullable), is_primary(is_primary) {}
+        : name(std::move(name)), data_type(std::move(data_type)), is_nullable(is_nullable), is_primary(is_primary) {}
 };
 struct EdgeData {
     int64_t src;
@@ -32,7 +33,7 @@ struct EdgeData {
     std::unordered_map<std::string, PropertyValue> properties;
 
     EdgeData(int64_t src, int64_t dst, std::unordered_map<std::string, PropertyValue> properties)
-        : src(src), dst(dst), properties(properties) {}
+        : src(src), dst(dst), properties(std::move(properties)) {}
     EdgeData(int64_t src, int64_t dst) : src(src), dst(dst) {}
     EdgeData() = default;
 };
@@ -51,13 +52,13 @@ struct EdgesSchema {
 
     EdgesSchema(std::string src_type, std::string type, std::string dst_type, graphar::IdType chunk_size, bool directed,
                 std::vector<PropertySchema> properties, std::vector<EdgeData> edges, graphar::IdType num_vertices)
-        : src_type(src_type),
-          type(type),
-          dst_type(dst_type),
+        : src_type(std::move(src_type)),
+          type(std::move(type)),
+          dst_type(std::move(dst_type)),
           chunk_size(chunk_size),
           directed(directed),
-          properties(properties),
-          edges(edges),
+          properties(std::move(properties)),
+          edges(std::move(edges)),
           num_vertices(num_vertices) {}
 };
 struct VertexData {
@@ -65,7 +66,7 @@ struct VertexData {
     std::unordered_map<std::string, PropertyValue> properties;
 
     VertexData(int64_t ind, std::unordered_map<std::string, PropertyValue> properties)
-        : ind(ind), properties(properties) {}
+        : ind(ind), properties(std::move(properties)) {}
     VertexData(int64_t ind) : ind(ind) {}
     VertexData() = default;
 };
@@ -77,7 +78,10 @@ struct VerticesSchema {
 
     VerticesSchema(std::string type, graphar::IdType chunk_size, std::vector<PropertySchema> properties,
                    std::vector<VertexData> vertices)
-        : type(type), chunk_size(chunk_size), properties(properties), vertices(vertices) {}
+        : type(std::move(type)),
+          chunk_size(chunk_size),
+          properties(std::move(properties)),
+          vertices(std::move(vertices)) {}
 };
 
 template <typename T>

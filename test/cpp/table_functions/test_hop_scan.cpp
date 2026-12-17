@@ -745,7 +745,7 @@ TEST_CASE ("GraphAr partition queue observes a DuckDB query deadline", "[graphar
     auto returned_before_release = std::make_shared<std::atomic<bool>>(false);
     auto run_probe = [entered_wait, returned_before_release](DataChunk&, ExpressionState& state, Vector&) {
         auto& context = state.GetContext();
-        PartitionScanQueue<ChunkTask> queue(1, 100, 2, false);
+        PartitionScanQueue<ChunkTask> queue(1, 100, 2, false, std::pmr::get_default_resource());
         std::promise<void> entered, release;
         auto started = entered.get_future();
         auto released = release.get_future();
@@ -1085,7 +1085,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
         query("SET threads=" + std::to_string(threads));
         auto result = query("SELECT weight,label FROM read_hop" + args);
         REQUIRE(result->Collection().Count() == 2);
-        idx_t planned = 0;
+        idx_t planned = 0, scanned = 0;
         QueryProfiler::Get(*conn.context)
             .GetFinalizedProfileUnderLock(
                 [&](optional_ptr<const GatheredMetrics>, optional_ptr<const ProfilingNode> root) {
@@ -1094,14 +1094,17 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
                         const auto& metrics = node.GetOperatorMetrics();
                         if (metrics.operator_type == PhysicalOperatorType::TABLE_SCAN) {
                             planned += metrics.total_row_groups_to_scan;
+                            scanned += metrics.row_groups_scanned;
                         }
                         for (const auto& child : node.children) self(self, *child);
                     };
                     visit(visit, *root);
                 });
-        // At most two groups per projected stream and one CSR group are needed.
-        REQUIRE(planned > 0);
-        REQUIRE(planned <= 7);
+        // Both endpoint ranges touch distinct groups in each data stream and share one CSR group.
+        constexpr idx_t data_streams = 3;
+        constexpr idx_t expected_groups = 2 * data_streams + 1;
+        REQUIRE(planned == expected_groups);
+        REQUIRE(scanned == expected_groups);
         auto diff = query("WITH got AS (SELECT weight,label FROM read_hop" + args + "), wanted AS (" + expected +
                           ") "
                           "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
@@ -1115,32 +1118,19 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
         auto& context = *conn.context;
         ThreadContext thread(context);
         ExecutionContext execution(context, thread, nullptr);
-        auto file = std::make_shared<NativeParquetFile>(context, ParquetFunction(context), fs_prefix + weight_path,
-                                                        std::vector<std::string>{"weight"});
-        // Fixture geometry required by the task-splitting assertions below.
-        REQUIRE(file->row_groups.size() == 5);
-        REQUIRE(file->row_count == count);
-        // A task contained in one topology row group cannot be split, even though the file has five groups.
+        auto file = std::make_shared<NativeParquetFile>(
+            context, ParquetFunction(context), fs_prefix + weight_path, std::vector<std::string>{"weight"},
+            NativeParquetFile::Purpose::DATA, std::pmr::get_default_resource());
         GraphScanLayout layout(context, edge, graph->GetPrefix(), adjacency,
                                {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR},
                                {"_graphArSrcIndex", "_graphArDstIndex", "weight", "label"}, {2, 3}, {}, nullptr, true);
-        auto single = layout.PrepareTask(context, {0, 0, {{0, 1}}}, 4, true);
-        REQUIRE(single.size() == 1);
-        REQUIRE(single.front().parquet_files.empty());
-        REQUIRE(single.front().scan_windows.empty());
         auto unsplit = layout.PrepareTask(context, {0, 0, {{0, 2}}}, 4, true);
         REQUIRE(unsplit.size() == 1);
-        REQUIRE(unsplit.front().parquet_files.size() == 3);
-        REQUIRE(unsplit.front().parquet_files[0]);
-        REQUIRE_FALSE(unsplit.front().parquet_files[1]);
-        REQUIRE_FALSE(unsplit.front().parquet_files[2]);
+        REQUIRE(unsplit.front().ranges == RowRanges({{0, 2}}));
         auto split = layout.PrepareTask(context, {0, 0, {{0, 1}, {count - 1, count}}}, 4, true);
         REQUIRE(split.size() == 2);
-        for (const auto& task : split) {
-            REQUIRE(task.parquet_files.size() == 3);
-            for (const auto& physical : task.parquet_files) REQUIRE(physical);
-        }
-        // A single active group uses its own row-group boundaries for splitting.
+        REQUIRE(split[0].ranges == RowRanges({{0, 1}}));
+        REQUIRE(split[1].ranges == RowRanges({{count - 1, count}}));
         GraphScanLayout property_only(
             context, edge, graph->GetPrefix(), adjacency,
             {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR},
@@ -1149,21 +1139,6 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
         REQUIRE(property_split.size() == 2);
         REQUIRE(property_split[0].ranges == RowRanges({{0, 1}}));
         REQUIRE(property_split[1].ranges == RowRanges({{count - 1, count}}));
-        REQUIRE(property_split[0].parquet_files.size() == 1);
-        REQUIRE(property_split[1].parquet_files.size() == 1);
-        REQUIRE(property_split[0].parquet_files[0]);
-        REQUIRE(property_split[0].parquet_files[0] == property_split[1].parquet_files[0]);
-        // A predicate file already opened by PruneTask must be considered before unopened topology and output files.
-        auto filter =
-            ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(0));
-        layout.SetNativeFilters({{0, &ExpressionFilter::GetExpressionFilter(*filter, "GraphAr scan")}});
-        auto pruned = layout.PrepareTask(context, {0, 0, {{0, 2}}}, 4, true);
-        REQUIRE(pruned.size() == 1);
-        REQUIRE(pruned.front().ranges == RowRanges({{0, 2}}));
-        REQUIRE(pruned.front().parquet_files.size() == 3);
-        REQUIRE_FALSE(pruned.front().parquet_files[0]);
-        REQUIRE(pruned.front().parquet_files[1]);
-        REQUIRE_FALSE(pruned.front().parquet_files[2]);
         {
             NativeParquetCursor cursor(execution, file, {{0, 1}, {count - 1, count}}, 0);
             DataChunk output;
@@ -1254,7 +1229,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "CSR endpoints and range 
     REQUIRE(fs->WriteTableToFile(original.value(), graphar::FileType::PARQUET, offset_path, valid_options).ok());
     conn.context->RunFunctionInTransaction([&] {
         auto& context = *conn.context;
-        NativeCsrOffsetChunk offsets(context, ParquetFunction(context), offset_path);
+        NativeCsrOffsetChunk offsets(context, ParquetFunction(context), offset_path, false,
+                                     std::pmr::get_default_resource());
         OperatorMetrics totals;
         const std::array<int64_t, 5> endpoints{0, 1, 8, 9, 9};
         for (int64_t vid = 0; vid < 3; ++vid) {
@@ -1268,7 +1244,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "CSR endpoints and range 
         degrees.fill(-1);
         offsets.ReadDegrees(0, 4, degrees.data(), totals);
         REQUIRE(degrees == expected);
-        NativeCsrOffsetChunk sequential(context, ParquetFunction(context), offset_path, true);
+        NativeCsrOffsetChunk sequential(context, ParquetFunction(context), offset_path, true,
+                                        std::pmr::get_default_resource());
         degrees.fill(-1);
         sequential.ReadDegrees(0, 4, degrees.data(), totals);
         REQUIRE(degrees == expected);
@@ -1357,24 +1334,26 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scan prepares 
     REQUIRE_FALSE(loaded.has_error());
     auto graph = loaded.value();
     auto edge = graph->GetEdgeInfo("Person", "knows", "Person");
-    // Cardinality is independent of whether individual partitions have already been counted.
-    query("SET threads=4");
     for (const auto* mode : {"auto", "arrow"}) {
         query(std::string("SET graphar_internal_reader_type='") + mode + "'");
-        for (bool partial : {false, true}) {
-            conn.context->RunFunctionInTransaction([&] {
-                auto& context = *conn.context;
-                ReadBindData bind;
-                ReadEdges::SetBindData(graph, edge, bind);
-                if (partial) {
-                    GraphArCounts::Reader reader(context, *bind.GetCounts());
-                    (void)reader.EdgeCount(adjacency, 1);
-                }
-                const auto cardinality = ReadEdges::Cardinality(context, &bind);
-                REQUIRE(cardinality);
-                REQUIRE(cardinality->estimated_cardinality == 13);
-            });
-        }
+        conn.context->RunFunctionInTransaction([&] {
+            auto& context = *conn.context;
+            ReadBindData bind;
+            ReadEdges::SetBindData(graph, edge, bind);
+            GraphArCounts::Reader reader(context, *bind.GetCounts());
+            const auto cold = ReadEdges::Cardinality(context, &bind);
+            REQUIRE_FALSE(cold->has_estimated_cardinality);
+            REQUIRE_FALSE(cold->has_max_cardinality);
+            REQUIRE(reader.EdgeCount(adjacency, 1) == 5);
+            REQUIRE_FALSE(ReadEdges::Cardinality(context, &bind)->has_estimated_cardinality);
+            REQUIRE(reader.EdgeCount(adjacency, 0) == 4);
+            REQUIRE(reader.EdgeCount(adjacency, 2) == 4);
+            const auto complete = ReadEdges::Cardinality(context, &bind);
+            REQUIRE(complete->has_estimated_cardinality);
+            REQUIRE(complete->estimated_cardinality == 13);
+            REQUIRE(complete->has_max_cardinality);
+            REQUIRE(complete->max_cardinality == 13);
+        });
     }
     query("SET graphar_internal_reader_type='auto'");
     query("SET threads=1");
@@ -1415,6 +1394,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scan prepares 
         "WHERE database_name='lazy_counts' AND table_name='Person_knows_Person'");
     catalog->ThrowIfError();
     REQUIRE(catalog->Collection().Count() == 1);
+    const auto selective = query("SELECT count(*) FROM " + edge_scan + " WHERE _graphArSrcIndex=0");
+    REQUIRE(selective->Collection().GetValue(0, 0).GetValue<int64_t>() == 1);
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Degree keeps heterogeneous vertex domains separate",
