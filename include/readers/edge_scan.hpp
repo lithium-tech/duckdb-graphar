@@ -4,9 +4,11 @@
 #include "readers/adjacency_frontier.hpp"
 #include "readers/native_parquet_scan.hpp"
 #include "readers/offset_reader.hpp"
+#include "readers/scan_memory.hpp"
 #include "readers/scan_spec.hpp"
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
+#include "utils/type_info.hpp"
 
 #include <arrow/api.h>
 #include <arrow/compute/api.h>
@@ -58,8 +60,9 @@ public:
                     const std::string& graph_prefix, graphar::AdjListType layout, const vector<LogicalType>& types,
                     const vector<std::string>& names, const vector<column_t>& output_columns,
                     const vector<column_t>& predicate_columns, const Expression* filter, bool need_frontier,
-                    bool topology_only = false)
-        : edge_info(info),
+                    bool topology_only = false, std::shared_ptr<ScanMemoryResource> scan_memory = nullptr)
+        : memory(scan_memory ? std::move(scan_memory) : std::make_shared<ScanMemoryResource>(context)),
+          edge_info(info),
           prefix(graph_prefix),
           adjacency(layout),
           vertex_chunk_size(layout == graphar::AdjListType::ordered_by_source ||
@@ -76,11 +79,19 @@ public:
     GraphScanLayout(ClientContext& context, const std::shared_ptr<graphar::VertexInfo>& info,
                     const std::string& graph_prefix, const vector<LogicalType>& types, const vector<std::string>& names,
                     const vector<column_t>& output_columns, const vector<column_t>& predicate_columns,
-                    const Expression* filter)
-        : vertex_info(info), prefix(graph_prefix), vertex_chunk_size(info->GetChunkSize()) {
+                    const Expression* filter, std::shared_ptr<ScanMemoryResource> scan_memory = nullptr)
+        : memory(scan_memory ? std::move(scan_memory) : std::make_shared<ScanMemoryResource>(context)),
+          vertex_info(info),
+          prefix(graph_prefix),
+          vertex_chunk_size(info->GetChunkSize()) {
         InitializeProjection(types, output_columns, predicate_columns, filter, false);
         AddProperties(context, info->GetPropertyGroups(), 1, types.size(), names, predicate_columns.size());
         if (predicate && !predicate->IsVolatile() && !predicate->CanThrow()) AddTraversalFilters(*predicate);
+    }
+
+    void InitializeOffsets(ClientContext& context) {
+        offset_function = OffsetReader::ResolveNativeFunction(
+            context, edge_info->GetAdjacentList(adjacency)->GetFileType(), parquet_function);
     }
 
     std::string LayoutName() const {
@@ -124,8 +135,9 @@ public:
                                                    const ChunkTask& task) const {
         auto path = GetGroupPath(group, task);
         if (path.has_error()) throw IOException(path.status().message());
-        auto file = std::make_shared<NativeParquetFile>(context, parquet_function, prefix + path.value(), group.names);
-        if (!file->row_groups.empty() && task.ranges.back().second > file->row_groups.back().second) {
+        auto file = std::make_shared<NativeParquetFile>(context, parquet_function, prefix + path.value(), group.names,
+                                                        NativeParquetFile::Purpose::DATA, memory.get());
+        if (task.ranges.back().second > file->row_count) {
             throw IOException("GraphAr physical chunk ended before its CSR range");
         }
         return file;
@@ -192,8 +204,8 @@ public:
         if (split_files && task.ranges.back().second - task.ranges.front().first > 1) {
             PruneTask(context, task, root_task);
             if (task.ranges.empty()) return result;
-            std::vector<RowRange> common;
-            const std::vector<RowRange>* boundaries = nullptr;
+            RowRanges common(memory.get());
+            const RowRanges* boundaries = nullptr;
             bool can_split = task.ranges.back().second - task.ranges.front().first > 1;
             // Already opened predicate files may rule out splitting without more metadata I/O.
             for (bool opened : {true, false}) {
@@ -248,6 +260,7 @@ public:
         }
     }
 
+    const std::shared_ptr<ScanMemoryResource> memory;
     const std::shared_ptr<graphar::EdgeInfo> edge_info;
     const std::shared_ptr<graphar::VertexInfo> vertex_info;
     std::string prefix;
@@ -262,6 +275,7 @@ public:
     std::unique_ptr<ChunkFrontier> excluded;
     std::vector<GroupProjection> groups;
     shared_ptr<const TableFunction> parquet_function;
+    shared_ptr<const TableFunction> offset_function;
     unique_ptr<Expression> predicate;
     std::vector<NativeFilter> native_filters;
     std::vector<idx_t> generated_filters;
@@ -519,8 +533,8 @@ private:
             {
                 GraphArTimingScope fetch_timer(GraphArPoint::Fetch);
                 if (native) {
-                    native->Fetch(context, *current);
-                    if (current->size()) stream_position = native->FirstRow(*current);
+                    const auto first = native->Fetch(context, *current);
+                    if (current->size()) stream_position = first;
                 } else {
                     current = stream->Fetch();
                     if (stream->HasError()) throw IOException(stream->GetError());
@@ -575,11 +589,13 @@ public:
     GraphScanLocal(ExecutionContext& execution, GraphScanLayout& global)
         : execution(execution),
           layout(global),
+          memory(global.memory),
           layout_name(global.LayoutName()),
           backend_name(global.BackendName()),
           connections(global.groups.size()),
           cursors(global.groups.size()),
-          neighbors(global.vertex_chunk_size) {}
+          task(memory.get()),
+          neighbors(global.vertex_chunk_size, memory.get()) {}
 
     template <class Global>
     void Execute(ClientContext& context, Global& global, TableFunctionInput& input, DataChunk& output) {
@@ -781,16 +797,23 @@ private:
     }
 
 public:
-    VidMembershipPruner& PlanningMembership(ClientContext& context, const std::vector<const Expression*>& expressions) {
-        if (!planning_membership) planning_membership.emplace(context, expressions);
+    VidMembershipPruner& PlanningMembership(const std::vector<const Expression*>& expressions) {
+        if (!planning_membership) planning_membership.emplace(expressions);
         return *planning_membership;
     }
 
-    OffsetReader& PlanningOffsets() {
-        if (!planning_offsets) {
-            planning_offsets = std::make_unique<OffsetReader>(layout.edge_info, layout.prefix, layout.adjacency);
+    // A complete vertex partition is represented by its count; partial ranges use CSR endpoints.
+    RowRange MapEdgeRange(ClientContext& context, GraphArCounts::Reader& counts, int64_t chunk, int64_t width,
+                          RowRange range, std::optional<PlanningCsrOffsetChunk>& offsets) {
+        if (range == RowRange{0, width}) return {0, counts.EdgeCount(layout.adjacency, chunk)};
+        if (!offsets) {
+            if (!planning_offsets) {
+                planning_offsets = std::make_unique<OffsetReader>(layout.edge_info, layout.prefix, layout.adjacency,
+                                                                  layout.offset_function, layout.memory.get());
+            }
+            offsets.emplace(planning_offsets->ReadPlanningChunk(context, chunk * layout.vertex_chunk_size));
         }
-        return *planning_offsets;
+        return offsets->GetRange(range.first, range.second - range.first, metrics);
     }
 
     idx_t TaskId() const { return task_id; }
@@ -804,6 +827,8 @@ public:
         state.CollectMetrics(input.context);
         result.rows_scanned += state.metrics.rows_scanned;
         result.row_groups_scanned += state.metrics.row_groups_scanned;
+        result.bytes_scanned += state.metrics.bytes_scanned;
+        result.bytes_scanned_reported |= state.metrics.bytes_scanned_reported;
         // DuckDB merges this metric across workers by maximum, not by sum.
         const auto groups = state.metrics.total_row_groups_to_scan;
         result.total_row_groups_to_scan =
@@ -822,6 +847,8 @@ private:
         CollectMetrics(context);
         target.metrics.rows_scanned += metrics.rows_scanned;
         target.metrics.row_groups_scanned += metrics.row_groups_scanned;
+        target.metrics.bytes_scanned += metrics.bytes_scanned;
+        target.metrics.bytes_scanned_reported |= metrics.bytes_scanned_reported;
         target.metrics.total_row_groups_to_scan += metrics.total_row_groups_to_scan;
         metrics.ResetMetrics();
     }
@@ -831,12 +858,13 @@ private:
         CollectMetrics(context);
         if (initialized) scan.Reset();
         for (auto& cursor : cursors) cursor.reset();
-        task = ScanTask{};
+        task = ScanTask(memory.get());
         has_task = false;
     }
 
     ExecutionContext execution;
     GraphScanLayout& layout;
+    const std::shared_ptr<ScanMemoryResource> memory;
     std::string layout_name;
     std::string backend_name;
     OperatorMetrics metrics;

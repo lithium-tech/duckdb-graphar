@@ -10,10 +10,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <concepts>
 #include <filesystem>
-#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <variant>
 
 using PropertyValue = std::variant<int32_t, int64_t, float, double, std::string, bool>;
@@ -25,7 +25,7 @@ struct PropertySchema {
     bool is_primary;
 
     PropertySchema(std::string name, std::string data_type, bool is_nullable, bool is_primary)
-        : name(name), data_type(data_type), is_nullable(is_nullable), is_primary(is_primary) {}
+        : name(std::move(name)), data_type(std::move(data_type)), is_nullable(is_nullable), is_primary(is_primary) {}
 };
 struct EdgeData {
     int64_t src;
@@ -33,7 +33,7 @@ struct EdgeData {
     std::unordered_map<std::string, PropertyValue> properties;
 
     EdgeData(int64_t src, int64_t dst, std::unordered_map<std::string, PropertyValue> properties)
-        : src(src), dst(dst), properties(properties) {}
+        : src(src), dst(dst), properties(std::move(properties)) {}
     EdgeData(int64_t src, int64_t dst) : src(src), dst(dst) {}
     EdgeData() = default;
 };
@@ -52,13 +52,13 @@ struct EdgesSchema {
 
     EdgesSchema(std::string src_type, std::string type, std::string dst_type, graphar::IdType chunk_size, bool directed,
                 std::vector<PropertySchema> properties, std::vector<EdgeData> edges, graphar::IdType num_vertices)
-        : src_type(src_type),
-          type(type),
-          dst_type(dst_type),
+        : src_type(std::move(src_type)),
+          type(std::move(type)),
+          dst_type(std::move(dst_type)),
           chunk_size(chunk_size),
           directed(directed),
-          properties(properties),
-          edges(edges),
+          properties(std::move(properties)),
+          edges(std::move(edges)),
           num_vertices(num_vertices) {}
 };
 struct VertexData {
@@ -66,7 +66,7 @@ struct VertexData {
     std::unordered_map<std::string, PropertyValue> properties;
 
     VertexData(int64_t ind, std::unordered_map<std::string, PropertyValue> properties)
-        : ind(ind), properties(properties) {}
+        : ind(ind), properties(std::move(properties)) {}
     VertexData(int64_t ind) : ind(ind) {}
     VertexData() = default;
 };
@@ -78,7 +78,10 @@ struct VerticesSchema {
 
     VerticesSchema(std::string type, graphar::IdType chunk_size, std::vector<PropertySchema> properties,
                    std::vector<VertexData> vertices)
-        : type(type), chunk_size(chunk_size), properties(properties), vertices(vertices) {}
+        : type(std::move(type)),
+          chunk_size(chunk_size),
+          properties(std::move(properties)),
+          vertices(std::move(vertices)) {}
 };
 
 template <typename T>
@@ -154,7 +157,6 @@ namespace {
 const std::string GraphVersion = "gar/v1";
 const std::string VertexPathPrefix = "vertex/";
 const std::string EdgePathPrefix = "edge/";
-const std::string PrefixToRemove = "prefix:";
 const std::string GraphFileExtension = ".graph.yaml";
 const std::string VertexFileExtension = ".vertex.yaml";
 const std::string EdgeFileExtension = ".edge.yaml";
@@ -190,55 +192,14 @@ private:
         else
             throw std::logic_error("Unsupported file type tag");
     };
-    bool RemovePrefix(const std::string& path) const noexcept {
-        struct Guard {
-            std::string tmp_path;
-            bool cleanup = false;
-
-            Guard(const std::string& path) : tmp_path(path + ".tmp") {}
-            ~Guard() {
-                if (cleanup) std::filesystem::remove(tmp_path);
-            }
-        } guard{path};
-
-        bool removed = false;
-
-        {
-            std::ifstream in(path);
-            if (!in) return false;
-
-            std::ofstream out(guard.tmp_path, std::ios::trunc);
-            if (!out) return false;
-
-            guard.cleanup = true;
-
-            std::string line;
-            while (std::getline(in, line)) {
-                if (line.find(PrefixToRemove) == std::string::npos) {
-                    out << line << '\n';
-                } else {
-                    removed = true;
-                }
-            }
-        }
-
-        if (removed) {
-            std::error_code ec;
-            std::filesystem::rename(guard.tmp_path, path, ec);
-            if (!ec) {
-                guard.cleanup = false;
-                return true;
-            }
-        }
-        return false;
-    }
 
 protected:
     duckdb::DuckDB db;
     duckdb::Connection conn;
 
     std::string CreateTestGraph(const std::string& graph_name, const std::vector<VerticesSchema>& vertices_list,
-                                const std::vector<EdgesSchema>& edges_list) {
+                                const std::vector<EdgesSchema>& edges_list,
+                                const std::unordered_map<std::string, std::string>& extra_info = {}) {
         const auto parent = tmp_folder / GetFileTypeName();
         std::filesystem::create_directories(parent);
         std::filesystem::path graph_folder;
@@ -250,11 +211,6 @@ protected:
         const std::string output_path = graph_folder.string() + "/";
         const std::string graph_path = output_path + graph_name + GraphFileExtension;
         INFO("Creating graph: " + graph_name + " in " + graph_path);
-        auto graph_info = graphar::GraphInfo::Load(graph_path).value_or(nullptr);
-        if (graph_info != nullptr) {
-            throw std::runtime_error("Graph already exists");
-        }
-
         auto version = graphar::InfoVersion::Parse(GraphVersion).value();
 
         // Vertex Info
@@ -271,7 +227,6 @@ protected:
                 std::make_shared<graphar::PropertyGroup>(properties, GetFileType(), "")};
             vertex_infos.push_back(graphar::CreateVertexInfo(vertices_schema.type, vertices_schema.chunk_size, pgs, {},
                                                              VertexPathPrefix + vertices_schema.type + "/", version));
-            REQUIRE(!vertex_infos.back()->Dump().has_error());
             REQUIRE(vertex_infos.back()->Save(output_path + vertices_schema.type + VertexFileExtension).ok());
             type_schema[vertices_schema.type] = &vertices_schema;
         }
@@ -310,7 +265,6 @@ protected:
                 dst_chunk_size, edges_schema.directed, adjacent_lists, pgs,
                 EdgePathPrefix + edges_schema.src_type + "_" + edges_schema.type + "_" + edges_schema.dst_type + "/",
                 version));
-            REQUIRE(!edges_infos.back()->Dump().has_error());
             REQUIRE(edges_infos.back()
                         ->Save(output_path + edges_schema.src_type + "_" + edges_schema.type + "_" +
                                edges_schema.dst_type + EdgeFileExtension)
@@ -318,11 +272,10 @@ protected:
         }
 
         // Graph Info
-        graph_info = graphar::CreateGraphInfo(graph_name, vertex_infos, edges_infos, {}, "./", version);
-        REQUIRE(!graph_info->Dump().has_error());
+        auto graph_info =
+            graphar::CreateGraphInfo(graph_name, vertex_infos, edges_infos, {}, output_path, version, extra_info);
+        REQUIRE(graph_info);
         REQUIRE(graph_info->Save(graph_path).ok());
-
-        REQUIRE(RemovePrefix(graph_path));
 
         // vertices_list
         for (auto ind_v = 0; ind_v < vertices_list.size(); ++ind_v) {

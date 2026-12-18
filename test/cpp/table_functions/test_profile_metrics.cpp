@@ -185,17 +185,22 @@ TEST_CASE ("Every point is a query-level metric", "[graphar_profile]") {
                    "SELECT count(*) FROM duckdb_available_metrics() WHERE metric_name IN "
                    "('graphar.stage.bind', 'graphar.stage.bind_count', 'graphar.library.total', 'graphar.attach', "
                    "'graphar.load_tables', 'graphar.catalog')") == 6);
+    // Every point is a timing and a counter.
+    REQUIRE(Scalar(session.con,
+                   "SELECT count(*) FROM duckdb_available_metrics() WHERE metric_name LIKE 'graphar.%'") ==
+            3 + 2 * static_cast<int64_t>(GraphArMetrics::POINT_COUNT));
 }
 
 TEST_CASE ("Time spent in the GraphAr library is reported with the scan", "[graphar_profile]") {
     Session session(1);
     auto info = ScanExtraInfo(session.con, VertexScan());
 
-    // With the native Parquet reader the library loads the graph info and the
-    // vertex count; the data files are read by DuckDB.
-    REQUIRE(Calls(info, "library.total") >= 2);
-    REQUIRE(Seconds(info, "library.total") + ROUNDING >=
-            Seconds(info, "bind.load_graph_info") + Seconds(info, "counts.read_file"));
+    // With DuckDB's own readers the library only loads the graph info; the
+    // vertex count and the data files are read by DuckDB, outside the library.
+    REQUIRE(Calls(info, "library.total") >= 1);
+    REQUIRE(Calls(info, "counts.read_file") >= 1);
+    REQUIRE(Seconds(info, "library.total") + ROUNDING >= Seconds(info, "bind.load_graph_info"));
+    REQUIRE(Seconds(info, "library.total") <= Seconds(info, "bind.load_graph_info") + ROUNDING);
     // Library calls are made by the stages of the scan, so they fit into them.
     double stages = 0;
     for (const char* key :
@@ -208,13 +213,44 @@ TEST_CASE ("Time spent in the GraphAr library is reported with the scan", "[grap
 
 TEST_CASE ("Files read through the GraphAr library are part of library.total", "[graphar_profile]") {
     Session session(1);
-    REQUIRE_FALSE(session.con.Query("SET graphar_internal_reader_type='arrow'")->HasError());
-    auto info = ScanExtraInfo(session.con, VertexScan());
+    auto& con = session.con;
+    REQUIRE_FALSE(con.Query("SET graphar_internal_reader_type='arrow'")->HasError());
+    auto info = ScanExtraInfo(con, VertexScan());
 
     REQUIRE(Calls(info, "reader.open_file_system") >= 1);
     REQUIRE(Calls(info, "reader.read_file") >= 1);
     REQUIRE(Calls(info, "reader.arrow_to_duck") >= 1);
-    REQUIRE(Seconds(info, "library.total") + ROUNDING >= Seconds(info, "reader.read_file"));
+    // The vertex count and the data files go through the library, one after the other.
+    REQUIRE(Seconds(info, "library.total") + ROUNDING >=
+            Seconds(info, "reader.read_file") + Seconds(info, "counts.read_file"));
+
+    // So do the CSR offsets of a degree scan.
+    auto degree = ScanExtraInfo(
+        con, "SELECT count(out_degree) FROM degree('" + GraphPath() + "', src='Person', type='knows', dst='Person')");
+    REQUIRE(Calls(degree, "reader.read_offsets") >= 1);
+    REQUIRE(Calls(degree, "reader.open_offsets") == 0);
+    REQUIRE(Calls(degree, "reader.fetch_offsets") == 0);
+}
+
+TEST_CASE ("CSR offsets read by DuckDB are reported next to the library time", "[graphar_profile]") {
+    Session session(1);
+    const auto graph = GraphPath();
+
+    // degree streams the offsets of one file; two_hop opens them while planning.
+    auto degree = ScanExtraInfo(
+        session.con, "SELECT count(out_degree) FROM degree('" + graph + "', src='Person', type='knows', dst='Person')");
+    REQUIRE(Calls(degree, "reader.open_offsets") >= 1);
+    REQUIRE(Calls(degree, "reader.fetch_offsets") >= 1);
+    REQUIRE(Seconds(degree, "execute.read_degrees") + ROUNDING >=
+            Seconds(degree, "reader.open_offsets") + Seconds(degree, "reader.fetch_offsets"));
+
+    auto two_hop = ScanExtraInfo(session.con,
+                                 "SELECT count(*) FROM two_hop('" + graph + "', src='Person', type='knows', vid=1)");
+    REQUIRE(Calls(two_hop, "reader.open_offsets") >= 1);
+    REQUIRE(Calls(two_hop, "reader.fetch_offsets") >= 1);
+    // The native reads are no library calls: only the graph info is.
+    REQUIRE(Calls(two_hop, "reader.read_offsets") == 0);
+    REQUIRE(Seconds(two_hop, "library.total") <= Seconds(two_hop, "bind.load_graph_info") + ROUNDING);
 }
 
 TEST_CASE ("Nested calls into the GraphAr library count once for library.total", "[graphar_profile]") {
@@ -275,7 +311,6 @@ TEST_CASE ("Graph functions report their own steps", "[graphar_profile]") {
         session.con, "SELECT count(out_degree) FROM degree('" + graph + "', src='Person', type='knows', dst='Person')");
     REQUIRE(Calls(degree, "init.create_readers") == 1);
     REQUIRE(Calls(degree, "execute.read_degrees") >= 1);
-    REQUIRE(Calls(degree, "reader.read_offsets") >= 1);
 
     auto two_hop =
         ScanExtraInfo(session.con, "SELECT count(*) FROM two_hop('" + graph + "', src='Person', type='knows', vid=1)");
@@ -296,9 +331,14 @@ TEST_CASE ("The shortest path search reports its calls into the GraphAr library"
     REQUIRE(Calls(info, "bfs.find_edges") >= 2);
     REQUIRE(Calls(info, "bfs.read_endpoint") >= 2);
     REQUIRE(Calls(info, "bfs.next_edge") >= 1);
-    // The search, the collections and the graph info are all library calls.
+    // The edge walk of the search, the collections and the graph info are all
+    // library calls, and none of them is inside another. The rest of the
+    // search (visited checks, queue pushes) is not.
+    const double walk =
+        Seconds(info, "bfs.find_edges") + Seconds(info, "bfs.read_endpoint") + Seconds(info, "bfs.next_edge");
+    REQUIRE(Seconds(info, "init.bfs") + ROUNDING >= walk);
     REQUIRE(Seconds(info, "library.total") + ROUNDING >=
-            Seconds(info, "init.bfs") + Seconds(info, "init.edges_collection") + Seconds(info, "bind.load_graph_info"));
+            walk + Seconds(info, "init.edges_collection") + Seconds(info, "bind.load_graph_info"));
     // They all happen in bind and init.
     REQUIRE(Seconds(info, "library.total") <= Seconds(info, "stage.bind") + Seconds(info, "stage.init") + ROUNDING);
 }

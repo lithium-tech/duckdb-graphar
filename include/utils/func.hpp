@@ -6,6 +6,7 @@
 #include <duckdb/common/types/data_chunk.hpp>
 #include <duckdb/function/table/arrow/arrow_duck_schema.hpp>
 
+#include <graphar/graph_info.h>
 #include <graphar/types.h>
 
 namespace duckdb {
@@ -20,6 +21,10 @@ const std::vector<graphar::AdjListType> all_adj_list_types = {
 struct GraphArFunctions {
     static LogicalType graphArT2duckT(const std::string& name);
 };
+
+std::shared_ptr<graphar::EdgeInfo> GetExactEdgeInfo(const graphar::GraphInfo& graph, const std::string& src,
+                                                    const std::string& type, const std::string& dst);
+std::string GetEdgeTableName(const graphar::EdgeInfo& edge);
 
 // Reuse the physical schema mapping across table slices.
 void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& schema, ClientContext& context);

@@ -16,15 +16,17 @@
 #include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/table_filter_set.hpp>
 #include <duckdb/storage/statistics/base_statistics.hpp>
+#include <duckdb/storage/statistics/node_statistics.hpp>
 #include <duckdb/storage/storage_index.hpp>
 
 #include <algorithm>
+#include <limits>
 #include <memory>
 #include <optional>
 
 namespace duckdb::graphar_scan {
 
-// The registered single-file function is also the reader used by read_parquet.
+// Bind one physical file in the executing query context.
 inline shared_ptr<const TableFunction> ParquetFunction(ClientContext& context) {
     const QualifiedName name("system", "main", "read_single_parquet_file");
     auto entry = Catalog::GetEntry<TableFunctionCatalogEntry>(context, name, OnEntryNotFound::RETURN_NULL);
@@ -32,14 +34,18 @@ inline shared_ptr<const TableFunction> ParquetFunction(ClientContext& context) {
         Catalog::TryAutoLoad(context, "parquet");
         entry = Catalog::GetEntry<TableFunctionCatalogEntry>(context, name, OnEntryNotFound::THROW_EXCEPTION);
     }
-    return entry->functions.functions.front();
+    return entry->functions.GetFunctionByArguments(context, {LogicalType::VARCHAR});
 }
 
 class NativeParquetFile {
 public:
+    enum class Purpose { DATA, CSR_SELECTIVE, CSR_SEQUENTIAL };
+
     NativeParquetFile(ClientContext& context, const shared_ptr<const TableFunction>& definition,
-                      const std::string& path, const std::vector<std::string>& projected_names)
-        : function(definition) {
+                      const std::string& path, const std::vector<std::string>& projected_names, Purpose purpose,
+                      std::pmr::memory_resource* memory)
+        : function(definition), row_groups(memory) {
+        // The single-file bind accepts a literal path, not a glob.
         vector<Value> inputs{Value(path)};
         named_argument_map_t named;
         vector<LogicalType> input_types, file_types;
@@ -48,6 +54,20 @@ public:
         function.SetCallArguments(inputs, named);
         TableFunctionBindInput input(inputs, named, input_types, input_names, nullptr, nullptr, function, ref);
         bind_data = function.GetBindCallback()(context, input, file_types, file_names);
+        // The native single-file cardinality callback returns Parquet NumRows().
+        const auto cardinality = function.cardinality(context, bind_data.get());
+        if (!cardinality || !cardinality->has_estimated_cardinality ||
+            cardinality->estimated_cardinality > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            throw IOException("Invalid GraphAr physical Parquet row count");
+        }
+        row_count = static_cast<int64_t>(cardinality->estimated_cardinality);
+        if (purpose != Purpose::DATA) {
+            if (file_types.size() != 1 || file_types[0] != LogicalType::BIGINT) {
+                throw IOException("GraphAr offset file must contain one INT64 column");
+            }
+            columns.push_back(0);
+            types.push_back(LogicalType::BIGINT);
+        }
         for (const auto& name : projected_names) {
             auto it = std::find(file_names.begin(), file_names.end(), Identifier(name));
             if (it == file_names.end()) throw IOException("GraphAr column '%s' is absent from %s", name, path);
@@ -55,39 +75,51 @@ public:
             columns.push_back(index);
             types.push_back(file_types[index]);
         }
-        for (const auto& entry : function.get_virtual_columns(context, nullptr)) {
+        for (const auto& entry : function.get_virtual_columns(context, bind_data.get())) {
             if (entry.second.name == "file_row_number") row_number = entry.first;
             if (entry.second.name == "file_row_group_number") row_group_number = entry.first;
         }
         if (row_number == COLUMN_IDENTIFIER_ROW_ID || row_group_number == COLUMN_IDENTIFIER_ROW_ID) {
             throw NotImplementedException("DuckDB Parquet reader does not expose physical row and row-group numbers");
         }
+        // Sequential degree needs neither a row-group index nor column statistics.
+        if (purpose == Purpose::CSR_SEQUENTIAL) return;
         GetPartitionStatsInput stats_input(function, bind_data.get());
         partition_stats = function.get_partition_stats(context, stats_input);
+        row_groups.reserve(partition_stats.size());
+        uint64_t end = 0;
         for (const auto& part : partition_stats) {
             // Some files do not expose exact partition statistics.
             if (!part.row_start.IsValid() || part.count_type != CountType::COUNT_EXACT) {
-                row_groups.clear();
+                RowRanges(row_groups.get_allocator()).swap(row_groups);
                 break;
             }
-            const auto start = static_cast<int64_t>(part.row_start.GetIndex());
-            row_groups.emplace_back(start, start + static_cast<int64_t>(part.count));
+            const auto start = part.row_start.GetIndex();
+            const auto limit = static_cast<uint64_t>(row_count);
+            if (start != end || start > limit || part.count > limit - start) {
+                throw IOException("Invalid GraphAr Parquet row-group coordinates");
+            }
+            end = start + part.count;
+            row_groups.emplace_back(static_cast<int64_t>(start), static_cast<int64_t>(end));
         }
+        if (!row_groups.empty() && end != static_cast<uint64_t>(row_count)) {
+            throw IOException("GraphAr Parquet row-group counts do not match physical row count");
+        }
+        // CSR cursors only need copied physical coordinates, not borrowed column statistics.
+        if (purpose != Purpose::DATA || row_groups.empty()) partition_stats = vector<PartitionStatistics>();
     }
 
     bool PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
-                     const ExpressionFilter& filter, std::vector<RowRange>& ranges,
-                     std::vector<RowRange>& windows) const {
+                     const ExpressionFilter& filter, RowRanges& ranges, RowRanges& windows) const {
         // Parquet min/max alone do not describe NaN or a conversion to another logical type.
         const auto& type = types[projection];
-        if (row_groups.empty() || type != logical_type || type.IsNested() ||
+        if (partition_stats.empty() || row_groups.empty() || type != logical_type || type.IsNested() ||
             type.InternalType() == PhysicalType::FLOAT || type.InternalType() == PhysicalType::DOUBLE)
             return false;
         if (filter.expr->IsVolatile() || filter.expr->CanThrow()) return false;
-        const auto selected = IntersectingRowGroups(ranges, row_groups);
-        std::vector<RowRange> kept;
+        RowRanges kept(ranges.get_allocator().resource());
         bool rejected = false;
-        for (auto index : selected) {
+        VisitIntersectingRowGroups(ranges, row_groups, 0, [&](size_t index) {
             const auto& part = partition_stats[index];
             auto stats = part.partition_row_group
                              ? part.partition_row_group->GetColumnStatistics(StorageIndex(columns[projection]))
@@ -97,7 +129,7 @@ public:
                 if (check == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
                     check == FilterPropagateResult::FILTER_FALSE_OR_NULL) {
                     rejected = true;
-                    continue;
+                    return true;
                 }
             }
             const auto& group = row_groups[index];
@@ -105,18 +137,24 @@ public:
                 kept.back().second = group.second;
             else
                 kept.push_back(group);
-        }
+            return true;
+        });
         if (!rejected) return false;
         ranges = IntersectRanges(ranges, kept);
         windows = IntersectRanges(windows, kept);
         return true;
     }
 
+    // The single-file bind retains its metadata reader and synchronizes the one-time
+    // handoff of its initial scan reader. Subsequent scans reuse the bound metadata;
+    // each has independent global/local state. Partition statistics borrow the
+    // metadata reader, not the transferred scan reader, and outlive all cursors.
     BoundTableFunction function;
     unique_ptr<FunctionData> bind_data;
     vector<column_t> columns;
     vector<LogicalType> types;
-    std::vector<RowRange> row_groups;
+    int64_t row_count = 0;
+    RowRanges row_groups;
     vector<PartitionStatistics> partition_stats;
     column_t row_number = COLUMN_IDENTIFIER_ROW_ID;
     column_t row_group_number = COLUMN_IDENTIFIER_ROW_ID;
@@ -124,38 +162,53 @@ public:
 
 class NativeParquetCursor {
 public:
-    NativeParquetCursor(ExecutionContext& execution, std::shared_ptr<NativeParquetFile> file,
-                        const std::vector<RowRange>& windows, int64_t start)
+    NativeParquetCursor(ExecutionContext& execution, std::shared_ptr<NativeParquetFile> file, const RowRanges& windows,
+                        int64_t start)
         : file(std::move(file)), types(this->file->types) {
         auto& context = execution.client;
         auto columns = this->file->columns;
         columns.push_back(this->file->row_number);
         types.push_back(LogicalType::BIGINT);
+
         TableFilterSet filters;
         vector<MultiFileGlobalIndex> filter_indices;
-        const auto groups = IntersectingRowGroups(windows, this->file->row_groups, start);
         const auto row_index = ProjectionIndex(this->file->columns.size());
         if (start > 0) {
             filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(
                                               ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(start)));
         }
-        if (this->file->row_groups.empty() || windows.back().second < this->file->row_groups.back().second) {
+        if (windows.back().second < this->file->row_count) {
             filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(
                                               ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(windows.back().second)));
         }
         if (filters.HasFilter(row_index)) filter_indices.emplace_back(row_index.GetIndex());
-        if (!groups.empty() && groups.size() < this->file->row_groups.size()) {
-            const auto index = columns.size();
-            columns.push_back(this->file->row_group_number);
-            types.push_back(LogicalType::UBIGINT);
-            vector<Value> values;
-            for (auto group : groups) values.push_back(Value::UBIGINT(group));
-            auto expression = ExpressionFilter::CreateInExpression(
-                make_uniq<BoundReferenceExpression>(LogicalType::UBIGINT, 0), std::move(values));
-            filters.PushFilter(ProjectionIndex(index), make_uniq<ExpressionFilter>(std::move(expression)));
-            filter_indices.emplace_back(index);
+        const auto& row_groups = this->file->row_groups;
+        if (!row_groups.empty()) {
+            // A full-file window needs no row-group index vector or IN filter.
+            // Empty groups must not contribute to the selected group count.
+            if (windows.size() == 1 && start <= row_groups.front().first &&
+                windows.front().first <= row_groups.front().first &&
+                windows.front().second >= row_groups.back().second &&
+                std::all_of(row_groups.begin(), row_groups.end(),
+                            [](const RowRange& group) { return group.first < group.second; })) {
+                planned_groups = row_groups.size();
+            } else {
+                const auto groups = IntersectingRowGroups(windows, row_groups, start);
+                planned_groups = groups.size();
+                if (!groups.empty() && groups.size() < row_groups.size()) {
+                    const auto index = columns.size();
+                    columns.push_back(this->file->row_group_number);
+                    types.push_back(LogicalType::UBIGINT);
+                    vector<Value> values;
+                    values.reserve(groups.size());
+                    for (auto group : groups) values.push_back(Value::UBIGINT(group));
+                    auto expression = ExpressionFilter::CreateInExpression(
+                        make_uniq<BoundReferenceExpression>(LogicalType::UBIGINT, 0), std::move(values));
+                    filters.PushFilter(ProjectionIndex(index), make_uniq<ExpressionFilter>(std::move(expression)));
+                    filter_indices.emplace_back(index);
+                }
+            }
         }
-        if (!this->file->row_groups.empty()) planned_groups = groups.size();
         TableFunctionInitInput init(this->file->bind_data.get(), std::move(columns), {},
                                     filter_indices.empty() ? nullptr : &filters);
         TableFunctionFileInitInput file_input;
@@ -165,11 +218,20 @@ public:
         local = this->file->function.init_local(execution, init, global.get());
     }
 
-    void Fetch(ClientContext& context, DataChunk& output) {
+    int64_t Fetch(ClientContext& context, DataChunk& output) {
         output.Reset();
         TableFunctionInput input(file->bind_data.get(), local.get(), global.get());
         input.results_execution_mode = AsyncResultsExecutionMode::SYNCHRONOUS;
         file->function.function(context, input, output);
+        // A graph group cursor represents a contiguous run in a physical file. Only physical
+        // row/row-group predicates are passed down; arbitrary property filters are evaluated above.
+        if (!output.size()) return -1;
+        const auto first = BigIntValue::Get(output.GetValue(file->columns.size(), 0));
+        const auto last = BigIntValue::Get(output.GetValue(file->columns.size(), output.size() - 1));
+        if (first < 0 || last < first || static_cast<uint64_t>(last - first) != output.size() - 1) {
+            throw IOException("Non-contiguous GraphAr physical Parquet batch");
+        }
+        return first;
     }
 
     void GetMetrics(ClientContext& context, OperatorMetrics& metrics) {
@@ -177,6 +239,10 @@ public:
         TableFunctionGetMetricsInput input(context, file->bind_data.get(), local.get(), global.get(), native_metrics);
         file->function.get_metrics(input);
         metrics.row_groups_scanned += native_metrics.row_groups_scanned;
+        metrics.bytes_scanned += native_metrics.bytes_scanned;
+        // The single-file callback drains bytes but the multi-file wrapper normally
+        // marks the metric as supported. This adapter invokes that callback directly.
+        metrics.bytes_scanned_reported = true;
         const auto planned = planned_groups.value_or(native_metrics.total_row_groups_to_scan);
         // The native planned count is cumulative, unlike the drained scanned count.
         if (planned > reported_groups) {
@@ -184,8 +250,6 @@ public:
             reported_groups = planned;
         }
     }
-
-    int64_t FirstRow(DataChunk& output) const { return BigIntValue::Get(output.GetValue(file->columns.size(), 0)); }
 
     const std::shared_ptr<NativeParquetFile> file;
     vector<LogicalType> types;
@@ -198,10 +262,10 @@ private:
 };
 
 struct ScanTask : ChunkTask {
-    ScanTask() = default;
-    explicit ScanTask(ChunkTask task) : ChunkTask(std::move(task)) {}
+    explicit ScanTask(std::pmr::memory_resource* memory) : ChunkTask{0, 0, RowRanges(memory)}, scan_windows(memory) {}
+    explicit ScanTask(ChunkTask task) : ChunkTask(std::move(task)), scan_windows(ranges.get_allocator().resource()) {}
     std::vector<std::shared_ptr<NativeParquetFile>> parquet_files;
-    std::vector<RowRange> scan_windows;
+    RowRanges scan_windows;
 };
 
 }  // namespace duckdb::graphar_scan

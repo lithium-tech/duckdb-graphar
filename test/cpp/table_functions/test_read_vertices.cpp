@@ -138,18 +138,9 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadVertices GetStatistics tes
 
         REQUIRE(stats->GetType() == return_types[col_idx]);
 
-        if (return_types[col_idx].id() == LogicalTypeId::BIGINT ||
-            return_types[col_idx].id() == LogicalTypeId::INTEGER) {
-            REQUIRE(stats->GetType().id() == return_types[col_idx].id());
-        }
-
-        auto column_name = read_bind_data.GetFlattenPropNames()[col_idx];
-        auto& stats_map = read_bind_data.GetStatsMap();
-        REQUIRE(stats_map.find(column_name) != stats_map.end());
-
-        auto& col_stats = stats_map.at(column_name);
+        const auto& column_name = read_bind_data.GetFlattenPropNames()[col_idx];
         if (column_name == GID_COLUMN_INTERNAL) {
-            REQUIRE(!col_stats.is_nullable);
+            REQUIRE_FALSE(stats->CanHaveNull());
         }
     }
     INFO("Finish GetStatistics test");

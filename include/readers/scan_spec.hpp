@@ -1,5 +1,6 @@
 #pragma once
 
+#include "readers/scan_memory.hpp"
 #include "readers/vid_ranges.hpp"
 
 #include <duckdb/common/types/data_chunk.hpp>
@@ -16,14 +17,13 @@
 #include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/filter/table_filter_functions.hpp>
 #include <duckdb/planner/table_filter_set.hpp>
-#include <duckdb/planner/table_filter_state.hpp>
 #include <duckdb/storage/statistics/base_statistics.hpp>
 #include <duckdb/storage/statistics/numeric_stats.hpp>
-#include <duckdb/storage/table/column_segment.hpp>
 
 #include <graphar/types.h>
 
 #include <algorithm>
+#include <memory>
 #include <optional>
 
 namespace duckdb::graphar_scan {
@@ -59,27 +59,28 @@ inline bool HasRawVidArgument(const BoundFunctionExpression& function) {
     return children.size() == 1 && IsRawVid(*children[0]);
 }
 
-inline VidRanges ExtractVidRanges(const Expression& expression, bool optional_allowed = true) {
+inline VidRanges ExtractVidRanges(const Expression& expression, std::pmr::memory_resource* memory,
+                                  bool optional_allowed = true) {
     if (auto child = ExpressionFilter::GetOptionalFilterChild(expression)) {
         return optional_allowed && HasRawVidArgument(expression.Cast<BoundFunctionExpression>())
-                   ? ExtractVidRanges(*child, false)
-                   : VidRanges::Full();
+                   ? ExtractVidRanges(*child, memory, false)
+                   : VidRanges::Full(memory);
     }
     const auto type = expression.GetExpressionType();
     if (expression.GetExpressionClass() == ExpressionClass::BOUND_CONJUNCTION) {
         const bool conjunction = type == ExpressionType::CONJUNCTION_AND;
-        if (!conjunction && type != ExpressionType::CONJUNCTION_OR) return VidRanges::Full();
+        if (!conjunction && type != ExpressionType::CONJUNCTION_OR) return VidRanges::Full(memory);
         if (conjunction) {
-            auto result = VidRanges::Full();
+            auto result = VidRanges::Full(memory);
             for (const auto& child : expression.Cast<BoundConjunctionExpression>().GetChildren()) {
-                result.Intersect(ExtractVidRanges(*child, optional_allowed));
+                result.Intersect(ExtractVidRanges(*child, memory, optional_allowed));
                 if (result.Empty()) break;
             }
             return result;
         }
-        std::vector<RowRange> ranges;
+        RowRanges ranges(memory);
         for (const auto& child : expression.Cast<BoundConjunctionExpression>().GetChildren()) {
-            auto domain = ExtractVidRanges(*child, false);
+            auto domain = ExtractVidRanges(*child, memory, false);
             if (domain.IsFull()) return domain;
             ranges.insert(ranges.end(), domain.Ranges().begin(), domain.Ranges().end());
         }
@@ -89,43 +90,43 @@ inline VidRanges ExtractVidRanges(const Expression& expression, bool optional_al
         const auto& function = expression.Cast<BoundFunctionExpression>();
         if (!IsRawVid(BoundComparisonExpression::Left(function)) &&
             !IsRawVid(BoundComparisonExpression::Right(function)))
-            return VidRanges::Full();
+            return VidRanges::Full(memory);
         auto comparison = type;
         auto constant = ExpressionFilter::TryGetColumnConstantComparison(function, comparison);
         if (!constant || constant->GetValue().type() != LogicalType::BIGINT || constant->GetValue().IsNull()) {
-            return VidRanges::Full();
+            return VidRanges::Full(memory);
         }
         const auto value = BigIntValue::Get(constant->GetValue());
         const auto next = value == VidRanges::limit ? value : value + 1;
         switch (comparison) {
             case ExpressionType::COMPARE_EQUAL:
-                return VidRanges({{value, next}});
+                return VidRanges(RowRanges({{value, next}}, memory));
             case ExpressionType::COMPARE_NOTEQUAL:
-                return VidRanges({{0, value}, {next, VidRanges::limit}});
+                return VidRanges(RowRanges({{0, value}, {next, VidRanges::limit}}, memory));
             case ExpressionType::COMPARE_LESSTHAN:
-                return VidRanges({{0, value}});
+                return VidRanges(RowRanges({{0, value}}, memory));
             case ExpressionType::COMPARE_LESSTHANOREQUALTO:
-                return VidRanges({{0, next}});
+                return VidRanges(RowRanges({{0, next}}, memory));
             case ExpressionType::COMPARE_GREATERTHAN:
-                return VidRanges({{next, VidRanges::limit}});
+                return VidRanges(RowRanges({{next, VidRanges::limit}}, memory));
             case ExpressionType::COMPARE_GREATERTHANOREQUALTO:
-                return VidRanges({{value, VidRanges::limit}});
+                return VidRanges(RowRanges({{value, VidRanges::limit}}, memory));
             default:
-                return VidRanges::Full();
+                return VidRanges::Full(memory);
         }
     }
     if (type == ExpressionType::COMPARE_IN && expression.GetExpressionClass() == ExpressionClass::BOUND_OPERATOR) {
         const auto& children = expression.Cast<BoundOperatorExpression>().GetChildren();
         if (children.empty() || !IsRawVid(*children.front())) {
-            return VidRanges::Full();
+            return VidRanges::Full(memory);
         }
-        std::vector<RowRange> ranges;
+        RowRanges ranges(memory);
         ranges.reserve(children.size() - 1);
         for (idx_t i = 1; i < children.size(); ++i) {
-            if (children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return VidRanges::Full();
+            if (children[i]->GetExpressionClass() != ExpressionClass::BOUND_CONSTANT) return VidRanges::Full(memory);
             const auto& value = children[i]->Cast<BoundConstantExpression>().GetValue();
             if (value.IsNull()) continue;
-            if (value.type() != LogicalType::BIGINT) return VidRanges::Full();
+            if (value.type() != LogicalType::BIGINT) return VidRanges::Full(memory);
             const auto vid = BigIntValue::Get(value);
             if (vid >= 0 && vid < VidRanges::limit) ranges.emplace_back(vid, vid + 1);
         }
@@ -140,8 +141,10 @@ inline VidRanges ExtractVidRanges(const Expression& expression, bool optional_al
             children[0]->GetExpressionClass() == ExpressionClass::BOUND_CONSTANT && IsRawVid(*children[1])) {
             const auto& value = children[0]->Cast<BoundConstantExpression>().GetValue();
             if (!value.IsNull() && value.type() == LogicalType::LIST(LogicalType::BIGINT)) {
-                std::vector<RowRange> ranges;
-                for (const auto& item : ListValue::GetChildren(value)) {
+                RowRanges ranges(memory);
+                const auto& items = ListValue::GetChildren(value);
+                ranges.reserve(items.size());
+                for (const auto& item : items) {
                     if (item.IsNull()) continue;
                     const auto vid = BigIntValue::Get(item);
                     if (vid >= 0 && vid < VidRanges::limit) ranges.emplace_back(vid, vid + 1);
@@ -150,7 +153,7 @@ inline VidRanges ExtractVidRanges(const Expression& expression, bool optional_al
             }
         }
     }
-    return VidRanges::Full();
+    return VidRanges::Full(memory);
 }
 
 // Only published membership filters in conjunctive positions can prune VIDs.
@@ -184,13 +187,12 @@ inline void CollectVidMembership(const Expression& expr, std::vector<const Expre
     }
 }
 
-// Evaluate membership over distinct VIDs rather than repeated edge endpoints.
+// Conservative membership range pruning; uncertain predicates run in the scan.
 class VidMembershipPruner {
 public:
-    VidMembershipPruner(ClientContext& context, const std::vector<const Expression*>& expressions) {
+    explicit VidMembershipPruner(const std::vector<const Expression*>& expressions) {
         for (auto expr : expressions) {
             filters.push_back(make_uniq<ExpressionFilter>(expr->Copy()));
-            states.push_back(TableFilterState::Initialize(context, *filters.back()));
         }
     }
     bool Empty() const { return filters.empty(); }
@@ -214,47 +216,18 @@ public:
         return result;
     }
 
-    template <class Emit>
-    void Select(ClientContext& context, int64_t lo, int64_t hi, Emit emit) {
-        if (!vid_vector) vid_vector.emplace(LogicalType::BIGINT);
-        auto& vids = *vid_vector;
-        for (auto pos = lo; pos < hi;) {
-            context.InterruptCheck();
-            const auto count = static_cast<idx_t>(std::min<int64_t>(STANDARD_VECTOR_SIZE, hi - pos));
-            vids.Sequence(pos, 1, count);
-            SelectionVector selection;
-            idx_t selected = count;
-            for (auto& state : states) {
-                if (!selected) break;
-                ColumnSegment::FilterSelection(selection, vids, *state, count, selected);
-            }
-            if (selected == count) {
-                emit(pos, pos + static_cast<int64_t>(count));
-            } else {
-                idx_t i = 0;
-                while (i < selected) {
-                    const auto begin = selection.get_index(i++);
-                    auto end = begin + 1;
-                    while (i < selected && selection.get_index(i) == end) {
-                        ++i;
-                        ++end;
-                    }
-                    emit(pos + static_cast<int64_t>(begin), pos + static_cast<int64_t>(end));
-                }
-            }
-            pos += count;
-        }
-    }
-
 private:
-    std::optional<Vector> vid_vector;
     vector<unique_ptr<ExpressionFilter>> filters;
-    vector<unique_ptr<TableFilterState>> states;
 };
 
 struct ScanSpec {
+    explicit ScanSpec(ClientContext& context)
+        : memory(std::make_shared<ScanMemoryResource>(context)),
+          domains{VidRanges::Full(memory.get()), VidRanges::Full(memory.get())} {}
+
+    const std::shared_ptr<ScanMemoryResource> memory;
     graphar::AdjListType adjacency = graphar::AdjListType::ordered_by_source;
-    VidRanges domains[2] = {VidRanges::Full(), VidRanges::Full()};
+    VidRanges domains[2];
     std::vector<const Expression*> membership[2];
     vector<column_t> predicate_columns;
     vector<column_t> output_columns;
@@ -262,8 +235,8 @@ struct ScanSpec {
     unique_ptr<Expression> multi_filter;
 };
 
-inline ScanSpec BuildScanSpec(const TableFunctionInitInput& input, idx_t endpoint_count) {
-    ScanSpec spec;
+inline ScanSpec BuildScanSpec(ClientContext& context, const TableFunctionInitInput& input, idx_t endpoint_count) {
+    ScanSpec spec(context);
     if (input.projection_ids.empty()) {
         spec.output_columns = input.column_ids;
     } else {
@@ -276,7 +249,7 @@ inline ScanSpec BuildScanSpec(const TableFunctionInitInput& input, idx_t endpoin
             const auto& filter = ExpressionFilter::GetExpressionFilter(entry.Filter(), "GraphAr scan");
             spec.native_filters.push_back({pos, &filter});
             if (col < endpoint_count) {
-                spec.domains[col].Intersect(ExtractVidRanges(*filter.expr));
+                spec.domains[col].Intersect(ExtractVidRanges(*filter.expr, spec.memory.get()));
                 CollectVidMembership(*filter.expr, spec.membership[col]);
             }
         }

@@ -24,9 +24,11 @@ namespace GraphArMetrics {
 // Times are inclusive: "stage.*" covers the whole callback, the other points
 // are parts of it.
 //
-// Every call into the GraphAr library is timed with GraphArLibraryScope: as
-// its own point and as part of "library.total", where a call inside another
-// one is counted once.
+// Files are read by DuckDB's own readers (reader.fetch, reader.open_offsets,
+// reader.fetch_offsets) or by the GraphAr library (reader.read_file,
+// reader.read_offsets, and counts.read_file on the Arrow backend). Every call
+// into the library is timed with GraphArLibraryScope: as its own point and as
+// part of "library.total", where a call inside another one is counted once.
 #define GRAPHAR_TIMED_POINTS(X)                      \
     X(Bind, "stage.bind")                            \
     X(LoadGraphInfo, "bind.load_graph_info")         \
@@ -63,6 +65,8 @@ namespace GraphArMetrics {
     X(ArrowToDuck, "reader.arrow_to_duck")           \
     X(ReadCountFile, "counts.read_file")             \
     X(ReadOffsets, "reader.read_offsets")            \
+    X(OpenOffsets, "reader.open_offsets")            \
+    X(FetchOffsets, "reader.fetch_offsets")          \
     X(ReadFile, "reader.read_file")                  \
     X(OpenFileSystem, "reader.open_file_system")     \
     X(Library, "library.total")

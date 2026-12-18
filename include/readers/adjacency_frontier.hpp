@@ -1,12 +1,15 @@
 #pragma once
 
+#include <boost/unordered/unordered_flat_set.hpp>
+
 #include <algorithm>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <memory_resource>
+#include <mutex>
 #include <optional>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -41,17 +44,28 @@ private:
     bool exhausted = false;
 };
 
-// Promote when the bitmap payload is no larger than the sparse ID payload.
+// Promote when the allocated sparse ID slots reach the bitmap size.
 class ChunkVertices {
+    using SparseSet = boost::unordered_flat_set<uint64_t, boost::hash<uint64_t>, std::equal_to<uint64_t>,
+                                                std::pmr::polymorphic_allocator<uint64_t>>;
+
 public:
-    explicit ChunkVertices(uint64_t width) : words(width / 64 + (width % 64 != 0)) {}
+    explicit ChunkVertices(uint64_t width, std::pmr::memory_resource* memory = std::pmr::get_default_resource())
+        : words(width / 64 + (width % 64 != 0)), sparse(memory), bits(memory) {}
+
+    ChunkVertices(const ChunkVertices&) = delete;
+    ChunkVertices& operator=(const ChunkVertices&) = delete;
+    // The chunk is moved only after the root barrier or while exclusively owned.
+    ChunkVertices(ChunkVertices&& other)
+        : words(other.words), sparse(std::move(other.sparse)), bits(std::move(other.bits)) {}
+    ChunkVertices& operator=(ChunkVertices&&) = delete;
 
     void Insert(uint64_t index) {
         if (!bits.empty()) {
             bits[index / 64] |= uint64_t{1} << (index % 64);
             return;
         }
-        if (sparse.insert(index).second && sparse.size() >= words) {
+        if (sparse.insert(index).second && sparse.bucket_count() >= words) {
             MakeDense();
         }
     }
@@ -91,17 +105,34 @@ public:
     }
 
     void Merge(ChunkVertices&& other) {
+        std::lock_guard<std::mutex> guard(merge_lock);
         if (other.bits.empty()) {
             if (bits.empty()) {
-                sparse.merge(other.sparse);
-                if (sparse.size() >= words) MakeDense();
-            } else {
-                for (auto index : other.sparse) Insert(index);
+                // Retain the larger table; size growth to the union.
+                if (sparse.size() < other.sparse.size()) sparse.swap(other.sparse);
+                if (other.sparse.size() > sparse.max_load() - sparse.size()) {
+                    auto size = sparse.size();
+                    for (auto index : other.sparse) {
+                        size += !sparse.contains(index);
+                        if (size >= words) break;
+                    }
+                    if (size >= words) {
+                        MakeDense();
+                    } else if (size > sparse.max_load()) {
+                        sparse.reserve(size);
+                        if (sparse.bucket_count() >= words) MakeDense();
+                    }
+                }
+                if (bits.empty()) {
+                    sparse.insert(other.sparse.begin(), other.sparse.end());
+                    return;
+                }
             }
+            for (auto index : other.sparse) bits[index / 64] |= uint64_t{1} << (index % 64);
         } else if (bits.empty()) {
             bits = std::move(other.bits);
-            for (auto index : sparse) Insert(index);
-            std::unordered_set<uint64_t>().swap(sparse);
+            for (auto index : sparse) bits[index / 64] |= uint64_t{1} << (index % 64);
+            ReleaseSparse();
         } else {
             for (size_t i = 0; i < bits.size(); ++i) bits[i] |= other.bits[i];
         }
@@ -113,13 +144,15 @@ public:
     public:
         using Range = std::pair<uint64_t, uint64_t>;
 
-        explicit RangeCursor(const ChunkVertices& vertices) : dense(!vertices.bits.empty()) {
+        explicit RangeCursor(const ChunkVertices& vertices)
+            : data(vertices.bits.get_allocator().resource()), dense(!vertices.bits.empty()) {
             if (dense)
                 borrowed = &vertices.bits;
             else
                 Sort(vertices.sparse);
         }
-        explicit RangeCursor(ChunkVertices&& vertices) : dense(!vertices.bits.empty()) {
+        explicit RangeCursor(ChunkVertices&& vertices)
+            : data(vertices.bits.get_allocator().resource()), dense(!vertices.bits.empty()) {
             if (dense)
                 data = std::move(vertices.bits);
             else
@@ -168,32 +201,45 @@ public:
         }
 
     private:
-        void Sort(const std::unordered_set<uint64_t>& sparse) {
+        void Sort(const SparseSet& sparse) {
             data.assign(sparse.begin(), sparse.end());
             std::sort(data.begin(), data.end());
         }
-        const std::vector<uint64_t>* borrowed = nullptr;
-        std::vector<uint64_t> data;
+        const std::pmr::vector<uint64_t>* borrowed = nullptr;
+        std::pmr::vector<uint64_t> data;
         uint64_t position = 0;
         bool dense;
     };
 
 private:
+    void ReleaseSparse() {
+        SparseSet empty(sparse.get_allocator());
+        sparse.swap(empty);
+    }
+
     void MakeDense() {
         bits.resize(words, 0);
         for (auto index : sparse) bits[index / 64] |= uint64_t{1} << (index % 64);
-        std::unordered_set<uint64_t>().swap(sparse);
+        ReleaseSparse();
     }
     uint64_t words;
-    std::unordered_set<uint64_t> sparse;
-    std::vector<uint64_t> bits;
+    std::mutex merge_lock;
+    SparseSet sparse;
+    std::pmr::vector<uint64_t> bits;
 };
 
 // Chunk-local IDs preserve CSR order without a global VID sort.
 class ChunkFrontier {
 public:
-    explicit ChunkFrontier(uint64_t chunk_size) : chunk_size(chunk_size) {}
+    explicit ChunkFrontier(uint64_t chunk_size, std::pmr::memory_resource* memory = std::pmr::get_default_resource())
+        : chunk_size(chunk_size), memory(memory), chunks(memory) {}
 
+    ChunkFrontier(const ChunkFrontier&) = delete;
+    ChunkFrontier& operator=(const ChunkFrontier&) = delete;
+    ChunkFrontier(ChunkFrontier&&) = delete;
+    ChunkFrontier& operator=(ChunkFrontier&&) = delete;
+
+    void Clear() { chunks.clear(); }
     bool Empty() const { return chunks.empty(); }
 
     bool Contains(int64_t vid) const {
@@ -209,7 +255,7 @@ public:
             const auto id = static_cast<uint64_t>(vid);
             const auto chunk = id / frontier.chunk_size;
             if (!last || chunk != last_chunk) {
-                last = &frontier.chunks.try_emplace(chunk, frontier.chunk_size).first->second;
+                last = &frontier.chunks.try_emplace(chunk, frontier.chunk_size, frontier.memory).first->second;
                 last_chunk = chunk;
             }
             last->Insert(id % frontier.chunk_size);
@@ -243,21 +289,35 @@ public:
         bool initialized = false;
     };
 
-    void Merge(ChunkFrontier&& other) {
-        chunks.merge(other.chunks);
-        for (auto& [chunk, vertices] : other.chunks) {
-            chunks.at(chunk).Merge(std::move(vertices));
+    template <class Check>
+    void Merge(ChunkFrontier&& other, Check check) {
+        // Only Merge may run concurrently on the destination. Source frontiers
+        // are exclusive to their worker. Moving map nodes preserves references;
+        // no reader or eraser may access the destination until the phase barrier.
+        check();
+        {
+            std::lock_guard<std::mutex> guard(merge_lock);
+            chunks.merge(other.chunks);
         }
-        other.chunks.clear();
+        while (!other.chunks.empty()) {
+            check();
+            const auto it = other.chunks.begin();
+            ChunkVertices* target;
+            {
+                std::lock_guard<std::mutex> guard(merge_lock);
+                target = &chunks.at(it->first);
+            }
+            // Overlapping destination chunks serialize, disjoint chunks merge
+            // in parallel without holding the map or hop phase lock.
+            target->Merge(std::move(it->second));
+            other.chunks.erase(it);
+        }
+        check();
     }
 
     template <class Check>
     void Exclude(const ChunkFrontier& other, Check check) {
         check();
-        if (this == &other) {
-            chunks.clear();
-            return;
-        }
         for (const auto& [chunk, vertices] : other.chunks) {
             check();
             const auto it = chunks.find(chunk);
@@ -277,7 +337,7 @@ public:
         }
 
     private:
-        std::map<uint64_t, ChunkVertices>::const_iterator next;
+        std::pmr::map<uint64_t, ChunkVertices>::const_iterator next;
     };
 
     std::pair<uint64_t, ChunkVertices> TakeFirst() {
@@ -287,7 +347,9 @@ public:
 
 private:
     uint64_t chunk_size;
-    std::map<uint64_t, ChunkVertices> chunks;
+    std::pmr::memory_resource* memory;
+    std::mutex merge_lock;
+    std::pmr::map<uint64_t, ChunkVertices> chunks;
 };
 
 }  // namespace duckdb::graphar_scan
