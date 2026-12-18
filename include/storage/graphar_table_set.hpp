@@ -6,6 +6,7 @@
 #include <duckdb/common/case_insensitive_map.hpp>
 
 #include <mutex>
+#include <unordered_map>
 
 namespace duckdb {
 
@@ -35,7 +36,8 @@ private:
     void FinishTransaction(GraphArTransaction& transaction, bool commit);
     void LoadEntries();
     template <typename InfoVector>
-    void CreateTables(GraphArCatalog& catalog, const InfoVector& infos, TableEntries& entries);
+    void CreateTables(GraphArCatalog& catalog, const InfoVector& infos, TableEntries& entries,
+                      std::unordered_map<std::string, ReadBindData*>* statistics_bindings);
 
     GraphArSchemaEntry& schema;
     std::mutex entry_lock;

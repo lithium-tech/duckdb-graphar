@@ -9,17 +9,17 @@
 #include <algorithm>
 #include <iterator>
 #include <optional>
+#include <utility>
 
 namespace duckdb {
 //-------------------------------------------------------------------
 // GetBindData
 //-------------------------------------------------------------------
 void ReadEdges::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
-                            std::shared_ptr<graphar::EdgeInfo> edge_info, ReadBindData& bind_data) {
-    if (edge_info->GetSrcChunkSize() <= 0 || edge_info->GetDstChunkSize() <= 0 || edge_info->GetChunkSize() <= 0) {
-        throw BinderException("Invalid GraphAr chunk size");
-    }
-    ReadBase::SetBindData(graph_info, edge_info, bind_data, GetFunctionName(), {SRC_GID_COLUMN, DST_GID_COLUMN});
+                            std::shared_ptr<graphar::EdgeInfo> edge_info, ReadBindData& bind_data,
+                            const GraphArCounts::EdgeTotals* totals) {
+    ReadBase::SetBindData(std::move(graph_info), std::move(edge_info), bind_data, GetFunctionName(),
+                          {SRC_GID_COLUMN, DST_GID_COLUMN}, totals);
 }
 //-------------------------------------------------------------------
 // Bind
@@ -41,12 +41,13 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
     }
     auto graph_info = maybe_graph_info.value();
 
-    auto edge_info = graph_info->GetEdgeInfo(src_type, e_type, dst_type);
+    auto edge_info = GetExactEdgeInfo(*graph_info, src_type, e_type, dst_type);
     if (!edge_info) {
         throw BinderException("Edges of this type are not found");
     }
 
-    SetBindData(graph_info, edge_info, *bind_data);
+    SetBindData(std::move(graph_info), std::move(edge_info), *bind_data);
+    bind_data->LoadStatistics();
     bind_data->SetTableName(file_path);
 
     names = StringsToIdentifiers(bind_data->flatten_prop_names);
@@ -63,8 +64,11 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
-    auto count = bd.GetCounts()->KnownOrSinglePartitionTotal();
-    if (!count) return nullptr;
+    const auto& counts = bd.GetCounts();
+    const auto count = counts->EdgeTotal(context);
+    if (!count) return make_uniq<NodeStatistics>();
+    // Only a completed physical layout establishes a cardinality bound.
+    if (!counts->KnownTotalLayout()) return make_uniq<NodeStatistics>(*count);
     return make_uniq<NodeStatistics>(*count, *count);
 }
 //-------------------------------------------------------------------
@@ -76,9 +80,9 @@ unique_ptr<GlobalTableFunctionState> ReadEdges::InitScan(ClientContext& context,
     vector<LogicalType> types;
     for (const auto& type : bind.flatten_prop_types) types.push_back(GraphArFunctions::graphArT2duckT(type));
     EmitScanEvent(context, bind);
+    auto spec = graphar_scan::BuildEdgeScanSpec(context, *edge, input, bind.GetCounts()->KnownTotalLayout());
     return make_uniq<graphar_scan::EdgeTableScanGlobal>(context, edge, bind.graph_info->GetPrefix(), types,
-                                                        bind.flatten_prop_names, bind.GetCounts(),
-                                                        graphar_scan::BuildEdgeScanSpec(*edge, input));
+                                                        bind.flatten_prop_names, bind.GetCounts(), std::move(spec));
 }
 
 unique_ptr<LocalTableFunctionState> ReadEdges::InitScanLocal(ExecutionContext& context, TableFunctionInitInput&,

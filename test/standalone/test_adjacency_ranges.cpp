@@ -2,6 +2,7 @@
 #include "readers/partition_scan_queue.hpp"
 #include "readers/vid_ranges.hpp"
 #include "reference_ranges.hpp"
+#include "tracking_memory.hpp"
 
 #include <atomic>
 #include <barrier>
@@ -24,15 +25,15 @@
 using namespace duckdb::graphar_scan;
 using Key = std::pair<int64_t, int64_t>;
 
-static std::vector<ChunkTask> SplitOrKeep(ChunkTask task, const std::vector<RowRange>& groups, size_t workers) {
+static std::vector<ChunkTask> SplitOrKeep(ChunkTask task, const RowRanges& groups, size_t workers) {
     auto parts = SplitTask(task, groups, workers);
     if (parts.empty()) parts.push_back(std::move(task));
     return parts;
 }
 
 // Reference the pre-optimization physical batching, independently of CoverWindows/TrimWindows.
-static std::vector<RowRange> ReferenceWindows(const std::vector<RowRange>& ranges, int64_t width) {
-    std::vector<RowRange> windows;
+static RowRanges ReferenceWindows(const RowRanges& ranges, int64_t width) {
+    RowRanges windows;
     size_t cursor = 0;
     auto position = ranges.front().first;
     while (cursor < ranges.size()) {
@@ -48,8 +49,8 @@ static std::vector<RowRange> ReferenceWindows(const std::vector<RowRange>& range
     return windows;
 }
 
-static std::vector<std::vector<int64_t>> CandidateBatches(const std::vector<RowRange>& ranges,
-                                                          const std::vector<RowRange>& windows, int64_t width) {
+static std::vector<std::vector<int64_t>> CandidateBatches(const RowRanges& ranges, const RowRanges& windows,
+                                                          int64_t width) {
     std::vector<std::vector<int64_t>> batches;
     if (ranges.empty()) return batches;
     size_t r = 0, w = 0;
@@ -85,12 +86,12 @@ static void CheckLogicalBalance(const std::vector<int64_t>& rows, size_t workers
     CHECK(target == total / threads + (total % threads != 0));
     size_t tasks = 0;
     for (size_t i = 0; i < rows.size(); ++i) {
-        PhysicalPartition part(i, target, rows[i]);
+        PhysicalPartition part(i, target, rows[i], std::pmr::get_default_resource());
         int64_t seen = 0, next_chunk = 0;
         while (auto task = part.NextFile()) {
             CHECK(task->vertex_chunk == static_cast<int64_t>(i));
             CHECK(task->edge_chunk == next_chunk++);
-            CHECK(task->ranges == std::vector<RowRange>({{0, std::min(target, rows[i] - seen)}}));
+            CHECK(task->ranges == RowRanges({{0, std::min(target, rows[i] - seen)}}));
             seen += task->ranges.front().second;
             ++tasks;
         }
@@ -105,7 +106,7 @@ static void CheckPartitionPlanning() {
         const int64_t vertex_count = random() % 512;
         const int64_t vertex_size = 1 + random() % 64;
         const int64_t edge_size = 1 + random() % 128;
-        std::vector<RowRange> input;
+        RowRanges input;
         std::map<int64_t, std::vector<int64_t>> wanted_vids;
         for (size_t i = 0, n = random() % 64; i < n; ++i) {
             const int64_t begin = static_cast<int64_t>(random() % 600) - 30;
@@ -133,7 +134,7 @@ static void CheckPartitionPlanning() {
             for (int64_t i = 0; i < selection.Width(reserved.chunk); ++i) {
                 offsets.push_back(offsets.back() + static_cast<int64_t>(random() % (3 * edge_size + 1)));
             }
-            PhysicalPartition partition(reserved.chunk, edge_size);
+            PhysicalPartition partition(reserved.chunk, edge_size, std::pmr::get_default_resource());
             std::vector<ChunkTask> eager;
             auto input_cursor = reserved;
             RowRange range;
@@ -179,11 +180,11 @@ static void CheckPartitionPlanning() {
     CHECK(tail.NextRange(last_cursor, tail_range) && tail_range == RowRange(0, 1));
     CHECK(!tail.NextRange(last_cursor, tail_range));
 
-    PhysicalPartition large(0, 1, limit);
+    PhysicalPartition large(0, 1, limit, std::pmr::get_default_resource());
     CHECK(large.FileCount() == static_cast<uint64_t>(limit));
     CHECK(large.NextFile()->edge_chunk == 0);
     CHECK(large.NextFile()->edge_chunk == 1);
-    PhysicalPartition end(0, 100);
+    PhysicalPartition end(0, 100, std::pmr::get_default_resource());
     bool pulled = false;
     auto pull_end = [&](RowRange& range) {
         if (pulled) return false;
@@ -191,12 +192,12 @@ static void CheckPartitionPlanning() {
         range = {limit - 2, limit};
         return true;
     };
-    CHECK(end.NextFile(pull_end)->ranges == std::vector<RowRange>({{limit % 100 - 2, limit % 100}}));
+    CHECK(end.NextFile(pull_end)->ranges == RowRanges({{limit % 100 - 2, limit % 100}}));
     CHECK(end.FileCount() == 1);
     CHECK(end.Empty());
 
     // A million fragmented VID ranges in one partition: read only the first file plus one lookahead.
-    PhysicalPartition fragmented(0, 100);
+    PhysicalPartition fragmented(0, 100, std::pmr::get_default_resource());
     int64_t mapped = 0;
     auto pull_fragment = [&](RowRange& range) {
         if (mapped == 1000000) return false;
@@ -209,7 +210,7 @@ static void CheckPartitionPlanning() {
     const auto f2 = fragmented.NextFile(pull_fragment);
     CHECK(f2->edge_chunk == 1 && f2->ranges.size() == 50 && mapped == 101);
     // One long CSR range never pulls the following VID until the long run has been consumed.
-    PhysicalPartition supernode(0, 100);
+    PhysicalPartition supernode(0, 100, std::pmr::get_default_resource());
     size_t pulls = 0;
     auto pull_supernode = [&](RowRange& range) {
         ++pulls;
@@ -223,55 +224,21 @@ static void CheckPartitionPlanning() {
     std::cout << "10000 randomized selective partition mappings and large-domain boundaries passed\n";
 }
 
-static void CheckMembershipRefinement() {
-    std::mt19937_64 random(0x524546494e454dULL);
-    VidRangeRefinement cursor;
-    for (int trial = 0; trial < 10000; ++trial) {
-        const int64_t start = random() % 100;
-        const int64_t count = random() % 500;
-        const int64_t batch_size = 1 + random() % 64;
-        const auto mode = random() % 4;
-        std::vector<bool> membership(count);
-        std::vector<RowRange> expected;
-        for (int64_t i = 0; i < count; ++i) {
-            membership[i] = mode == 0 || (mode == 1 && i % 2 == 0) || (mode == 2 && random() % 3 != 0);
-            if (!membership[i]) continue;
-            const auto vid = start + i;
-            if (!expected.empty() && expected.back().second == vid)
-                expected.back().second = vid + 1;
-            else
-                expected.emplace_back(vid, vid + 1);
-        }
-        cursor.Reset({start, start + count});
-        auto previous = start;
-        auto select = [&](int64_t lo, int64_t hi, auto emit) {
-            CHECK(lo == previous && hi - lo <= batch_size && hi <= start + count);
-            previous = hi;
-            // Deliberately emit one VID at a time; the production cursor must merge across batches.
-            for (auto vid = lo; vid < hi; ++vid)
-                if (membership[vid - start]) emit(RowRange{vid, vid + 1});
-        };
-        std::vector<RowRange> actual;
-        RowRange range;
-        while (cursor.Next(batch_size, range, select)) actual.push_back(range);
-        CHECK(actual == expected && previous == start + count && cursor.Empty());
-    }
-    std::cout << "10000 randomized resumable membership refinement layouts passed\n";
-}
-
 static void CheckSelectiveQueue() {
     // Later mappings may complete first; publication must still follow physical order.
     VidPartitions selection(VidRanges({{1, 5}, {8, 11}, {13, 17}, {21, 22}, {35, 40}}), 40, 4);
     struct SelectedPartition {
-        explicit SelectedPartition(VidPartitions::Selection selected) : files(selected.chunk, 5), selected(selected) {}
+        explicit SelectedPartition(VidPartitions::Selection selected)
+            : files(selected.chunk, 5, std::pmr::get_default_resource()), selected(selected) {}
         PhysicalPartition& Files() { return files; }
         PhysicalPartition files;
         VidPartitions::Selection selected;
     };
-    PartitionScanQueue<ChunkTask, SelectedPartition> queue(selection.Count(), 5, 4, false);
+    PartitionScanQueue<ChunkTask, SelectedPartition> queue(selection.Count(), 5, 4, false,
+                                                           std::pmr::get_default_resource());
     std::map<uint64_t, ChunkTask> actual;
     std::vector<ChunkTask> expected;
-    const std::vector<RowRange> input{{1, 5}, {8, 11}, {13, 17}, {21, 22}, {35, 40}};
+    const RowRanges input{{1, 5}, {8, 11}, {13, 17}, {21, 22}, {35, 40}};
     for (int64_t vid = 0; vid < 40; ++vid) {
         if (std::any_of(input.begin(), input.end(), [&](RowRange r) { return r.first <= vid && vid < r.second; })) {
             // Some selected partitions have no edges.
@@ -315,7 +282,7 @@ static void CheckSelectiveQueue() {
     }
 
     // A LIMIT-like consumer must not map later partitions or expand a huge adjacency in advance.
-    PartitionScanQueue<ChunkTask> lazy(1000000000, 1, 1, false);
+    PartitionScanQueue<ChunkTask> lazy(1000000000, 1, 1, false, std::pmr::get_default_resource());
     size_t mapped = 0;
     ChunkTask task;
     uint64_t id;
@@ -336,7 +303,7 @@ static void CheckSelectiveQueue() {
     CHECK(mapped == 1 && id == 1 && task.edge_chunk == 1);
 
     // Mapping failures must be published to a worker waiting on an earlier partition.
-    PartitionScanQueue<ChunkTask> failing(2, 100, 2, false);
+    PartitionScanQueue<ChunkTask> failing(2, 100, 2, false, std::pmr::get_default_resource());
     std::promise<void> entered, successor, release;
     auto first_entered = entered.get_future();
     auto second_entered = successor.get_future();
@@ -371,13 +338,13 @@ static void CheckSelectiveQueue() {
     CHECK(fail());
     // Fail while resuming a previously published partition, not just during its first load.
     struct Resuming {
-        explicit Resuming(int64_t chunk) : files(chunk, 100), chunk(chunk) {}
+        explicit Resuming(int64_t chunk) : files(chunk, 100, std::pmr::get_default_resource()), chunk(chunk) {}
         PhysicalPartition& Files() { return files; }
         PhysicalPartition files;
         int64_t chunk;
         size_t pulls = 0;
     };
-    PartitionScanQueue<ChunkTask, Resuming> resume(2, 100, 2, false);
+    PartitionScanQueue<ChunkTask, Resuming> resume(2, 100, 2, false, std::pmr::get_default_resource());
     std::promise<void> resuming, later_ready, unblock;
     auto resumed = resuming.get_future();
     auto later_prepared = later_ready.get_future();
@@ -422,7 +389,7 @@ static void CheckSelectiveQueue() {
     CHECK(resume_fail());
 
     // A long mapped adjacency is handed out without re-entering the mapping callback for every file.
-    PartitionScanQueue<ChunkTask, Resuming> known(1, 100, 4, false);
+    PartitionScanQueue<ChunkTask, Resuming> known(1, 100, 4, false, std::pmr::get_default_resource());
     size_t advances = 0;
     auto advance_known = [&](Resuming& part) {
         ++advances;
@@ -438,111 +405,143 @@ static void CheckSelectiveQueue() {
     }
     CHECK(advances == 1);
 
-    PartitionScanQueue<ChunkTask> pruned(1, 100, 4, true);
+    PartitionScanQueue<ChunkTask> pruned(1, 100, 4, true, std::pmr::get_default_resource());
     auto split_pruned = [](ChunkTask physical, uint64_t workers) {
         if (physical.edge_chunk == 0) return std::vector<ChunkTask>{};
         return SplitOrKeep(std::move(physical), {{0, 50}, {50, 100}}, workers);
     };
     CHECK(pruned.Next([](int64_t) { return int64_t{200}; }, split_pruned, task, id, [] {}));
-    CHECK(id == 0 && task.edge_chunk == 1 && task.ranges == std::vector<RowRange>({{0, 50}}));
+    CHECK(id == 0 && task.edge_chunk == 1 && task.ranges == RowRanges({{0, 50}}));
     CHECK(pruned.Next([](int64_t) { return int64_t{200}; }, split_pruned, task, id, [] {}));
-    CHECK(id == 1 && task.edge_chunk == 1 && task.ranges == std::vector<RowRange>({{50, 100}}));
+    CHECK(id == 1 && task.edge_chunk == 1 && task.ranges == RowRanges({{50, 100}}));
     CHECK(!pruned.Next([](int64_t) { return int64_t{200}; }, split_pruned, task, id, [] {}));
     std::cout << "selective queue order, early stop, pruning and concurrent initial/resume failures passed\n";
 }
 
-// InlineAdvance publishes a returned partition by moving it into the pending entry.
-// A prvalue returned by Read is constructed directly, so the move counts publication.
-struct CancellationPartition {
-    CancellationPartition(int64_t chunk, size_t& publications) : files(chunk, 100, 10), publications(publications) {}
-    CancellationPartition(CancellationPartition&& other) noexcept
-        : files(std::move(other.files)), publications(other.publications) {
-        ++publications;
-    }
-    PhysicalPartition& Files() { return files; }
-    PhysicalPartition files;
-    size_t& publications;
-};
-
+template <bool InlineAdvance>
 static void CheckQueueCancellation() {
-    const auto reserve = [](int64_t chunk) { return chunk; };
-    const auto advance = [](CancellationPartition& part) { return part.Files().NextFile(); };
-    const auto prepare = [](ChunkTask task, uint64_t) { return std::vector<ChunkTask>{std::move(task)}; };
-    for (bool waiting_worker : {false, true}) {
-        size_t publications = 0;
-        PartitionScanQueue<ChunkTask, CancellationPartition> queue(1, 100, 2, false);
-        std::atomic<bool> cancelled{false};
-        std::promise<void> loading, waiting, release;
-        auto producer_started = loading.get_future();
-        auto waiter_started = waiting.get_future();
-        auto released = release.get_future();
-        const auto check = [&] {
-            if (cancelled.load()) throw std::runtime_error("cancelled");
-        };
-        auto next = [&](auto read, auto interrupt_check) {
-            ChunkTask task;
-            uint64_t id;
-            try {
-                queue.Next<true>(reserve, read, advance, prepare, task, id, interrupt_check);
-            } catch (const std::runtime_error& e) {
-                return std::string(e.what()) == "cancelled";
-            }
-            return false;
-        };
-        auto producer = std::async(std::launch::async, [&] {
-            return next(
-                [&](int64_t chunk) {
-                    loading.set_value();
-                    released.wait();
-                    return CancellationPartition(chunk, publications);
-                },
-                check);
-        });
-        const bool loading_started = producer_started.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-        bool waiting_started = false, cancelled_before_release = false;
-        std::future<bool> waiter;
-        auto unexpected_read = [&](int64_t) -> CancellationPartition {
-            throw std::runtime_error("unexpected mapping");
-        };
-        if (waiting_worker && loading_started) {
-            waiter = std::async(std::launch::async, [&] {
-                bool announced = false;
-                return next(unexpected_read, [&] {
-                    check();
-                    // The initial check has succeeded under the queue lock. The only possible next step is waiting.
-                    if (!announced) {
-                        announced = true;
-                        waiting.set_value();
-                    }
-                });
-            });
-            waiting_started = waiter_started.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-            cancelled.store(true);
-            cancelled_before_release = waiter.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
-            // With a recorded failure, the producer must reject publication even if its own check now succeeds.
-            if (cancelled_before_release) cancelled.store(false);
+    TrackingMemory memory;
+    PartitionScanQueue<ChunkTask> queue(1, 100, 2, true, &memory);
+    std::atomic<bool> cancelled{false};
+    std::promise<void> entered, waiting, release;
+    auto entered_future = entered.get_future();
+    auto waiting_future = waiting.get_future();
+    auto released = release.get_future();
+    auto pause = [&] {
+        entered.set_value();
+        released.wait();
+    };
+    const auto read = [&](int64_t chunk) {
+        if constexpr (InlineAdvance) {
+            pause();
+            return PhysicalPartition(chunk, 100, 10, &memory);
         } else {
-            cancelled.store(true);
+            return PhysicalPartition(chunk, 100, &memory);
         }
-        // Always release the producer before asserting, including when a regression prevents waking the waiter.
+    };
+    const auto advance = [&](PhysicalPartition& part) {
+        bool mapped = false;
+        auto task = part.NextFile([&](RowRange& range) {
+            if (mapped) return false;
+            mapped = true;
+            range = {3, 7};
+            return true;
+        });
+        CHECK(task && task->ranges == RowRanges({{3, 7}}));
+        CHECK(memory.live > 0);
+        pause();
+        return task;
+    };
+    const auto prepare = [](ChunkTask, uint64_t) -> std::vector<ChunkTask> {
+        throw std::runtime_error("unexpected preparation after cancellation");
+    };
+    auto next = [&](bool waiter) {
+        ChunkTask task;
+        uint64_t id;
+        try {
+            queue.template Next<InlineAdvance>([](int64_t chunk) { return chunk; }, read, advance, prepare, task, id,
+                                               [&] {
+                                                   if (std::exchange(waiter, false)) waiting.set_value();
+                                                   if (cancelled) throw std::runtime_error("cancelled");
+                                               });
+        } catch (const std::runtime_error& e) {
+            return std::string(e.what()) == "cancelled";
+        }
+        return false;
+    };
+    auto producer = std::async(std::launch::async, next, false);
+    auto started = entered_future.wait_for(std::chrono::seconds(5));
+    std::future<bool> consumer;
+    try {
+        consumer = std::async(std::launch::async, next, true);
+    } catch (...) {
         release.set_value();
-        const bool producer_cancelled = producer.get();
-        const bool waiter_cancelled = waiter.valid() && waiter.get();
-        CHECK(loading_started);
-        if (waiting_worker) CHECK(waiting_started && cancelled_before_release && waiter_cancelled);
-        CHECK(producer_cancelled);
-        CHECK(publications == 0);
-        // Cancellation is terminal for this queue, even when the external flag is cleared.
-        cancelled.store(false);
-        CHECK(next(unexpected_read, check));
+        throw;
     }
-    std::cout << "queue cancellation during wait and I/O, no publication and terminal failure passed\n";
+    auto blocked = waiting_future.wait_for(std::chrono::seconds(5));
+    // The producer cannot publish until release; the consumer must not return a task.
+    const auto pending = consumer.wait_for(interruption_poll_interval);
+    cancelled = true;
+    auto stopped = consumer.wait_for(std::chrono::seconds(5));
+    release.set_value();
+    CHECK(consumer.get());
+    CHECK(producer.get());
+    CHECK(started == std::future_status::ready && blocked == std::future_status::ready);
+    CHECK(pending == std::future_status::timeout && stopped == std::future_status::ready);
+    cancelled = false;
+    CHECK(next(false));
+    CHECK(memory.live == 0);
+    std::cout << "Queue cancellation during read/mapping, waiting consumer and terminal failure passed\n";
+}
+
+static void CheckPlanningMemory() {
+    TrackingMemory memory;
+    {
+        RowRanges input({{10, 13}, {-1, 2}, {1, 5}, {8, 8}, {12, 14}}, &memory);
+        VidRanges domain(std::move(input));
+        CHECK(domain.Ranges().get_allocator().resource() == &memory);
+        CHECK(domain.Ranges() == RowRanges({{0, 5}, {10, 14}}));
+        auto full = VidRanges::Full(&memory);
+        full.Intersect(std::move(domain));
+        CHECK(full.Ranges().get_allocator().resource() == &memory);
+        CHECK(full.Ranges() == RowRanges({{0, 5}, {10, 14}}));
+        full.Intersect(VidRanges({{2, 11}}));
+        CHECK(full.Ranges() == RowRanges({{2, 5}, {10, 11}}));
+        CHECK(full.Ranges().get_allocator().resource() == &memory);
+        auto indices = IntersectingRowGroups(full.Ranges(), {{0, 8}, {8, 16}});
+        CHECK(indices.get_allocator().resource() == &memory);
+        CHECK(indices == std::pmr::vector<size_t>({0, 1}));
+    }
+    CHECK(memory.live == 0);
+    {
+        PartitionScanQueue<ChunkTask> queue(1, 256, 4, true, &memory);
+        ChunkTask task{0, 0, RowRanges(&memory)};
+        uint64_t task_id = 0;
+        auto prepare = [&](ChunkTask physical, uint64_t workers) {
+            CHECK(physical.ranges.get_allocator().resource() == &memory);
+            auto windows = CoverWindows(physical.ranges, 4);
+            CHECK(windows.get_allocator().resource() == &memory);
+            auto pruned = IntersectRanges(windows, {{0, 256}});
+            CHECK(pruned.get_allocator().resource() == &memory);
+            return SplitTask(physical, {{0, 64}, {64, 128}, {128, 192}, {192, 256}}, workers);
+        };
+        int64_t rows = 0;
+        while (queue.Next([](int64_t) { return 256; }, prepare, task, task_id, [] {})) {
+            CHECK(task.ranges.get_allocator().resource() == &memory);
+            CHECK(memory.live > 0);
+            for (const auto& range : task.ranges) rows += range.second - range.first;
+        }
+        CHECK(rows == 256);
+    }
+    CHECK(memory.live == 0);
+    std::cout << "Planning resource propagation and release passed\n";
 }
 
 int main() {
-    CheckQueueCancellation();
+    CheckPlanningMemory();
+    CheckQueueCancellation<true>();
+    CheckQueueCancellation<false>();
     CheckPartitionPlanning();
-    CheckMembershipRefinement();
     CheckSelectiveQueue();
     // Logical tasks have no file boundaries. A heavy partition must split even if all workers have tasks.
     CheckLogicalBalance({6000000, 40000, 40000, 40000}, 4);
@@ -609,7 +608,7 @@ int main() {
             }
             CHECK(cursor == task.ranges.size());
             // Physical groups may have different boundaries from vector windows.
-            std::vector<RowRange> groups;
+            RowRanges groups;
             for (int64_t pos = 0; pos < chunk_size;) {
                 auto end = std::min<int64_t>(chunk_size, pos + 1 + random() % 13);
                 groups.emplace_back(pos, end);
@@ -642,7 +641,7 @@ int main() {
                     CHECK(split_groups.insert(group).second);
             }
             CHECK(split_rows == expected.at(key));
-            std::vector<RowRange> other_groups;
+            RowRanges other_groups;
             for (int64_t start = 0; start < chunk_size;) {
                 auto end = std::min<int64_t>(chunk_size, start + 1 + random() % 11);
                 other_groups.emplace_back(start, end);
@@ -667,7 +666,7 @@ int main() {
             }
             CHECK(split_rows == expected.at(key));
             // Remove whole physical groups; the remaining windows must not cross a rejected group.
-            std::vector<RowRange> kept;
+            RowRanges kept;
             std::set<int64_t> allowed;
             for (auto group : groups) {
                 if (random() % 2 == 0) continue;
@@ -700,12 +699,12 @@ int main() {
     AppendReferenceRange(tasks, 0, 100, 230, 230);
     AppendReferenceRange(tasks, 0, 100, 230, 300);
     CHECK(tasks.size() == 3);
-    CHECK(tasks[0].ranges == std::vector<RowRange>({{80, 100}}));
-    CHECK(tasks[1].ranges == std::vector<RowRange>({{0, 100}}));
-    CHECK(tasks[2].ranges == std::vector<RowRange>({{0, 100}}));
+    CHECK(tasks[0].ranges == RowRanges({{80, 100}}));
+    CHECK(tasks[1].ranges == RowRanges({{0, 100}}));
+    CHECK(tasks[2].ranges == RowRanges({{0, 100}}));
 
     const std::vector<int64_t> counts{0, 230, 0, 100, 1};
-    PartitionScanQueue<ChunkTask> full(counts.size(), 100, 1, false);
+    PartitionScanQueue<ChunkTask> full(counts.size(), 100, 1, false, std::pmr::get_default_resource());
     auto unsplit = [](ChunkTask task, uint64_t) { return std::vector<ChunkTask>{std::move(task)}; };
     uint64_t task_id;
     std::vector<ChunkTask> expected_full;
@@ -728,7 +727,7 @@ int main() {
     CHECK(index == expected_full.size() && reads == counts.size());
 
     // Both partition loads must enter concurrently; neither can hold the dispatcher lock.
-    PartitionScanQueue<ChunkTask> concurrent(2, 100, 4, true);
+    PartitionScanQueue<ChunkTask> concurrent(2, 100, 4, true, std::pmr::get_default_resource());
     std::barrier loaded(2);
     std::atomic<int> calls{0};
     std::mutex result_lock;
@@ -768,7 +767,7 @@ int main() {
 
     // Force a later count or file preparation to finish while its predecessor is still loading.
     for (bool split : {false, true}) {
-        PartitionScanQueue<ChunkTask> ordered(split ? 1 : 2, 100, 4, split);
+        PartitionScanQueue<ChunkTask> ordered(split ? 1 : 2, 100, 4, split, std::pmr::get_default_resource());
         std::promise<void> entered, successor, release;
         auto first_entered = entered.get_future();
         auto second_entered = successor.get_future();
@@ -820,8 +819,8 @@ int main() {
             const auto& part = ordered_tasks[i].second;
             if (split) {
                 CHECK(part.vertex_chunk == 0 && part.edge_chunk == static_cast<int64_t>(i / 2));
-                CHECK(part.ranges == std::vector<RowRange>(
-                                         {{static_cast<int64_t>(i % 2 * 50), static_cast<int64_t>((i % 2 + 1) * 50)}}));
+                CHECK(part.ranges ==
+                      RowRanges({{static_cast<int64_t>(i % 2 * 50), static_cast<int64_t>((i % 2 + 1) * 50)}}));
             } else {
                 CHECK(part.vertex_chunk == static_cast<int64_t>(i) && part.edge_chunk == 0);
             }
@@ -830,21 +829,21 @@ int main() {
 
     VidRanges domain({{-5, 2}, {1, 4}, {8, 11}, {10, 15}, {20, VidRanges::limit}});
     domain.Intersect(VidRanges({{1, 10}, {12, 21}}));
-    CHECK(domain.Ranges() == std::vector<RowRange>({{1, 4}, {8, 10}, {12, 15}, {20, 21}}));
-    std::map<int64_t, std::vector<RowRange>> partitions;
-    VidPartitions selected(domain, 14, 4);
+    CHECK(domain.Ranges() == RowRanges({{1, 4}, {8, 10}, {12, 15}, {20, 21}}));
+    std::map<int64_t, RowRanges> partitions;
+    VidPartitions selected(std::move(domain), 14, 4);
     CHECK(selected.Count() == 3);
     for (int64_t i = 0; i < selected.Count(); ++i) {
         const auto reservation = selected.Reserve();
-        CHECK(partitions.emplace(reservation.chunk, std::vector<RowRange>{}).second);
+        CHECK(partitions.emplace(reservation.chunk, RowRanges{}).second);
         auto cursor = reservation;
         RowRange range;
         while (selected.NextRange(cursor, range)) partitions.at(reservation.chunk).push_back(range);
     }
     CHECK(partitions.size() == 3);
-    CHECK(partitions[0] == std::vector<RowRange>({{1, 4}}));
-    CHECK(partitions[2] == std::vector<RowRange>({{0, 2}}));
-    CHECK(partitions[3] == std::vector<RowRange>({{0, 2}}));
+    CHECK(partitions[0] == RowRanges({{1, 4}}));
+    CHECK(partitions[2] == RowRanges({{0, 2}}));
+    CHECK(partitions[3] == RowRanges({{0, 2}}));
     // Reject corrupt endpoints before calculating a signed range length.
     bool invalid_range_rejected = false;
     try {
@@ -859,29 +858,40 @@ int main() {
     CHECK(!HasMultipleIntersectingRowGroups({{1, 2}}, {}));
     CHECK(!HasMultipleIntersectingRowGroups({{1, 2}, {7, 9}}, {{0, 10}, {10, 20}}));
     CHECK(HasMultipleIntersectingRowGroups({{1, 2}, {19, 20}}, {{0, 10}, {10, 20}}));
-    const std::vector<RowRange> padded_ranges{{0, 1}, {4096, 4097}};
-    const std::vector<RowRange> padded_groups{{0, 1024}, {1024, 2048}, {2048, 3072}, {3072, 4096}, {4096, 5120}};
+    const RowRanges padded_ranges{{0, 1}, {4096, 4097}};
+    const RowRanges padded_groups{{0, 1024}, {1024, 2048}, {2048, 3072}, {3072, 4096}, {4096, 5120}};
     CHECK(IntersectingRowGroups(ReferenceWindows(padded_ranges, 2048), padded_groups).size() == 3);
-    CHECK(IntersectingRowGroups(CoverWindows(padded_ranges, 2048), padded_groups) == std::vector<size_t>({0, 4}));
+    CHECK(IntersectingRowGroups(CoverWindows(padded_ranges, 2048), padded_groups) == std::pmr::vector<size_t>({0, 4}));
     CHECK(IntersectingRowGroups({{0, 100}, {150, 200}}, {{0, 50}, {50, 100}, {100, 150}, {150, 200}}, 75) ==
-          std::vector<size_t>({1, 3}));
+          std::pmr::vector<size_t>({1, 3}));
     // Compare the physical row-group search against an independent intersection oracle.
     // Empty row groups have no physical rows, but their indices must still be preserved.
-    const std::vector<RowRange> empty_groups{{0, 0}, {0, 5}, {5, 5}, {5, 10}, {10, 10}};
-    CHECK(IntersectingRowGroups({{0, 10}}, empty_groups, 5) == std::vector<size_t>({3}));
+    const RowRanges empty_groups{{0, 0}, {0, 5}, {5, 5}, {5, 10}, {10, 10}};
+    CHECK(IntersectingRowGroups({{0, 10}}, empty_groups, 5) == std::pmr::vector<size_t>({3}));
     CHECK(IntersectingRowGroups({{0, 10}}, empty_groups, 10).empty());
     CHECK(IntersectingRowGroups({}, empty_groups).empty());
     CHECK(IntersectingRowGroups({{0, 10}}, {}).empty());
-    std::vector<RowRange> many_groups;
+    RowRanges many_groups;
     for (int64_t i = 0; i < 65536; ++i) many_groups.emplace_back(i * 16, (i + 1) * 16);
-    CHECK(IntersectingRowGroups({{65534 * 16, 65536 * 16}}, many_groups, 65535 * 16) == std::vector<size_t>({65535}));
+    CHECK(IntersectingRowGroups({{65534 * 16, 65536 * 16}}, many_groups, 65535 * 16) ==
+          std::pmr::vector<size_t>({65535}));
     CHECK(IntersectingRowGroups({{65536 * 16, 65536 * 16 + 1}}, many_groups).empty());
     CHECK(!HasMultipleIntersectingRowGroups({{65535 * 16, 65536 * 16}}, many_groups));
     CHECK(HasMultipleIntersectingRowGroups({{65534 * 16, 65536 * 16}}, many_groups));
+    const RowRanges sparse_windows{{0, 1}, {32768 * 16, 32768 * 16 + 1}, {65535 * 16, 65536 * 16}};
+    CHECK(IntersectingRowGroups(sparse_windows, many_groups) == std::pmr::vector<size_t>({0, 32768, 65535}));
+    CHECK(IntersectingRowGroups(sparse_windows, many_groups, 1) == std::pmr::vector<size_t>({32768, 65535}));
+    size_t visited = 0;
+    VisitIntersectingRowGroups(sparse_windows, many_groups, 0, [&](size_t index) {
+        CHECK(index == 0);
+        ++visited;
+        return false;
+    });
+    CHECK(visited == 1);
     // Use a separate seed so the existing batching regression sequence is unchanged.
     std::mt19937_64 search_random(0x524f5747524f5550ULL);
     for (int trial = 0; trial < 10000; ++trial) {
-        std::vector<RowRange> groups, ranges;
+        RowRanges groups, ranges;
         int64_t end = 0;
         for (size_t i = 0, n = search_random() % 128; i < n; ++i) {
             const auto next = end + static_cast<int64_t>(search_random() % 32);
@@ -896,7 +906,7 @@ int main() {
             pos = next + 1;
         }
         const auto start = static_cast<int64_t>(search_random() % (end + 1));
-        std::vector<size_t> expected, unclipped;
+        std::pmr::vector<size_t> expected, unclipped;
         for (size_t i = 0; i < groups.size(); ++i) {
             const auto& group = groups[i];
             for (const auto& range : ranges) {
@@ -921,7 +931,7 @@ int main() {
     for (int trial = 0; trial < 10000; ++trial) {
         const int64_t length = 1 + random() % 512;
         const int64_t width = 1 + random() % 100;
-        std::vector<RowRange> ranges, groups, kept;
+        RowRanges ranges, groups, kept;
         for (int64_t p = 0; p < length;) {
             p += random() % 12;
             if (p >= length) break;
@@ -963,7 +973,7 @@ int main() {
         TrimWindows(new_pruned, candidates);
         check(candidates, orig_pruned, new_pruned);
         for (const auto& part : SplitOrKeep({0, 0, candidates}, groups, 1 + random() % 8)) {
-            const std::vector<RowRange> extent{{part.ranges.front().first, part.ranges.back().second}};
+            const RowRanges extent{{part.ranges.front().first, part.ranges.back().second}};
             const auto orig_split = IntersectRanges(orig_pruned, extent);
             auto new_split = IntersectRanges(new_pruned, extent);
             TrimWindows(new_split, part.ranges);

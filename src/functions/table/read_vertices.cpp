@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <iterator>
 #include <optional>
+#include <utility>
 
 namespace duckdb {
 //-------------------------------------------------------------------
@@ -16,8 +17,8 @@ namespace duckdb {
 //-------------------------------------------------------------------
 void ReadVertices::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
                                std::shared_ptr<graphar::VertexInfo> vertex_info, ReadBindData& bind_data) {
-    if (vertex_info->GetChunkSize() <= 0) throw BinderException("Invalid GraphAr chunk size");
-    ReadBase::SetBindData(graph_info, vertex_info, bind_data, GetFunctionName(), {GID_COLUMN_INTERNAL});
+    ReadBase::SetBindData(std::move(graph_info), std::move(vertex_info), bind_data, GetFunctionName(),
+                          {GID_COLUMN_INTERNAL});
 }
 //-------------------------------------------------------------------
 // Bind
@@ -43,7 +44,8 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
         throw BinderException("No vertices of this type");
     }
 
-    SetBindData(graph_info, vertex_info, *bind_data);
+    SetBindData(std::move(graph_info), std::move(vertex_info), *bind_data);
+    bind_data->LoadStatistics();
     bind_data->SetTableName(file_path);
 
     names = StringsToIdentifiers(bind_data->flatten_prop_names);
@@ -60,7 +62,7 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadVertices::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
-    auto count = bd.GetCounts()->VertexCount();
+    auto count = bd.GetCounts()->VertexCount(context);
     return make_uniq<NodeStatistics>(count, count);
 }
 unique_ptr<GlobalTableFunctionState> ReadVertices::InitScan(ClientContext& context, TableFunctionInitInput& input) {
@@ -71,7 +73,7 @@ unique_ptr<GlobalTableFunctionState> ReadVertices::InitScan(ClientContext& conte
     EmitScanEvent(context, bind);
     return make_uniq<graphar_scan::VertexTableScanGlobal>(context, vertex, bind.graph_info->GetPrefix(), types,
                                                           bind.flatten_prop_names, bind.GetCounts(),
-                                                          graphar_scan::BuildScanSpec(input, 1));
+                                                          graphar_scan::BuildScanSpec(context, input, 1));
 }
 
 unique_ptr<LocalTableFunctionState> ReadVertices::InitScanLocal(ExecutionContext& context, TableFunctionInitInput&,

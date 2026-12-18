@@ -64,14 +64,14 @@ directory to query its vertex/edge tables:
 ```
 
 The `data/` directory is not tracked in full; the source datasets must be
-converted to GraphAr format before use. This is done by the same scripts the CI
-pipeline runs:
+converted to GraphAr format before use. Run the same scripts as CI after
+`make release`; data generation uses `build/release/duckdb`:
 
 ```bash
 # Install the GraphAr CLI (builds against the locally built arrow/graphar)
 ./scripts/install-cli.sh
 
-# Generate the GraphAr graphs into data/<graph>/graphar/ (e.g. Git.graph.yaml)
+# Generate the GraphAr graphs into data/<graph>/graphar/
 ./scripts/generate-graphar-data.sh
 ```
 
@@ -119,10 +119,25 @@ SET graphar_internal_reader_type = 'auto'; -- default
 
 `auto` uses DuckDB for Parquet and GraphAr/Arrow for other data formats;
 `arrow` selects GraphAr/Arrow; `duckdb` requires Parquet, except for the
-explicit CSV topology path in `two_hop`. The shared scanner used by vertex, edge and hop functions selects the backend
-per projected physical group. Parquet is read through DuckDB's registered single-file
-reader in the executing query context, with physical row and row-group filters.
-Metadata and CSR offsets still use GraphAr.
+explicit CSV topology path in `two_hop`. The shared scanner used by vertex,
+edge and hop functions selects the backend per projected physical group.
+Parquet data and CSR offsets use DuckDB's native single-file reader in the
+executing query context. In `auto`, binary counts use DuckDB's filesystem for
+relations with Parquet property groups or Parquet adjacency lists, and
+GraphAr/Arrow otherwise.
+Explicit modes select their corresponding count filesystem. Graph metadata and
+non-Parquet offset files use GraphAr/Arrow.
+
+See [edge cardinality and optional totals](docs/functions.md#optional-edge-cardinality-metadata)
+for planning costs and metadata that avoids cold partition count reads.
+
+See [scan execution and memory](docs/functions.md#read_edges) for memory accounting
+and scan constraints.
+
+**Security:** GraphAr SDK metadata and compatibility reads may bypass DuckDB's
+filesystem restrictions. Do not rely on DuckDB's external-access settings or
+filesystem allowlists to isolate untrusted SQL using this extension.
+
 For remote graphs, configure both clients as
 required by the [S3 guide](docs/s3.md).
 
@@ -168,7 +183,7 @@ When building with CMake directly, both suites are gated by two options:
 `-DBUILD_EXTENSION_UNIT_TESTS` (for the extension's C++ unit-test binary).
 Both default to enabled via the Makefile.
 
-The dependency-free CSR range and frontier tests under `test/standalone/`
+The standalone CSR range and frontier tests under `test/standalone/`
 are also built when extension unit tests are enabled. Run the existing
 executables directly from an already built release tree (as CI does):
 

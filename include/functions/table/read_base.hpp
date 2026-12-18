@@ -15,7 +15,10 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <type_traits>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace duckdb {
 
@@ -31,8 +34,8 @@ class ReadHopFiltered;
 
 struct ColumnStats {
     bool has_min_max = false;
-    Value min_val;
-    Value max_val;
+    Value min_val{};
+    Value max_val{};
     bool is_nullable = true;
 
     unique_ptr<BaseStatistics> ToStatistics(const LogicalType& type) const {
@@ -59,24 +62,23 @@ public:
     const vector<std::string>& GetFlattenPropNames() const { return flatten_prop_names; }
     const vector<std::string>& GetFlattenPropTypes() const { return flatten_prop_types; }
     const std::shared_ptr<graphar::GraphInfo>& GetGraphInfo() const { return graph_info; }
-    const std::unordered_map<std::string, ColumnStats>& GetStatsMap() const { return stats_map; }
 
     const std::shared_ptr<GraphArCounts>& GetCounts() const { return counts; }
     const TypeInfoPtr& GetTypeInfo() const { return type_info; }
 
     unique_ptr<BaseStatistics> GetStatistics(column_t column_index) const {
-        if (column_index >= flatten_prop_types.size()) return nullptr;
-        auto type = GraphArFunctions::graphArT2duckT(flatten_prop_types[column_index]);
-        auto it = stats_map.find(flatten_prop_names[column_index]);
-        return it == stats_map.end() ? BaseStatistics::CreateUnknown(type).ToUnique() : it->second.ToStatistics(type);
+        if (column_index >= column_stats.size()) return nullptr;
+        const auto type = GraphArFunctions::graphArT2duckT(flatten_prop_types[column_index]);
+        return column_stats[column_index].ToStatistics(type);
     }
+
+    void LoadStatistics();
+    static void LoadStatistics(const std::string& yaml, const std::unordered_map<std::string, ReadBindData*>& bindings);
 
     virtual std::string GetTableName() const { return table_name_; }
     void SetTableName(std::string table_name) { this->table_name_ = std::move(table_name); }
 
 private:
-    void LoadStatistics();
-
     vector<std::string> flatten_prop_names;
     vector<std::string> flatten_prop_types;
     std::shared_ptr<graphar::GraphInfo> graph_info;
@@ -86,7 +88,7 @@ private:
 
     TypeInfoPtr type_info;
     std::shared_ptr<GraphArCounts> counts;
-    std::unordered_map<std::string, ColumnStats> stats_map;
+    std::vector<ColumnStats> column_stats;
 
     template <typename ReadFinal>
     friend class ReadBase;
@@ -102,7 +104,8 @@ template <typename ReadFinal>
 class ReadBase {
 public:
     static void SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info, TypeInfoPtr type_info,
-                            ReadBindData& bind_data, string function_name, vector<string> id_columns) {
+                            ReadBindData& bind_data, string function_name, vector<string> id_columns,
+                            const GraphArCounts::EdgeTotals* totals = nullptr) {
         const auto& prefix = graph_info->GetPrefix();
         if (!prefix.starts_with("s3://") && std::filesystem::path(prefix).is_relative()) {
             throw IOException(
@@ -110,22 +113,30 @@ public:
                 "field.");
         }
         const auto& groups = GetPropertyGroups(type_info);
-        vector<std::string> names = id_columns;
+        auto names = std::move(id_columns);
         bind_data.flatten_prop_types.assign(names.size(), "int64");
+        constexpr bool has_statistics = std::is_same_v<ReadFinal, ReadVertices> || std::is_same_v<ReadFinal, ReadEdges>;
+        if constexpr (has_statistics) {
+            bind_data.column_stats.clear();
+            bind_data.column_stats.resize(names.size());
+            for (auto& stats : bind_data.column_stats) stats.is_nullable = false;
+        }
         for (const auto& group : groups) {
             for (const auto& property : group->GetProperties()) {
                 names.push_back(property.name);
                 auto type = property.type->ToTypeName();
                 if (property.cardinality != graphar::Cardinality::SINGLE) type = "list<" + type + ">";
                 bind_data.flatten_prop_types.push_back(std::move(type));
+                if constexpr (has_statistics) {
+                    bind_data.column_stats.emplace_back().is_nullable = property.is_nullable;
+                }
             }
         }
 
-        bind_data.function_name = function_name;
+        bind_data.function_name = std::move(function_name);
         bind_data.flatten_prop_names = std::move(names);
-        bind_data.type_info = type_info;
         // A catalog hop already holds the table snapshot's counts.
-        if (!bind_data.counts) bind_data.counts = std::make_shared<GraphArCounts>(type_info, prefix);
+        if (!bind_data.counts) bind_data.counts = std::make_shared<GraphArCounts>(type_info, *graph_info, totals);
         if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info)) {
             const auto& vertex_info = std::get<std::shared_ptr<graphar::VertexInfo>>(type_info);
             bind_data.params = {vertex_info->GetType()};
@@ -134,24 +145,8 @@ public:
             bind_data.params = {edge_info->GetSrcType(), edge_info->GetEdgeType(), edge_info->GetDstType()};
         }
 
-        bind_data.graph_info = graph_info;
-
-        // 1. Evaluate Nullability for all collected columns
-        for (const auto& col_name : bind_data.flatten_prop_names) {
-            ColumnStats c_stats;
-            // ID columns are never null
-            if (std::find(id_columns.begin(), id_columns.end(), col_name) != id_columns.end()) {
-                c_stats.is_nullable = false;
-            } else if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info)) {
-                c_stats.is_nullable =
-                    std::get<std::shared_ptr<graphar::VertexInfo>>(type_info)->IsNullableKey(col_name);
-            } else {
-                c_stats.is_nullable = std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info)->IsNullableKey(col_name);
-            }
-            bind_data.stats_map[col_name] = c_stats;
-        }
-
-        bind_data.LoadStatistics();
+        bind_data.type_info = std::move(type_info);
+        bind_data.graph_info = std::move(graph_info);
     }
 
     static unique_ptr<BaseStatistics> GetStatistics(ClientContext&, const FunctionData* bind_data,

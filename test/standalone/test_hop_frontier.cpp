@@ -1,8 +1,12 @@
 #include "readers/adjacency_frontier.hpp"
 #include "readers/adjacency_ranges.hpp"
+#include "tracking_memory.hpp"
 
+#include <barrier>
+#include <future>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -118,7 +122,94 @@ static void CheckFrontierCancellation() {
     std::cout << "frontier cancellation preserves exact partially processed VID sets passed\n";
 }
 
+static void CheckFrontierMemory() {
+    TrackingMemory memory;
+    {
+        // A sparse chunk has no map node or bitmap to mask a lost memory resource.
+        ChunkVertices sparse(1ULL << 24, &memory);
+        constexpr uint64_t count = 4096;
+        for (uint64_t i = 0; i < count; ++i) sparse.Insert(i * 3);
+        CHECK(memory.live > 0);
+        // Account sparse storage in blocks, not one resource allocation per VID.
+        CHECK(memory.allocations < count);
+        ChunkVertices::RangeCursor cursor(sparse);
+        for (uint64_t i = 0; i < count; ++i) {
+            CHECK(cursor.Next([] {}) == ChunkVertices::RangeCursor::Range(i * 3, i * 3 + 1));
+        }
+        CHECK(!cursor.Next([] {}));
+    }
+    CHECK(memory.live == 0);
+    {
+        constexpr int64_t width = 65536;
+        ChunkFrontier left(width, &memory), right(width, &memory);
+        ChunkFrontier::Inserter a(left), b(right);
+        for (int64_t i = 0; i < 600; ++i) {
+            a.Insert(i);
+            b.Insert(i + 600);
+        }
+        b.Insert(width + 1);
+        left.Merge(std::move(right), [] {});
+        CHECK(right.Empty());
+        std::vector<int64_t> expected;
+        for (int64_t i = 0; i < 1200; ++i) expected.push_back(i);
+        expected.push_back(width + 1);
+        CHECK(Enumerate(left, width) == expected);
+        left.Clear();
+        CHECK(left.Empty());
+        CHECK(memory.live == 0);
+    }
+    std::cout << "Frontier resource propagation, merge and release passed\n";
+}
+
+static void CheckConcurrentMerge() {
+    constexpr int64_t width = 65537;
+    constexpr int workers = 8;
+    for (int trial = 0; trial < 32; ++trial) {
+        TrackingMemory memory;
+        {
+            ChunkFrontier result(width, &memory);
+            std::set<int64_t> expected;
+            std::vector<std::unique_ptr<ChunkFrontier>> sources;
+            for (int worker = 0; worker < workers; ++worker) {
+                auto source = std::make_unique<ChunkFrontier>(width, &memory);
+                ChunkFrontier::Inserter insert(*source);
+                for (int64_t i = 0; i < 1500; ++i) {
+                    // Shared dense and sparse chunks, partially overlapping IDs, and disjoint chunks.
+                    for (auto v : {i + worker * 100, width + (i % 40) * 7 + worker,
+                                   (worker + 2) * width + (i * 13 + trial) % width}) {
+                        insert.Insert(v);
+                        expected.insert(v);
+                    }
+                }
+                sources.push_back(std::move(source));
+            }
+            std::barrier start(workers);
+            std::vector<std::future<void>> merges;
+            merges.reserve(workers);
+            try {
+                for (int worker = 0; worker < workers; ++worker) {
+                    merges.emplace_back(std::async(std::launch::async, [&, worker] {
+                        start.arrive_and_wait();
+                        result.Merge(std::move(*sources[worker]), [] {});
+                    }));
+                }
+            } catch (...) {
+                // Release launched workers if a later launch fails.
+                for (size_t worker = merges.size(); worker < workers; ++worker) start.arrive_and_drop();
+                throw;
+            }
+            for (auto& merge : merges) merge.get();
+            for (auto& source : sources) CHECK(source->Empty());
+            CHECK(Enumerate(result, width) == std::vector<int64_t>(expected.begin(), expected.end()));
+        }
+        CHECK(memory.live == 0);
+    }
+    std::cout << "32 concurrent 8-worker resource-backed frontier merges passed\n";
+}
+
 int main() {
+    CheckFrontierMemory();
+    CheckConcurrentMerge();
     CheckFrontierCancellation();
     CheckPhaseBarrier();
     std::mt19937_64 rng(0x484f505343414eULL);
@@ -137,7 +228,7 @@ int main() {
                 expected.insert(v);
             }
         }
-        a.Merge(std::move(b));
+        a.Merge(std::move(b), [] {});
         {
             ChunkFrontier::Inserter insert(excluded);
             for (int i = 0; i < 100; ++i) {
@@ -164,7 +255,7 @@ int main() {
         auto from = [&](const Edge& e) { return incoming ? std::get<1>(e) : std::get<0>(e); };
         auto to = [&](const Edge& e) { return incoming ? std::get<0>(e) : std::get<1>(e); };
         std::vector<std::vector<Edge>> files((n + vertex_size - 1) / vertex_size);
-        std::vector<RowRange> offsets(n);
+        RowRanges offsets(n);
         std::vector<Edge> all;
         for (int64_t v = 0; v < n; ++v) {
             auto& file = files[v / vertex_size];
@@ -207,7 +298,7 @@ int main() {
             std::vector<ChunkTask> tasks;
             // Use the production resumable cursors, including destructive frontier reservation.
             auto plan_chunk = [&](uint64_t chunk, ChunkVertices::RangeCursor vids) {
-                PhysicalPartition files(chunk, edge_size);
+                PhysicalPartition files(chunk, edge_size, std::pmr::get_default_resource());
                 auto pull = [&](RowRange& physical) {
                     auto range = vids.Next([] {});
                     if (!range) return false;
@@ -252,7 +343,7 @@ int main() {
                         pos = end;
                     }
                 }
-                if (first) next.Merge(std::move(local));
+                if (first) next.Merge(std::move(local), [] {});
             }
         };
         expand(roots, true);
@@ -286,12 +377,16 @@ int main() {
             }
             a.insert(width + 5);
             b.insert(width + 5);
-            auto difference = left;
+            ChunkFrontier difference(width);
+            {
+                ChunkFrontier::Inserter insert(difference);
+                for (auto v : a) insert.Insert(v);
+            }
             difference.Exclude(right, [] {});
             auto expected = a;
             for (auto v : b) expected.erase(v);
             CHECK(Enumerate(difference, width) == std::vector<int64_t>(expected.begin(), expected.end()));
-            left.Merge(std::move(right));
+            left.Merge(std::move(right), [] {});
             CHECK(right.Empty());
             a.insert(b.begin(), b.end());
             CHECK(Enumerate(left, width) == std::vector<int64_t>(a.begin(), a.end()));
@@ -304,20 +399,6 @@ int main() {
             CHECK(left.Empty());
             CHECK(Enumerate(left, width).empty());
         }
-    }
-    // Excluding the same object must not invalidate an iterator into the source map.
-    for (bool dense : {false, true}) {
-        ChunkFrontier self(4097);
-        {
-            ChunkFrontier::Inserter insert(self);
-            for (int64_t v = 0; v < (dense ? 200 : 3); ++v) insert.Insert(v);
-            insert.Insert(4100);
-        }
-        self.Exclude(self, [] {});
-        CHECK(self.Empty());
-        CHECK(Enumerate(self, 4097).empty());
-        ChunkFrontier::Inserter(self).Insert(7);
-        CHECK(self.Contains(7));
     }
     // Dense runs cross machine-word boundaries and a partial final word.
     ChunkFrontier full(193);

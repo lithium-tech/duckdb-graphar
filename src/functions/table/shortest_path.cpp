@@ -64,7 +64,7 @@ unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, Tab
     bind_data->table_name = file_path;
 
     // Get edge info by type names
-    auto edge_info = bind_data->graph_info->GetEdgeInfo(src_type, e_type, dst_type);
+    auto edge_info = GetExactEdgeInfo(*bind_data->graph_info, src_type, e_type, dst_type);
     if (!edge_info) {
         throw BinderException("Edges of this type are not found: " + src_type + "_" + e_type + "_" + dst_type);
     }
@@ -166,7 +166,8 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
         throw InvalidInputException("Shortest path requires ordered_by_source and ordered_by_dest adjacency lists");
     }
 
-    const auto vertex_count = GraphArCounts(bind_data.vertex_info, bind_data.graph_info->GetPrefix()).VertexCount();
+    const auto vertex_count =
+        GraphArCounts(bind_data.vertex_info, bind_data.graph_info->GetPrefix()).VertexCount(context);
 
     if (bind_data.start_id < 0 || bind_data.end_id < 0 || bind_data.start_id >= vertex_count ||
         bind_data.end_id >= vertex_count) {

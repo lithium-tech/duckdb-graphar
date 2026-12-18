@@ -32,6 +32,17 @@ LogicalType GraphArFunctions::graphArT2duckT(const std::string& name) {
     throw NotImplementedException("Unsupported type for conversion to duck: " + name);
 }
 
+std::shared_ptr<graphar::EdgeInfo> GetExactEdgeInfo(const graphar::GraphInfo& graph, const std::string& src,
+                                                    const std::string& type, const std::string& dst) {
+    auto edge = graph.GetEdgeInfo(src, type, dst);
+    if (!edge || edge->GetSrcType() != src || edge->GetEdgeType() != type || edge->GetDstType() != dst) return nullptr;
+    return edge;
+}
+
+std::string GetEdgeTableName(const graphar::EdgeInfo& edge) {
+    return edge.GetSrcType() + "_" + edge.GetEdgeType() + "_" + edge.GetDstType();
+}
+
 void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& schema, ClientContext& context) {
     ArrowSchemaWrapper c_schema;
     if (auto status = arrow::ExportSchema(*table.schema(), &c_schema.arrow_schema); !status.ok()) {
