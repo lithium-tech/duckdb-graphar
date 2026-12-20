@@ -9,6 +9,7 @@
 
 #include <duckdb/common/vector/flat_vector.hpp>
 #include <duckdb/execution/expression_executor.hpp>
+#include <duckdb/main/database.hpp>
 #include <duckdb/planner/table_filter_state.hpp>
 #include <duckdb/storage/statistics/node_statistics.hpp>
 #include <duckdb/storage/table/column_segment.hpp>
