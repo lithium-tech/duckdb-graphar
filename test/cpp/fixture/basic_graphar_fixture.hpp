@@ -47,6 +47,7 @@ struct EdgesSchema {
     std::vector<EdgeData> edges;
     graphar::IdType num_vertices;
     bool split_property_groups = false;
+    graphar::IdType dst_chunk_size = 0;
     std::vector<graphar::AdjListType> adjacency_types{graphar::AdjListType::ordered_by_source,
                                                       graphar::AdjListType::ordered_by_dest};
 
@@ -257,7 +258,9 @@ protected:
             }
 
             graphar::IdType src_chunk_size = type_schema[edges_schema.src_type]->chunk_size;
-            graphar::IdType dst_chunk_size = type_schema[edges_schema.dst_type]->chunk_size;
+            graphar::IdType dst_chunk_size = edges_schema.dst_chunk_size > 0
+                                                ? edges_schema.dst_chunk_size
+                                                : type_schema[edges_schema.dst_type]->chunk_size;
             auto edge_chunk_size =
                 (edges_schema.chunk_size > 0) ? edges_schema.chunk_size : src_chunk_size * dst_chunk_size;
             edges_infos.push_back(graphar::CreateEdgeInfo(

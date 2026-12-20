@@ -11,4 +11,4 @@ make test-sql-debug      # debug build
 ./build/release/test/unittest "[graphar]"   # or invoke directly
 ```
 
-> The C++ unit tests live under `test/cpp/` (see `test/cpp/README.md`).
+> The C++ unit tests live under `test/cpp/` (see [C++ tests](cpp/README.md)).

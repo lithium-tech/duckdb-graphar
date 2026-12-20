@@ -9,6 +9,7 @@ namespace duckdb {
 
 class ReadHopBindData final : public HopBaseBindData {
 public:
+    using HopBaseBindData::HopBaseBindData;
     unique_ptr<FunctionData> Copy() const override { return make_uniq<ReadHopBindData>(*this); }
     bool Equals(const FunctionData& other) const override { return SameTraversal(other.Cast<ReadHopBindData>()); }
 };

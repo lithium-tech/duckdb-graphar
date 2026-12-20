@@ -54,16 +54,9 @@ GRAPHAR_CLONED = $(GRAPHAR_DIR)/.cloned
 GRAPHAR_BUILT = $(GRAPHAR_DIR)/.built
 GRAPHAR_INSTALLED = $(GRAPHAR_DIR)/.installed
 
-# DuckDB version to force only for an explicit `make release`. `make` with no
-# target (also a release build, via all: release) and `make debug` are left
-# untouched so DuckDB's CMake reports its own git-derived version (dev<N>).
-#
-# `?=` keeps a user-provided value: e.g. `make release OVERRIDE_GIT_DESCRIBE=v1.5.0`
-# pins v1.5.0, while the default pins v2.0.1. MAKECMDGOALS is empty for `make`
-# (no goal) and "release" only for an explicit `make release`.
-ifeq ($(filter release,$(MAKECMDGOALS)),release)
-OVERRIDE_GIT_DESCRIBE ?= v2.0.1
-endif
+# Builds must use the official release checkout.
+override DUCKDB_RELEASE_TAG := v2.0.1
+override DUCKDB_RELEASE_COMMIT := 8d78114e90a53823803660bf821f6073ac87da8c
 
 ARROW_ROOT=$(ARROW_INSTALL_DIR)
 GRAPHAR_ROOT=$(GRAPHAR_INSTALL_DIR)
@@ -323,22 +316,33 @@ $(THIRD_PARTY_CMAKE): $(BOOST_INSTALLED) $(ARROW_INSTALLED) $(GRAPHAR_INSTALLED)
 
 configure_ci: $(THIRD_PARTY_CMAKE)
 
-# Override extension-ci-tools' release/debug. We configure only once (guarded
-# by the CMakeCache) to avoid a forced full recompile, but always re-run cmake
-# on an existing build so CMake performs an incremental configure and refreshes
-# the ever-changing EXTENSION_GIT_COMMIT_HASH / EXTENSION_BUILD_TIMESTAMP when
-# new sources are picked up.
-.PHONY: release debug
-release: $(THIRD_PARTY_CMAKE) $(EXTENSION_CONFIG_STEP)
+# Initial configuration uses the extension and build flags. Subsequent builds
+# refresh CMake metadata while preserving the existing build configuration.
+.PHONY: release debug verify-duckdb-release verify-duckdb-binary
+verify-duckdb-release:
+	@root=$$(git -C "$(DUCKDB_SRCDIR)" rev-parse --show-toplevel 2>/dev/null) && \
+	 test "$$root" = "$$(cd "$(DUCKDB_SRCDIR)" && pwd -P)" || \
+	 { echo "DuckDB release verification requires its Git checkout with Git metadata; initialize the DuckDB submodule (source tarballs are not supported)" >&2; exit 1; }; \
+	 head=$$(git -C "$(DUCKDB_SRCDIR)" rev-parse --verify HEAD) && \
+	 test "$$head" = "$(DUCKDB_RELEASE_COMMIT)" && \
+	 dirty=$$(git -C "$(DUCKDB_SRCDIR)" status --porcelain --untracked-files=no) && \
+	 test -z "$$dirty" || \
+	 { echo "DuckDB must be a clean checkout of $(DUCKDB_RELEASE_TAG); initialize the submodule at $(DUCKDB_RELEASE_COMMIT)" >&2; exit 1; }
+
+verify-duckdb-binary:
+	@version=$$(build/release/duckdb --version) && \
+	 printf '%s\n' "DuckDB version: $$version" && \
+	 { set -- $$version; test "$${1:-}" = "$(DUCKDB_RELEASE_TAG)"; } || \
+	 { echo "Expected DuckDB $(DUCKDB_RELEASE_TAG)" >&2; exit 1; }
+
+release: verify-duckdb-release $(THIRD_PARTY_CMAKE) $(EXTENSION_CONFIG_STEP)
 	mkdir -p build/release
-	@test -f build/release/CMakeCache.txt || cmake $(GENERATOR) $(BUILD_FLAGS) $(EXT_RELEASE_FLAGS) $(VCPKG_MANIFEST_FLAGS) -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 -S $(DUCKDB_SRCDIR) -B build/release
-	# Re-run cmake passing the pinned DuckDB version so a prior `make` (which built
-	# this dir without forcing a version) does not leave a stale cached version.
-	cmake -S $(DUCKDB_SRCDIR) -B build/release -DCMAKE_CXX_STANDARD=20 -DOVERRIDE_GIT_DESCRIBE="$(OVERRIDE_GIT_DESCRIBE)"
+	@if test ! -f build/release/CMakeCache.txt; then cmake $(GENERATOR) $(BUILD_FLAGS) $(EXT_RELEASE_FLAGS) $(VCPKG_MANIFEST_FLAGS) -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_STANDARD=20 -DOVERRIDE_GIT_DESCRIBE="$(DUCKDB_RELEASE_TAG)" -S $(DUCKDB_SRCDIR) -B build/release; \
+	else cmake -S $(DUCKDB_SRCDIR) -B build/release -DCMAKE_CXX_STANDARD=20 -DOVERRIDE_GIT_DESCRIBE="$(DUCKDB_RELEASE_TAG)"; fi
 	cmake --build build/release --config Release
 
-debug: $(THIRD_PARTY_CMAKE) $(EXTENSION_CONFIG_STEP)
+debug: verify-duckdb-release $(THIRD_PARTY_CMAKE) $(EXTENSION_CONFIG_STEP)
 	mkdir -p build/debug
-	@test -f build/debug/CMakeCache.txt || cmake $(GENERATOR) $(BUILD_FLAGS) $(EXT_DEBUG_FLAGS) $(VCPKG_MANIFEST_FLAGS) -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_STANDARD=20 -S $(DUCKDB_SRCDIR) -B build/debug
-	cmake -S $(DUCKDB_SRCDIR) -B build/debug -DCMAKE_CXX_STANDARD=20
+	@if test ! -f build/debug/CMakeCache.txt; then cmake $(GENERATOR) $(BUILD_FLAGS) $(EXT_DEBUG_FLAGS) $(VCPKG_MANIFEST_FLAGS) -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_STANDARD=20 -DOVERRIDE_GIT_DESCRIBE="$(DUCKDB_RELEASE_TAG)" -S $(DUCKDB_SRCDIR) -B build/debug; \
+	else cmake -S $(DUCKDB_SRCDIR) -B build/debug -DCMAKE_CXX_STANDARD=20 -DOVERRIDE_GIT_DESCRIBE="$(DUCKDB_RELEASE_TAG)"; fi
 	cmake --build build/debug --config Debug

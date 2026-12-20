@@ -11,21 +11,21 @@ namespace duckdb {
 //-------------------------------------------------------------------
 unique_ptr<FunctionData> TwoHop::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                vector<LogicalType>& return_types, vector<Identifier>& names) {
-    auto bind_data = make_uniq<TwoHopBindData>();
+    auto bind_data = make_uniq<TwoHopBindData>(context);
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
 
 unique_ptr<FunctionData> TwoHop::BindEdgePath(ClientContext& context, TableFunctionBindInput& input,
                                               vector<LogicalType>& return_types, vector<Identifier>& names) {
-    auto bind_data = make_uniq<TwoHopBindData>();
+    auto bind_data = make_uniq<TwoHopBindData>(context);
     HopBase::SetBindDataByEdgePath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
 
 unique_ptr<FunctionData> TwoHop::BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                  vector<LogicalType>& return_types, vector<Identifier>& names) {
-    auto bind_data = make_uniq<TwoHopBindData>();
+    auto bind_data = make_uniq<TwoHopBindData>(context);
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -33,7 +33,7 @@ unique_ptr<FunctionData> TwoHop::BindEdgeCatalog(ClientContext& context, TableFu
 unique_ptr<FunctionData> TwoHop::FinishBind(ClientContext& context, TableFunctionBindInput& input,
                                             unique_ptr<TwoHopBindData> bind_data, vector<LogicalType>& return_types,
                                             vector<Identifier>& names) {
-    HopBase::SetTwoHopBindData(input, *bind_data);
+    HopBase::SetTwoHopBindData(context, input, *bind_data);
 
     return_types.push_back(LogicalType::BIGINT);
     names.push_back(Identifier(SRC_GID_COLUMN));
@@ -47,10 +47,10 @@ unique_ptr<FunctionData> TwoHop::FinishBind(ClientContext& context, TableFunctio
 //-------------------------------------------------------------------
 unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<TwoHopBindData>();
-    usage_analytics::EmitGraphOperationEvent(context, GetFunctionName(), bind.GetTableName());
+    usage_analytics::EmitGraphOperationEvent(context, GetFunctionName(), [&] { return bind.GetTableName(); });
     return make_uniq<graphar_scan::HopScanGlobal>(
-        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), *bind.GetCounts(), bind.vids,
-        bind.excluded_vids, vector<LogicalType>{LogicalType::BIGINT, LogicalType::BIGINT},
+        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.GetCounts(), bind.GetVids(),
+        bind.GetExcludedVids(), vector<LogicalType>{LogicalType::BIGINT, LogicalType::BIGINT},
         vector<std::string>{SRC_GID_COLUMN, DST_GID_COLUMN}, input.column_ids, vector<column_t>{}, nullptr, true);
 }
 

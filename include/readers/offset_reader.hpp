@@ -27,25 +27,21 @@ class CsrOffsetChunk {
 public:
     explicit CsrOffsetChunk(std::shared_ptr<arrow::ChunkedArray> column)
         : offsets(std::move(column)), resolver(offsets->chunks()) {
-        // Int64Array::Value is unchecked; validate the physical representation once.
-        if (offsets->type()->id() != arrow::Type::INT64 || offsets->null_count() != 0) {
-            throw IOException("GraphAr offsets must be non-NULL INT64 values");
+        if (offsets->type()->id() != arrow::Type::INT64) {
+            throw IOException("GraphAr offsets must be INT64 values");
         }
     }
 
     std::pair<graphar::IdType, graphar::IdType> GetRange(int64_t start, int64_t count) const {
-        CheckRange(start, count);
         const auto location = resolver.Resolve(start);
         const auto& array = ArrayAt(location.chunk_index);
         const auto index = location.index_in_chunk;
         const auto begin = array.Value(index);
         const auto end = count < array.length() - index ? array.Value(index + count) : ValueAt(start + count);
-        Degree(begin, end);
         return {begin, end};
     }
 
     void ReadDegrees(int64_t start, int64_t count, int64_t* output) const {
-        CheckRange(start, count);
         while (count > 0) {
             const auto location = resolver.Resolve(start);
             const auto& array = ArrayAt(location.chunk_index);
@@ -55,42 +51,22 @@ public:
             // The final difference may span two physical Arrow arrays.
             const auto contiguous = std::min(size, available - 1);
             ReadContiguousDegrees(values, contiguous, output);
-            if (contiguous < size) output[contiguous] = Degree(values[contiguous], ValueAt(start + size));
+            if (contiguous < size) output[contiguous] = ValueAt(start + size) - values[contiguous];
             start += size;
             output += size;
             count -= size;
         }
     }
 
-    static int64_t Degree(int64_t begin, int64_t end) {
-        // Validate accessed offsets before subtraction; unvisited CSR entries are not validated.
-        if (begin < 0 || end < begin) throw IOException("Invalid GraphAr adjacency range");
-        return end - begin;
-    }
-
     static void ReadContiguousDegrees(const int64_t* values, int64_t count, int64_t* output) {
-        // For non-negative signed offsets, a decreasing pair produces an unsigned difference with its high bit set.
-        // Reduce all sign bits and throw outside the loop to allow vectorization without signed overflow.
-        uint64_t invalid = 0;
         for (int64_t i = 0; i < count; ++i) {
-            const auto begin = static_cast<uint64_t>(values[i]);
-            const auto end = static_cast<uint64_t>(values[i + 1]);
-            const auto difference = end - begin;
-            invalid |= begin | end | difference;
-            output[i] = static_cast<int64_t>(difference);
+            output[i] = values[i + 1] - values[i];
         }
-        if (invalid >> 63) throw IOException("Invalid GraphAr adjacency range");
     }
 
 private:
     std::shared_ptr<arrow::ChunkedArray> offsets;
     arrow::ChunkResolver resolver;
-
-    void CheckRange(int64_t start, int64_t count) const {
-        if (start < 0 || count < 0 || start >= offsets->length() || count >= offsets->length() - start) {
-            throw IOException("GraphAr vertex index outside offset chunk");
-        }
-    }
 
     const arrow::Int64Array& ArrayAt(int64_t chunk) const {
         return static_cast<const arrow::Int64Array&>(*offsets->chunk(chunk));
@@ -102,9 +78,7 @@ private:
     }
 };
 
-// A selective producer retains native metadata and one decoder batch, not a decoded CSR file.
-// A producer may be resumed by another worker. Own the native reader execution context at a
-// stable address, just as the shared root cursors do; never borrow a previous worker's state.
+// A producer can resume on another worker, so it owns its native reader execution context.
 class NativeCsrOffsetChunk {
 public:
     NativeCsrOffsetChunk(ClientContext& context, const shared_ptr<const TableFunction>& definition,
@@ -119,15 +93,12 @@ public:
           length(file->row_count) {}
 
     std::pair<int64_t, int64_t> GetRange(int64_t start, int64_t count, OperatorMetrics& metrics) {
-        CheckRange(start, count);
         const auto begin = ValueAt(start, metrics);
         const auto end = ValueAt(start + count, metrics);
-        CsrOffsetChunk::Degree(begin, end);
         return {begin, end};
     }
 
     void ReadDegrees(int64_t start, int64_t count, int64_t* output, OperatorMetrics& metrics) {
-        CheckRange(start, count);
         while (count > 0) {
             EnsureRow(start, metrics);
             const auto local = start - first_row;
@@ -139,7 +110,7 @@ public:
             if (contiguous < size) {
                 // Copy the last value before fetching the next batch; a fetch invalidates its address.
                 const auto begin = values[contiguous];
-                output[contiguous] = CsrOffsetChunk::Degree(begin, ValueAt(start + size, metrics));
+                output[contiguous] = ValueAt(start + size, metrics) - begin;
             }
             start += size;
             output += size;
@@ -148,19 +119,12 @@ public:
     }
 
 private:
-    void CheckRange(int64_t start, int64_t count) const {
-        if (start < 0 || count < 0 || start >= length || count >= length - start) {
-            throw IOException("GraphAr vertex index outside offset chunk");
-        }
-    }
-
     int64_t ValueAt(int64_t row, OperatorMetrics& metrics) {
         EnsureRow(row, metrics);
         return FlatVector::GetData<int64_t>(batch.data[0])[row - first_row];
     }
 
     void EnsureRow(int64_t row, OperatorMetrics& metrics) {
-        if (row < 0 || row >= length) throw IOException("GraphAr vertex index outside offset chunk");
         if (cursor && row >= first_row && row - first_row < static_cast<int64_t>(batch.size())) return;
         auto& context = execution.client;
         context.BlockingInterruptCheck();
@@ -189,14 +153,7 @@ private:
                 batch.size() > static_cast<uint64_t>(active_group.second - first_row)) {
                 throw IOException("Invalid GraphAr physical offset batch");
             }
-            // NativeParquetCursor checks the physical batch boundaries. Reject NULL offsets.
             batch.Flatten();
-            const auto& validity = FlatVector::Validity(batch.data[0]);
-            if (validity.CanHaveNull()) {
-                for (idx_t i = 0; i < batch.size(); ++i) {
-                    if (!validity.RowIsValid(i)) throw IOException("GraphAr offsets must be non-NULL INT64 values");
-                }
-            }
             if (row - first_row < static_cast<int64_t>(batch.size())) return;
         }
     }
@@ -211,8 +168,7 @@ private:
     DataChunk batch;
 };
 
-// The explicit Arrow backend and non-Parquet formats keep their existing compatibility path.
-// The native path is selected before opening the file, never as a fallback after an I/O error.
+// Select the backend before opening the file.
 class PlanningCsrOffsetChunk {
 public:
     explicit PlanningCsrOffsetChunk(CsrOffsetChunk offsets) : data(std::move(offsets)) {}
@@ -236,7 +192,7 @@ private:
 
 class OffsetReader {
 public:
-    OffsetReader(const std::shared_ptr<graphar::EdgeInfo> edge_info, const std::string& prefix,
+    OffsetReader(const std::shared_ptr<graphar::EdgeInfo>& edge_info, const std::string& prefix,
                  graphar::AdjListType adj_list_type, shared_ptr<const TableFunction> parquet_function,
                  std::pmr::memory_resource* memory)
         : edge_info(edge_info),
@@ -254,8 +210,6 @@ public:
                                     std::string(graphar::AdjListTypeToString(adj_list_type)));
         }
 
-        if (vertex_chunk_size <= 0) throw IOException("Invalid GraphAr chunk size");
-
         auto adjacent_list = edge_info->GetAdjacentList(adj_list_type);
         if (adjacent_list == nullptr) {
             throw InternalException("The adjacent list is not set for adj list type " +
@@ -267,21 +221,24 @@ public:
     }
 
     // Resolve the backend before workers start. A native function may be shared with data readers.
-    static shared_ptr<const TableFunction> ResolveNativeFunction(ClientContext& context, graphar::FileType file_type,
-                                                                 shared_ptr<const TableFunction> existing = nullptr) {
+    static shared_ptr<const TableFunction> ResolveNativeFunction(
+        ClientContext& context, graphar::FileType file_type,
+        const shared_ptr<const TableFunction>& existing = nullptr) {
         if (file_type != graphar::FileType::PARQUET || !GraphArSettings::use_duck_reader(context, true)) {
             return nullptr;
         }
-        return existing ? std::move(existing) : graphar_scan::ParquetFunction(context);
+        return existing ? existing : graphar_scan::ParquetFunction(context);
     }
 
-    void OpenTable(ClientContext& context, graphar::IdType vid, bool selective) {
+    template <class Selective>
+    void OpenTable(ClientContext& context, graphar::IdType vid, Selective selective) {
         const auto offset_chunk_index = vid / vertex_chunk_size;
         if (offset_chunk_index == current_offset_chunk_index) return;
 
         current_offsets.reset();
         current_offset_chunk_index = -1;
-        current_offsets.emplace(ReadPlanningChunk(context, vid, !selective));
+        // Arrow materializes the file regardless of the native cursor mode.
+        current_offsets.emplace(ReadPlanningChunk(context, vid, !parquet_function || !selective()));
         current_offset_chunk_index = offset_chunk_index;
     }
 
@@ -304,14 +261,14 @@ private:
         if (!fs) {
             auto filesystem = graphar::FileSystemFromUriOrPath(prefix, &out_prefix);
             if (filesystem.has_error()) throw IOException(filesystem.status().message());
-            fs = filesystem.value();
+            fs = std::move(filesystem).value();
         }
         std::string path = out_prefix + RelativePath(vid);
         auto maybe_table = fs->ReadFileToTable(path, file_type);
         if (maybe_table.has_error()) {
             throw IOException("Error reading GraphAr offsets: " + maybe_table.error().message());
         }
-        auto table = maybe_table.value();
+        auto table = std::move(maybe_table).value();
         if (table->num_columns() != 1) {
             throw IOException("GraphAr offset file must contain one column");
         }

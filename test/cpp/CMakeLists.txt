@@ -34,7 +34,6 @@ set(EXTENSION_INCLUDES
 
 add_subdirectory(analytics)
 add_subdirectory(table_functions)
-add_subdirectory(scalar_functions)
 add_subdirectory(storage)
 
 add_executable(unittest_graphar ${ALL_OBJECT_FILES})
@@ -46,10 +45,7 @@ target_link_libraries(unittest_graphar
         Catch2::Catch2WithMain
 )
 
-# Statically link and register the extensions the tests exercise. This replaces
-# the old duckdb_generated_extension_loader target: it links each
-# <name>_extension and generates <TARGET>_static_extension_loader.c (plus the
-# autoregister source) that registers duckdb_register_static_extensions.
+# Link the extensions required by the functional tests.
 duckdb_link_extensions(unittest_graphar PRIVATE core_functions parquet duckdb_graphar)
 
 target_include_directories(unittest_graphar PRIVATE

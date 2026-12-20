@@ -1,5 +1,7 @@
 #pragma once
 
+#include "readers/scan_memory.hpp"
+
 #include <graphar/graph_info.h>
 
 #include <boost/container_hash/hash.hpp>
@@ -32,15 +34,28 @@ inline const graphar::PropertyGroupVector& GetPropertyGroups(const TypeInfoPtr& 
 
 // Counts belong to a read-only GraphAr snapshot, not to a process-wide path cache.
 class GraphArCounts {
+    struct CountEntry {
+        std::once_flag once;
+        int64_t value = 0;
+    };
+    struct LayoutCounts {
+        explicit LayoutCounts(std::pmr::memory_resource* memory) : edges(memory) {}
+        CountEntry vertices;
+        std::pmr::unordered_map<int64_t, CountEntry> edges;
+        int64_t partitions = 0;
+        int64_t loaded = 0;
+        int64_t rows = 0;
+    };
+
 public:
-    GraphArCounts(TypeInfoPtr info, std::string prefix);
+    GraphArCounts(Allocator& allocator, TypeInfoPtr info, std::string prefix);
     using EdgeKey = std::tuple<std::string, std::string, std::string>;
     using EdgeTotals = std::unordered_map<EdgeKey, std::optional<int64_t>, boost::hash<EdgeKey>>;
-    GraphArCounts(TypeInfoPtr info, const graphar::GraphInfo& graph, const EdgeTotals* totals = nullptr);
+    GraphArCounts(Allocator& allocator, TypeInfoPtr info, const graphar::GraphInfo& graph,
+                  const EdgeTotals* totals = nullptr);
     static EdgeTotals ReadEdgeTotals(const graphar::GraphInfo& graph);
 
-    // One reader per count-consuming operation. Cached counts remain snapshot-scoped;
-    // the reader owns only the I/O configuration and resources of this operation.
+    // Counts are shared by the snapshot; filesystem configuration belongs to the operation.
     class Reader {
     public:
         Reader(ClientContext& context, GraphArCounts& counts);
@@ -50,6 +65,7 @@ public:
         int64_t EdgeCount(graphar::AdjListType adjacency, int64_t chunk);
 
     private:
+        LayoutCounts& GetLayout(graphar::AdjListType adjacency);
         int64_t ReadCount(graphar::Result<std::string> relative);
         ClientContext& context;
         GraphArCounts& counts;
@@ -59,32 +75,23 @@ public:
         std::string arrow_prefix;
     };
 
+    static int64_t ReadVertexCount(ClientContext& context, const std::shared_ptr<graphar::VertexInfo>& vertex,
+                                   std::string prefix);
     int64_t VertexCount(ClientContext& context);
     std::optional<int64_t> KnownTotal();
-    // A completed layout certifies the total against partition counts, not against data files.
-    std::optional<graphar::AdjListType> KnownTotalLayout();
+    // Total and whether it is exact (computed from a complete layout).
     // At most one layout vertex count and one partition edge count during cold planning.
-    std::optional<int64_t> EdgeTotal(ClientContext& context);
+    std::pair<std::optional<int64_t>, bool> EdgeTotal(ClientContext& context);
 
 private:
-    struct CountEntry {
-        std::once_flag once;
-        int64_t value = 0;
-    };
-    struct LayoutCounts {
-        CountEntry vertices;
-        std::unordered_map<int64_t, CountEntry> edges;
-        int64_t partitions = 0;
-        int64_t loaded = 0;
-        int64_t rows = 0;
-    };
     TypeInfoPtr info;
     std::string prefix;
     std::mutex lock;
     CountEntry vertices;
     std::optional<int64_t> total;
-    std::optional<graphar::AdjListType> total_layout;
-    std::map<graphar::AdjListType, LayoutCounts> layouts;
+    bool total_verified = false;
+    graphar_scan::ScanMemoryResource memory;
+    std::pmr::map<graphar::AdjListType, LayoutCounts> layouts;
 };
 
 }  // namespace duckdb

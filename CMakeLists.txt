@@ -52,7 +52,6 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/extension_deps.cmake")
     include("${CMAKE_CURRENT_SOURCE_DIR}/third_party/extension_deps.cmake")
 endif()
 
-message("My roots: ${Boost_ROOT} ${ARROW_ROOT} ${GRAPHAR_ROOT}")
 if(ARROW_ROOT)
     list(APPEND CMAKE_PREFIX_PATH ${ARROW_ROOT})
 endif()

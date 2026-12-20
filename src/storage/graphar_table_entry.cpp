@@ -22,8 +22,8 @@ unique_ptr<BaseStatistics> GraphArTableEntry::GetStatistics(ClientContext&, colu
     return read_bind_data->GetStatistics(column_id);
 }
 
-TableFunction GraphArTableEntry::GetScanFunction(ClientContext&, unique_ptr<FunctionData>& bind_data) {
-    bind_data = read_bind_data->Copy();
+TableFunction GraphArTableEntry::GetScanFunction(ClientContext& context, unique_ptr<FunctionData>& bind_data) {
+    bind_data = make_uniq<ReadBindData>(*read_bind_data, context);
     if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(read_bind_data->GetTypeInfo())) {
         return ReadVertices::GetScanFunction();
     }
@@ -32,10 +32,10 @@ TableFunction GraphArTableEntry::GetScanFunction(ClientContext&, unique_ptr<Func
 
 TableStorageInfo GraphArTableEntry::GetStorageInfo(ClientContext& context) {
     TableStorageInfo result;
-    const auto& counts = read_bind_data->GetCounts();
+    auto& counts = read_bind_data->GetCounts();
     if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(read_bind_data->GetTypeInfo())) {
-        result.cardinality = counts->VertexCount(context);
-    } else if (auto count = counts->KnownTotal()) {
+        result.cardinality = counts.VertexCount(context);
+    } else if (auto count = counts.KnownTotal()) {
         // Catalog introspection must not complete a cold edge relation.
         result.cardinality = *count;
     }

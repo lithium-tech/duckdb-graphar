@@ -12,6 +12,9 @@
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/profiler/profiling_node.hpp>
 #include <duckdb/parser/tableref/table_function_ref.hpp>
+#include <duckdb/planner/expression/bound_between_expression.hpp>
+#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
+#include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/table_filter_set.hpp>
@@ -193,18 +196,62 @@ public:
                             [](const RowRange& group) { return group.first < group.second; })) {
                 planned_groups = row_groups.size();
             } else {
-                const auto groups = IntersectingRowGroups(windows, row_groups, start);
-                planned_groups = groups.size();
-                if (!groups.empty() && groups.size() < row_groups.size()) {
+                // Keep consecutive selections as endpoints. Emit completed runs directly
+                // into native predicates, without materializing another array of group IDs.
+                size_t first = 0, last = 0, count = 0;
+                vector<Value> values;
+                vector<unique_ptr<Expression>> runs;
+                auto append_run = [&] {
+                    // BETWEEN has four expression nodes; allow one extra OR node.
+                    // Keep short runs in one IN expression, rather than a larger tree.
+                    if (last - first + 1 > 5) {
+                        runs.push_back(BoundBetweenExpression::Create(
+                            make_uniq<BoundReferenceExpression>(LogicalType::UBIGINT, 0),
+                            make_uniq<BoundConstantExpression>(Value::UBIGINT(first)),
+                            make_uniq<BoundConstantExpression>(Value::UBIGINT(last)), true, true));
+                    } else {
+                        for (auto group = first; group <= last; ++group) values.push_back(Value::UBIGINT(group));
+                    }
+                };
+                VisitIntersectingRowGroups(windows, row_groups, start, [&](size_t group) {
+                    if (!count) {
+                        first = group;
+                    } else if (group - last != 1) {
+                        append_run();
+                        first = group;
+                    }
+                    last = group;
+                    ++count;
+                    return true;
+                });
+                planned_groups = count;
+                if (count && count < row_groups.size()) {
                     const auto index = columns.size();
                     columns.push_back(this->file->row_group_number);
                     types.push_back(LogicalType::UBIGINT);
-                    vector<Value> values;
-                    values.reserve(groups.size());
-                    for (auto group : groups) values.push_back(Value::UBIGINT(group));
-                    auto expression = ExpressionFilter::CreateInExpression(
-                        make_uniq<BoundReferenceExpression>(LogicalType::UBIGINT, 0), std::move(values));
-                    filters.PushFilter(ProjectionIndex(index), make_uniq<ExpressionFilter>(std::move(expression)));
+                    if (values.empty() && runs.empty()) {
+                        if (count == 1) {
+                            filters.PushFilter(ProjectionIndex(index),
+                                               ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL,
+                                                                                        Value::UBIGINT(first)));
+                        } else {
+                            filters.PushFilter(ProjectionIndex(index), ExpressionFilter::CreateComparisonFilter(
+                                                                           ExpressionType::COMPARE_GREATERTHANOREQUALTO,
+                                                                           Value::UBIGINT(first)));
+                            filters.PushFilter(ProjectionIndex(index),
+                                               ExpressionFilter::CreateComparisonFilter(
+                                                   ExpressionType::COMPARE_LESSTHANOREQUALTO, Value::UBIGINT(last)));
+                        }
+                    } else {
+                        append_run();
+                        if (!values.empty()) {
+                            runs.push_back(ExpressionFilter::CreateInExpression(
+                                make_uniq<BoundReferenceExpression>(LogicalType::UBIGINT, 0), std::move(values)));
+                        }
+                        filters.PushFilter(ProjectionIndex(index),
+                                           make_uniq<ExpressionFilter>(BoundConjunctionExpression::Create(
+                                               ExpressionType::CONJUNCTION_OR, std::move(runs))));
+                    }
                     filter_indices.emplace_back(index);
                 }
             }

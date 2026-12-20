@@ -1,18 +1,21 @@
 #pragma once
 
 #include "functions/table/read_base.hpp"
+#include "readers/scan_memory.hpp"
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_schema_entry.hpp"
 
 #include <arrow/util/uri.h>
 
 #include <duckdb/catalog/entry_lookup_info.hpp>
+#include <duckdb/common/vector_size.hpp>
 #include <duckdb/logging/logger.hpp>
 
 #include <graphar/filesystem.h>
 
 #include <algorithm>
 #include <filesystem>
+#include <span>
 
 namespace duckdb {
 
@@ -20,7 +23,7 @@ enum class DirectionType { DIRECTED, REVERSED };
 
 class HopBaseBindData : public ReadBindData {
 public:
-    HopBaseBindData() = default;
+    explicit HopBaseBindData(ClientContext& context) : ReadBindData(context) {}
 
     std::string GetFullTableName() const {
         if (!catalog_name.empty() && !schema_name.empty() && !table_name.empty()) {
@@ -46,19 +49,33 @@ public:
     }
 
     bool SameTraversal(const HopBaseBindData& other) const {
-        return GetGraphInfo() == other.GetGraphInfo() && edge_info == other.edge_info && vids == other.vids &&
-               excluded_vids == other.excluded_vids && direction_type == other.direction_type;
+        return GetGraphInfo() == other.GetGraphInfo() && edge_info == other.edge_info &&
+               direction_type == other.direction_type &&
+               (traversal == other.traversal ||
+                (traversal && other.traversal && traversal->vids == other.traversal->vids &&
+                 traversal->excluded_vids == other.traversal->excluded_vids));
     }
 
+    std::span<const graphar::IdType> GetVids() const { return traversal->vids; }
+    std::span<const graphar::IdType> GetExcludedVids() const { return traversal->excluded_vids; }
+
     std::shared_ptr<graphar::EdgeInfo> edge_info;
-    std::vector<graphar::IdType> vids;
-    std::vector<graphar::IdType> excluded_vids;
     std::string catalog_name;
     std::string schema_name;
     std::string table_name;
     std::string graph_path;
 
     DirectionType direction_type = DirectionType::DIRECTED;
+
+private:
+    // Bind copies share immutable VID storage; the base owns the allocator.
+    struct TraversalVids {
+        explicit TraversalVids(ClientContext& context) : memory(context), vids(&memory), excluded_vids(&memory) {}
+        graphar_scan::ScanMemoryResource memory;
+        std::pmr::vector<graphar::IdType> vids;
+        std::pmr::vector<graphar::IdType> excluded_vids;
+    };
+    std::shared_ptr<const TraversalVids> traversal;
 
     friend class HopBase;
 };
@@ -125,7 +142,7 @@ public:
             throw BinderException("Table %s is not an edge table", bind_data.table_name);
         }
         bind_data.edge_info = *edge_info;
-        bind_data.counts = table_bind.GetCounts();
+        bind_data.counts = table_bind.counts;
     }
     static void SetBindDataByEdgePath(ClientContext& context, TableFunctionBindInput& input,
                                       HopBaseBindData& bind_data) {
@@ -149,13 +166,13 @@ public:
                 throw IOException("Failed to open edge info path '%s': %s", file_path,
                                   maybe_fs.error().message().c_str());
             }
-            auto fs = maybe_fs.value();
+            auto fs = std::move(maybe_fs).value();
             auto maybe_content = fs->ReadFileToValue<std::string>(no_url_path);
             if (maybe_content.has_error()) {
                 throw IOException("Failed to read edge info from path '%s': %s", file_path,
                                   maybe_content.error().message().c_str());
             }
-            yaml_content = maybe_content.value();
+            yaml_content = std::move(maybe_content).value();
         }
 
         auto maybe_edge_info = graphar::EdgeInfo::Load(yaml_content);
@@ -163,7 +180,7 @@ public:
             throw IOException("Failed to parse edge info from path '%s': %s", file_path,
                               maybe_edge_info.error().message().c_str());
         }
-        auto edge_info = maybe_edge_info.value();
+        auto edge_info = std::move(maybe_edge_info).value();
         if (!edge_info) {
             throw IOException("Edge info is null when loading from path '%s'", file_path);
         }
@@ -174,7 +191,7 @@ public:
                 "adj_lists). Did you pass a GraphInfo.yaml instead of an EdgeInfo.yaml?",
                 file_path);
         }
-        bind_data.edge_info = edge_info;
+        bind_data.edge_info = std::move(edge_info);
 
         auto prefix = graphar::PathToDirectory(file_path);
         if (!arrow::util::Uri::FromString(file_path).ok()) {
@@ -184,8 +201,8 @@ public:
             }
         }
 
-        const auto src_type = bind_data.edge_info->GetSrcType();
-        const auto dst_type = bind_data.edge_info->GetDstType();
+        const auto& src_type = bind_data.edge_info->GetSrcType();
+        const auto& dst_type = bind_data.edge_info->GetDstType();
         graphar::VertexInfoVector vertex_infos;
         auto add_vertex = [&](const std::string& type, graphar::IdType chunk_size) {
             if (std::find_if(vertex_infos.begin(), vertex_infos.end(),
@@ -229,24 +246,26 @@ public:
         if (maybe_graph_info.has_error()) {
             throw IOException("Failed to load graph info from path: %s", file_path);
         }
-        bind_data.graph_info = maybe_graph_info.value();
+        bind_data.graph_info = std::move(maybe_graph_info).value();
 
         bind_data.edge_info = GetExactEdgeInfo(*bind_data.graph_info, src_type, e_type, dst_type);
         if (!bind_data.edge_info) {
             throw BinderException("Edges of this type are not found");
         }
     }
-    static std::vector<graphar::IdType> GetVids(const vector<Value>& values) {
-        std::vector<graphar::IdType> result;
+    static void GetVids(ClientContext& context, std::span<const Value> values,
+                        std::pmr::vector<graphar::IdType>& result) {
+        context.InterruptCheck();
         result.reserve(values.size());
-        for (const auto& value : values) {
+        for (size_t i = 0; i < values.size(); ++i) {
+            const auto& value = values[i];
             if (value.IsNull()) throw BinderException("GraphAr VID cannot be NULL");
             result.push_back(BigIntValue::Get(value));
+            if ((i + 1) % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
         }
-        return result;
     }
 
-    static void SetTwoHopBindData(TableFunctionBindInput& input, HopBaseBindData& bind_data) {
+    static void SetTwoHopBindData(ClientContext& context, TableFunctionBindInput& input, HopBaseBindData& bind_data) {
         const auto& edge = *bind_data.edge_info;
         if (edge.GetSrcType() != edge.GetDstType()) {
             throw BinderException("Expecting src and dst to be the same type");
@@ -263,18 +282,22 @@ public:
             throw BinderException("GraphAr two-hop traversal requires " +
                                   std::string(graphar::AdjListTypeToString(adjacency)) + " adjacency");
         }
+        auto traversal = std::make_shared<HopBaseBindData::TraversalVids>(context);
         if (IsNamedParamSet(input, "vids")) {
-            bind_data.vids = GetVids(ListValue::GetChildren(input.named_parameters.at("vids")));
+            GetVids(context, ListValue::GetChildren(input.named_parameters.at("vids")), traversal->vids);
         } else if (IsNamedParamSet(input, "vid")) {
-            bind_data.vids = GetVids({input.named_parameters.at("vid")});
+            GetVids(context, std::span<const Value>(&input.named_parameters.at("vid"), 1), traversal->vids);
         } else {
             throw BinderException("Expecting a named parameter vids or vid");
         }
         if (IsNamedParamSet(input, "excluded_vids")) {
-            bind_data.excluded_vids = GetVids(ListValue::GetChildren(input.named_parameters.at("excluded_vids")));
+            GetVids(context, ListValue::GetChildren(input.named_parameters.at("excluded_vids")),
+                    traversal->excluded_vids);
         }
+        bind_data.traversal = std::move(traversal);
         if (!bind_data.counts) {
-            bind_data.counts = std::make_shared<GraphArCounts>(bind_data.edge_info, *bind_data.graph_info);
+            bind_data.counts =
+                std::make_shared<GraphArCounts>(bind_data.allocator, bind_data.edge_info, *bind_data.graph_info);
         }
     }
 

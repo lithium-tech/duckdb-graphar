@@ -22,13 +22,6 @@ struct ChunkTask {
     RowRanges ranges;
 };
 
-inline int64_t CheckedRangeLength(int64_t begin, int64_t end) {
-    if (begin < 0 || end < begin) {
-        throw std::invalid_argument("Invalid GraphAr adjacency range");
-    }
-    return end - begin;
-}
-
 // A resumable partition cursor. Pull supplies ordered partition-relative ranges on demand.
 // Retain at most one mapped range beyond the next physical file, even for a huge CSR run.
 class PhysicalPartition {
@@ -63,10 +56,7 @@ public:
         auto refill = [&] {
             while (current.first == current.second && !exhausted) {
                 exhausted = !pull(current);
-                if (exhausted)
-                    current = {0, 0};
-                else
-                    CheckedRangeLength(current.first, current.second);
+                if (exhausted) current = {0, 0};
             }
             return current.first != current.second;
         };

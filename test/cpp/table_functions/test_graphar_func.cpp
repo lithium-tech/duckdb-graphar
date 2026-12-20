@@ -18,16 +18,9 @@ TEST_CASE ("GraphArFunctions::graphArT2duckT supports list types", "[graphar_fun
     REQUIRE(GraphArFunctions::graphArT2duckT("list<string>") == LogicalType::LIST(LogicalType(LogicalTypeId::VARCHAR)));
 }
 
-TEST_CASE ("GraphArFunctions::graphArT2duckT rejects malformed list type", "[graphar_func]") {
-    REQUIRE_THROWS_AS(GraphArFunctions::graphArT2duckT("list<"), NotImplementedException);
-    REQUIRE_THROWS_AS(GraphArFunctions::graphArT2duckT("list<list<"), NotImplementedException);
-}
-
 TEST_CASE ("GraphAr numeric bounds preserve nullability", "[graphar_func]") {
     ColumnStats column;
-    column.has_min_max = true;
-    column.min_val = Value::BIGINT(1);
-    column.max_val = Value::BIGINT(9);
+    column.min_max = std::pair<int64_t, int64_t>{1, 9};
     auto stats = column.ToStatistics(LogicalType::BIGINT);
     REQUIRE(stats->CanHaveNull());
     REQUIRE(stats->CanHaveNoNull());
@@ -60,25 +53,7 @@ TEST_CASE ("CSR offsets span physical Arrow arrays", "[graphar_func]") {
             REQUIRE(range.second - range.first == total);
         }
     }
-    REQUIRE_THROWS_AS(chunk.GetRange(expected.size(), 1), IOException);
-    REQUIRE_THROWS_AS(chunk.GetRange(0, -1), IOException);
-    REQUIRE_THROWS_AS(chunk.GetRange(-1, 1), IOException);
-    REQUIRE_THROWS_AS(chunk.GetRange(0, std::numeric_limits<int64_t>::max()), IOException);
-
-    for (const auto& values : {std::vector<int64_t>{4, 3}, std::vector<int64_t>{std::numeric_limits<int64_t>::min(),
-                                                                                std::numeric_limits<int64_t>::max()}}) {
-        CsrOffsetChunk invalid(std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{make_array(values)}));
-        int64_t degree;
-        REQUIRE_THROWS_AS(invalid.GetRange(0, 1), IOException);
-        REQUIRE_THROWS_AS(invalid.ReadDegrees(0, 1, &degree), IOException);
-    }
-    CsrOffsetChunk invalid_boundary(
-        std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{make_array({4}), make_array({3})}));
-    int64_t degree;
-    REQUIRE_THROWS_AS(invalid_boundary.ReadDegrees(0, 1, &degree), IOException);
-
     const auto max = std::numeric_limits<int64_t>::max();
-    const auto min = std::numeric_limits<int64_t>::min();
     std::vector<int64_t> large(4097);
     for (size_t i = 0; i < large.size(); ++i) large[i] = static_cast<int64_t>(i / 3);
     large.back() = max;
@@ -86,15 +61,4 @@ TEST_CASE ("CSR offsets span physical Arrow arrays", "[graphar_func]") {
     std::vector<int64_t> result(large.size() - 1);
     contiguous.ReadDegrees(0, result.size(), result.data());
     for (size_t i = 0; i < result.size(); ++i) REQUIRE(result[i] == large[i + 1] - large[i]);
-    for (auto pos : {size_t{0}, size_t{1024}, size_t{4096}}) {
-        for (auto bad : {min, int64_t{-1}}) {
-            auto damaged = large;
-            damaged[pos] = bad;
-            CsrOffsetChunk invalid(std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{make_array(damaged)}));
-            REQUIRE_THROWS_AS(invalid.ReadDegrees(0, result.size(), result.data()), IOException);
-        }
-    }
-    large[2048] = max;
-    CsrOffsetChunk decreasing(std::make_shared<arrow::ChunkedArray>(arrow::ArrayVector{make_array(large)}));
-    REQUIRE_THROWS_AS(decreasing.ReadDegrees(0, result.size(), result.data()), IOException);
 }

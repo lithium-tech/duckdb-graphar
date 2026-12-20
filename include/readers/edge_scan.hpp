@@ -3,6 +3,7 @@
 #include "readers/adjacency_frontier.hpp"
 #include "readers/native_parquet_scan.hpp"
 #include "readers/offset_reader.hpp"
+#include "readers/partition_scan_queue.hpp"
 #include "readers/scan_memory.hpp"
 #include "readers/scan_spec.hpp"
 #include "utils/benchmark.hpp"
@@ -34,6 +35,7 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <string_view>
 
 namespace duckdb {
 namespace graphar_scan {
@@ -58,7 +60,7 @@ public:
     GraphScanLayout(ClientContext& context, const std::shared_ptr<graphar::EdgeInfo>& info,
                     const std::string& graph_prefix, graphar::AdjListType layout, const vector<LogicalType>& types,
                     const vector<std::string>& names, const vector<column_t>& output_columns,
-                    const vector<column_t>& predicate_columns, const Expression* filter, bool need_frontier,
+                    const vector<column_t>& predicate_columns, unique_ptr<Expression> filter, bool need_frontier,
                     bool topology_only = false, std::shared_ptr<ScanMemoryResource> scan_memory = nullptr)
         : memory(scan_memory ? std::move(scan_memory) : std::make_shared<ScanMemoryResource>(context)),
           edge_info(info),
@@ -68,7 +70,7 @@ public:
                                     layout == graphar::AdjListType::unordered_by_source
                                 ? info->GetSrcChunkSize()
                                 : info->GetDstChunkSize()) {
-        InitializeProjection(types, output_columns, predicate_columns, filter, need_frontier);
+        InitializeProjection(types, output_columns, predicate_columns, std::move(filter), need_frontier);
         AddGroup(context, 0, 2, nullptr, info->GetAdjacentList(layout)->GetFileType(), names, predicate_columns.size(),
                  topology_only);
         AddProperties(context, info->GetPropertyGroups(), 2, types.size(), names, predicate_columns.size());
@@ -78,12 +80,12 @@ public:
     GraphScanLayout(ClientContext& context, const std::shared_ptr<graphar::VertexInfo>& info,
                     const std::string& graph_prefix, const vector<LogicalType>& types, const vector<std::string>& names,
                     const vector<column_t>& output_columns, const vector<column_t>& predicate_columns,
-                    const Expression* filter, std::shared_ptr<ScanMemoryResource> scan_memory = nullptr)
+                    unique_ptr<Expression> filter, std::shared_ptr<ScanMemoryResource> scan_memory = nullptr)
         : memory(scan_memory ? std::move(scan_memory) : std::make_shared<ScanMemoryResource>(context)),
           vertex_info(info),
           prefix(graph_prefix),
           vertex_chunk_size(info->GetChunkSize()) {
-        InitializeProjection(types, output_columns, predicate_columns, filter, false);
+        InitializeProjection(types, output_columns, predicate_columns, std::move(filter), false);
         AddProperties(context, info->GetPropertyGroups(), 1, types.size(), names, predicate_columns.size());
         if (predicate && !predicate->IsVolatile() && !predicate->CanThrow()) AddTraversalFilters(*predicate);
     }
@@ -93,7 +95,7 @@ public:
             context, edge_info->GetAdjacentList(adjacency)->GetFileType(), parquet_function);
     }
 
-    std::string LayoutName() const {
+    const char* LayoutName() const {
         if (vertex_info) return "vertex";
         switch (adjacency) {
             case graphar::AdjListType::ordered_by_source:
@@ -108,18 +110,18 @@ public:
         return "unknown";
     }
 
-    std::string BackendName() const {
-        std::string name;
+    const char* BackendName() const {
+        std::string_view name;
         for (const auto& group : groups) {
-            const std::string backend = !group.use_duck                                 ? "Arrow"
-                                        : group.file_type == graphar::FileType::PARQUET ? "native Parquet"
-                                                                                        : "DuckDB CSV";
+            const std::string_view backend = !group.use_duck                                 ? "Arrow"
+                                             : group.file_type == graphar::FileType::PARQUET ? "native Parquet"
+                                                                                             : "DuckDB CSV";
             if (name.empty())
                 name = backend;
             else if (name != backend)
                 return "mixed";
         }
-        return name.empty() ? "metadata" : name;
+        return name.empty() ? "metadata" : name.data();
     }
 
     graphar::Result<std::string> GetGroupPath(const GroupProjection& group, const ChunkTask& task) const {
@@ -134,12 +136,8 @@ public:
                                                    const ChunkTask& task) const {
         auto path = GetGroupPath(group, task);
         if (path.has_error()) throw IOException(path.status().message());
-        auto file = std::make_shared<NativeParquetFile>(context, parquet_function, prefix + path.value(), group.names,
-                                                        NativeParquetFile::Purpose::DATA, memory.get());
-        if (task.ranges.back().second > file->row_count) {
-            throw IOException("GraphAr physical chunk ended before its CSR range");
-        }
-        return file;
+        return std::make_shared<NativeParquetFile>(context, parquet_function, prefix + path.value(), group.names,
+                                                   NativeParquetFile::Purpose::DATA, memory.get());
     }
 
     bool GroupActive(const GroupProjection& group, bool root_task) const {
@@ -163,6 +161,8 @@ public:
         return file;
     }
 
+    // Prune before sharing Parquet metadata between split tasks; their scan windows
+    // are already set and no longer require mutable statistics processing.
     void PruneTask(ClientContext& context, ScanTask& task, bool root_task) const {
         if (!task.scan_windows.empty()) return;
         task.scan_windows = CoverWindows(task.ranges, STANDARD_VECTOR_SIZE);
@@ -313,9 +313,10 @@ private:
     }
 
     void InitializeProjection(const vector<LogicalType>& types, const vector<column_t>& output_columns,
-                              const vector<column_t>& predicate_columns, const Expression* filter, bool need_frontier) {
+                              const vector<column_t>& predicate_columns, unique_ptr<Expression> filter,
+                              bool need_frontier) {
         if (!prefix.empty() && prefix.back() != '/') prefix += '/';
-        if (filter) predicate = filter->Copy();
+        predicate = std::move(filter);
         // Bound predicate references index the prefix of scan_columns.
         scan_columns = predicate_columns;
         for (auto col : output_columns) output_mapping.push_back(AddColumn(scan_columns, col));
@@ -365,7 +366,7 @@ private:
         if (group.columns.empty()) return;
         group.frontier_only =
             frontier_column && group.destinations.size() == 1 && group.destinations.front() == *frontier_column;
-        // two_hop historically supported DuckDB CSV scans as well.
+        // Explicit DuckDB mode also supports CSV topology in two_hop.
         group.use_duck = topology_only && file_type == graphar::FileType::CSV &&
                                  GraphArSettings::internal_reader_type(context) == "duckdb"
                              ? true
@@ -379,7 +380,7 @@ private:
                 if (i) sql << ", ";
                 sql << KeywordHelper::WriteQuotedAndEscaped(group.names[i], '"');
             }
-            sql << " FROM read_csv($1, header=true) LIMIT $3 OFFSET $2";
+            sql << " FROM read_csv($1, header=true, parallel=false) LIMIT $3 OFFSET $2";
             group.sql = sql.str();
         }
         groups.push_back(std::move(group));
@@ -398,7 +399,7 @@ public:
             native = std::make_unique<NativeParquetCursor>(execution, global.GetParquet(context, task, group_index),
                                                            task.scan_windows, start);
             current = make_uniq<DataChunk>();
-            current->Initialize(context, native->types);
+            current->Initialize(BufferAllocator::Get(context), native->types);
             current_offset = current->size();
             return;
         }
@@ -421,7 +422,7 @@ public:
             if (!filesystem) {
                 auto fs = graphar::FileSystemFromUriOrPath(global.prefix, &fs_prefix);
                 if (fs.has_error()) throw IOException(fs.status().message());
-                filesystem = fs.value();
+                filesystem = std::move(fs).value();
             }
             graphar::util::FilterOptions options;
             auto names = group.names;
@@ -429,11 +430,7 @@ public:
             auto table = filesystem->ReadFileToTable(fs_prefix + relative_path.value(), group.file_type, options);
             context.InterruptCheck();
             if (table.has_error()) throw IOException(table.status().message());
-            arrow_table = table.value();
-            // Arrow Slice() may truncate an out-of-range slice.
-            if (arrow_table->num_rows() < end) {
-                throw IOException("GraphAr physical chunk ended before its CSR range");
-            }
+            arrow_table = std::move(table).value();
             for (idx_t i = 0; i < group.columns.size(); ++i) {
                 auto type = arrow_table->column(i)->type();
                 if (group.property_group) {
@@ -495,7 +492,7 @@ public:
             auto types = current->GetTypes();
             types.resize(group.columns.size());
             combined = make_uniq<DataChunk>();
-            combined->Initialize(context, types);
+            combined->Initialize(BufferAllocator::Get(context), types);
         } else {
             combined->Reset();
         }
@@ -576,7 +573,7 @@ private:
 
 class GraphScanLocal final : public LocalTableFunctionState {
 public:
-    GraphScanLocal(ExecutionContext& execution, GraphScanLayout& global)
+    GraphScanLocal(ExecutionContext& execution, GraphScanLayout& global, std::optional<uint64_t> domain = std::nullopt)
         : execution(execution),
           layout(global),
           memory(global.memory),
@@ -585,14 +582,16 @@ public:
           connections(global.groups.size()),
           cursors(global.groups.size()),
           task(memory.get()),
-          neighbors(global.vertex_chunk_size, memory.get()) {}
+          neighbors(global.vertex_chunk_size, memory.get(), domain) {}
 
     template <class Global>
     void Execute(ClientContext& context, Global& global, TableFunctionInput& input, DataChunk& output) {
         while (true) {
             if (!has_task) {
                 context.InterruptCheck();
-                if (!global.Acquire(context, task, input, task_id)) {
+                const auto result = global.Acquire(context, task, input, task_id);
+                if (result != PartitionAcquireResult::READY) {
+                    if (result == PartitionAcquireResult::BLOCKED) input.async_result = AsyncResultType::BLOCKED;
                     output.SetChildCardinality(0);
                     return;
                 }
@@ -614,7 +613,7 @@ private:
         if (task.ranges.empty()) return;
         // Workers without a task need no vector buffers or expression executor.
         if (!initialized) {
-            scan.Initialize(context, global.scan_types);
+            scan.Initialize(BufferAllocator::Get(context), global.scan_types);
             initialized = true;
             candidate_selection.Initialize(STANDARD_VECTOR_SIZE);
             if (global.excluded) mask_selection.Initialize(STANDARD_VECTOR_SIZE);
@@ -691,9 +690,6 @@ private:
                         for (idx_t j = 0; j < selected; ++j) {
                             const auto row = selected == count ? j : native_selection.get_index(j);
                             const auto index = endpoints.sel->get_index(row);
-                            if (!endpoints.validity.RowIsValid(index)) {
-                                throw IOException("GraphAr traversal endpoint cannot be NULL");
-                            }
                             if (!membership.Contains(values[index])) mask_selection.set_index(kept++, row);
                         }
                         selected = kept;
@@ -741,14 +737,6 @@ private:
             if (root_task) {
                 UnifiedVectorFormat dst;
                 scan.data[global.next_vertex_index].ToUnifiedFormat(dst);
-                // GraphAr writer validation does not guarantee non-NULL endpoint IDs.
-                if (!global.excluded && dst.validity.CanHaveNull()) {
-                    for (idx_t i = 0; i < selected; ++i) {
-                        if (!dst.validity.RowIsValid(dst.sel->get_index(i))) {
-                            throw IOException("GraphAr traversal endpoint cannot be NULL");
-                        }
-                    }
-                }
                 const auto* values = UnifiedVectorFormat::GetData<int64_t>(dst);
                 ChunkFrontier::Inserter insert(neighbors);
                 for (idx_t i = 0; i < selected; ++i) {
@@ -839,8 +827,8 @@ private:
     ExecutionContext execution;
     GraphScanLayout& layout;
     const std::shared_ptr<ScanMemoryResource> memory;
-    std::string layout_name;
-    std::string backend_name;
+    const char* const layout_name;
+    const char* const backend_name;
     OperatorMetrics metrics;
     // Selective planning is performed by the same DuckDB workers as scanning.
     std::optional<VidMembershipPruner> planning_membership;

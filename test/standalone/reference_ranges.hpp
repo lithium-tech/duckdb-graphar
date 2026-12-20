@@ -9,7 +9,7 @@ namespace duckdb::graphar_scan {
 template <class Check>
 inline void AppendReferenceRange(std::vector<ChunkTask>& tasks, int64_t vertex_chunk, int64_t chunk_size, int64_t begin,
                         int64_t end, Check check) {
-    auto remaining = CheckedRangeLength(begin, end);
+    auto remaining = end - begin;
     while (remaining > 0) {
         check();
         const auto edge_chunk = begin / chunk_size;
