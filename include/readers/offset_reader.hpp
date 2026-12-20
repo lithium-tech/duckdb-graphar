@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <utility>
 #include <variant>
 
@@ -93,7 +94,8 @@ public:
           length(file->row_count) {}
 
     std::pair<int64_t, int64_t> GetRange(int64_t start, int64_t count, OperatorMetrics& metrics) {
-        const auto begin = ValueAt(start, metrics);
+        // GraphAr offsets are relative to the vertex partition; offset[0] is always zero.
+        const auto begin = start == 0 ? 0 : ValueAt(start, metrics);
         const auto end = ValueAt(start + count, metrics);
         return {begin, end};
     }
@@ -137,12 +139,16 @@ private:
             if (!file->row_groups.empty() && (group == file->row_groups.end() || row < group->first)) {
                 throw IOException("GraphAr physical offset row is missing");
             }
-            batch.Destroy();
+            if (cursor) batch.Reset();
             cursor.reset();
             active_group = file->row_groups.empty() ? graphar_scan::RowRange{0, length} : *group;
             cursor = std::make_unique<graphar_scan::NativeParquetCursor>(
-                execution, file, graphar_scan::RowRanges({active_group}, file->row_groups.get_allocator()), row);
-            batch.Initialize(BufferAllocator::Get(context), cursor->types);
+                execution, file, std::span<const graphar_scan::RowRange>(&active_group, 1), row);
+            // Within one file only the optional row-group-number column can change the projection.
+            if (batch.ColumnCount() != cursor->types.size()) {
+                batch.Destroy();
+                batch.Initialize(BufferAllocator::Get(context), cursor->types);
+            }
         }
         while (true) {
             first_row = cursor->Fetch(context, batch);

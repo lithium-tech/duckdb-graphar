@@ -14,9 +14,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
+#include <future>
 #include <type_traits>
 
 TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserves edge multisets",
@@ -737,30 +739,33 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
     query("RESET enable_profiling");
 }
 
-TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows preserve physical rows and metrics",
-                 "[two_hop][read_hop][read_edges]") {
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop selective ranges preserve physical rows and metrics",
+                 "[two_hop][read_hop][read_hop_filtered][read_edges]") {
     using namespace duckdb;
     using namespace duckdb::graphar_scan;
     const int64_t width = STANDARD_VECTOR_SIZE;
     const int64_t count = 2 * width + 1;
+    const int64_t middle = 3 * width / 4;
     std::vector<VertexData> vertices;
-    for (int64_t vid = 0; vid < 4; ++vid) {
+    for (int64_t vid = 0; vid < 5; ++vid) {
         vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
     }
     std::vector<EdgeData> edges;
     for (int64_t i = 0; i < count; ++i) {
-        const int64_t vid = i == 0 ? 0 : (i == count - 1 ? 2 : 1);
+        const int64_t vid = i == 0 ? 0 : i < middle ? 1 : i < middle + 3 ? 2 : i == count - 1 ? 4 : 3;
         edges.emplace_back(vid, vid,
                            std::unordered_map<std::string, PropertyValue>{
-                               {"weight", i}, {"label", std::string(80, 'x') + std::to_string(i)}});
+                               {"weight", i}, {"label", std::string(80, 'x') + std::to_string(i)}, {"marker", i}});
     }
-    EdgesSchema schema("Person", "knows", "Person", count, true,
-                       {{"weight", "int64", false, false}, {"label", "string", false, false}}, edges, 4);
+    EdgesSchema schema(
+        "Person", "knows", "Person", count, true,
+        {{"weight", "int64", false, false}, {"label", "string", false, false}, {"marker", "int64", false, false}},
+        edges, 5);
     schema.split_property_groups = true;
     schema.adjacency_types = {graphar::AdjListType::ordered_by_source};
     const auto folder =
-        CreateTestGraph("trimmed_windows", {{"Person", 4, {{"id", "int64", false, true}}, vertices}}, {schema});
-    const auto path = folder + "/trimmed_windows.graph.yaml";
+        CreateTestGraph("selective_ranges", {{"Person", 5, {{"id", "int64", false, true}}, vertices}}, {schema});
+    const auto path = folder + "/selective_ranges.graph.yaml";
     (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
     (void)ExtensionHelper::LoadExtension(db, "parquet");
     auto graph_result = graphar::GraphInfo::Load(path);
@@ -782,12 +787,13 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
                            .build();
         REQUIRE(fs->WriteTableToFile(table.value(), graphar::FileType::PARQUET, physical, options).ok());
     };
-    rewrite(edge->GetAdjListOffsetFilePath(0, adjacency).value(), 5);
+    rewrite(edge->GetAdjListOffsetFilePath(0, adjacency).value(), 6);
     rewrite(edge->GetAdjListFilePath(0, 0, adjacency).value(), width / 2);
     const auto weight_path = edge->GetPropertyFilePath(edge->GetPropertyGroups()[0], adjacency, 0, 0).value();
     const auto weight_group_width = width / 8;
     rewrite(weight_path, weight_group_width);
     rewrite(edge->GetPropertyFilePath(edge->GetPropertyGroups()[1], adjacency, 0, 0).value(), width / 4);
+    rewrite(edge->GetPropertyFilePath(edge->GetPropertyGroups()[2], adjacency, 0, 0).value(), 2 * width);
     auto query = [&](const std::string& sql) {
         auto result = conn.Query(sql);
         INFO(sql);
@@ -797,14 +803,15 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
     query("SET graphar_internal_reader_type='auto'");
     query("SET GLOBAL preserve_insertion_order=false");
     query("SET enable_profiling='no_output'");
-    const std::string args = "('" + path + "',src='Person',type='knows',dst='Person',vids=[0,2])";
+    const std::string args = "('" + path + "',src='Person',type='knows',dst='Person',vids=[0,2,4])";
     const auto expected = "SELECT i AS weight,repeat('x',80)||i::VARCHAR AS label FROM (VALUES (0::BIGINT),(" +
-                          std::to_string(count - 1) + "::BIGINT)) t(i)";
+                          std::to_string(middle) + "),(" + std::to_string(middle + 1) + "),(" +
+                          std::to_string(middle + 2) + "),(" + std::to_string(count - 1) + ")) t(i)";
     conn.ForceParallelism();
     for (auto threads : {1, 4}) {
         query("SET threads=" + std::to_string(threads));
         auto result = query("SELECT weight,label FROM read_hop" + args);
-        REQUIRE(result->Collection().Count() == 2);
+        REQUIRE(result->Collection().Count() == 5);
         idx_t planned = 0, scanned = 0;
         QueryProfiler::Get(*conn.context)
             .GetFinalizedProfileUnderLock(
@@ -820,9 +827,9 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
                     };
                     visit(visit, *root);
                 });
-        // Both endpoint ranges touch distinct groups in each data stream and share one CSR group.
+        // Three selected ranges touch distinct groups in each data stream and share one CSR group.
         constexpr idx_t data_streams = 3;
-        constexpr idx_t expected_groups = 2 * data_streams + 1;
+        constexpr idx_t expected_groups = 3 * data_streams + 1;
         REQUIRE(planned > 0);
         REQUIRE(planned <= expected_groups);
         REQUIRE(scanned <= expected_groups);
@@ -834,12 +841,75 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop trimmed windows pres
     }
     query("RESET enable_profiling");
 
+    // Candidate ranges within a single vector span cross gaps containing whole row groups.
+    // Evaluate the traversal predicate on compact candidates, then align late string properties.
+    const auto fragmented_args = "('" + path +
+                                 "',src='Person',type='knows',dst='Person',vids=[0,2,4],"
+                                 "edge_filter='weight % 4 = 0 OR weight = " +
+                                 std::to_string(middle + 1) + "')";
+    const auto fragmented_expected =
+        "SELECT vid AS src,vid AS dst,i AS weight,repeat('x',80)||i::VARCHAR AS label FROM (VALUES "
+        "(0::BIGINT,0::BIGINT),(2," +
+        std::to_string(middle) + "),(2," + std::to_string(middle + 1) + "),(2," + std::to_string(middle + 2) + "),(4," +
+        std::to_string(count - 1) +
+        ")) t(vid,i) "
+        "WHERE i % 4 = 0 OR i = " +
+        std::to_string(middle + 1);
+    const auto dense_args = "('" + path +
+                            "',src='Person',type='knows',dst='Person',vids=[1,3],"
+                            "edge_filter='weight % 17 = 0')";
+    const auto dense_expected = "SELECT CASE WHEN i < " + std::to_string(middle) +
+                                " THEN 1 ELSE 3 END AS src,src AS dst,i AS weight,repeat('x',80)||i::VARCHAR AS label "
+                                "FROM range(1," +
+                                std::to_string(count - 1) + ") t(i) WHERE (i < " + std::to_string(middle) +
+                                " OR i >= " + std::to_string(middle + 3) + ") AND i % 17 = 0";
+    // A wide predicate group and narrow output groups: only one of the fragmented candidates survives.
+    const auto late_args = "('" + path +
+                           "',src='Person',type='knows',dst='Person',vids=[0,2,4],"
+                           "edge_filter='marker % " +
+                           std::to_string(middle + 1) + " = 0 AND marker <> 0')";
+    const auto late_expected = "SELECT 2::BIGINT AS src,2::BIGINT AS dst," + std::to_string(middle + 1) +
+                               "::BIGINT AS weight,repeat('x',80)||weight::VARCHAR AS label";
+    // Two dense surviving row-group intervals separated by a rejected interval.
+    const auto pruned_predicate = "weight < " + std::to_string(weight_group_width) + " OR weight BETWEEN " +
+                                  std::to_string(width / 2) + " AND " +
+                                  std::to_string(width / 2 + weight_group_width - 1);
+    const auto pruned_expected = "SELECT weight,repeat('x',80)||weight::VARCHAR AS label FROM range(" +
+                                 std::to_string(count) + ") t(weight) WHERE " + pruned_predicate;
+    for (auto threads : {1, 4}) {
+        query("SET threads=" + std::to_string(threads));
+        for (const auto& reader : {"duckdb", "arrow"}) {
+            query(std::string("SET graphar_internal_reader_type='") + reader + "'");
+            auto check = [&](const std::string& args, const std::string& expected) {
+                auto diff = query(
+                    "WITH got AS (SELECT _graphArSrcIndex AS src,_graphArDstIndex AS dst,weight,label "
+                    "FROM read_hop_filtered" +
+                    args + "), wanted AS (" + expected +
+                    ") "
+                    "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
+                    "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))");
+                REQUIRE(diff->Collection().GetValue(0, 0).GetValue<int64_t>() == 0);
+            };
+            check(fragmented_args, fragmented_expected);
+            check(dense_args, dense_expected);
+            check(late_args, late_expected);
+            auto pruned = query("WITH got AS (SELECT weight,label FROM read_edges('" + path +
+                                "',src='Person',type='knows',dst='Person') WHERE " + pruned_predicate +
+                                "), wanted AS (" + pruned_expected +
+                                ") "
+                                "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
+                                "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))");
+            REQUIRE(pruned->Collection().GetValue(0, 0).GetValue<int64_t>() == 0);
+        }
+    }
+    query("SET graphar_internal_reader_type='auto'");
+
     // A contiguous subset of row groups must preserve the same physical rows as a full scan.
     query("SET threads=1");
     auto contiguous = query("WITH got AS (SELECT weight FROM read_edges('" + path +
                             "',src='Person',type='knows',dst='Person') WHERE _graphArSrcIndex=1), "
                             "wanted AS (SELECT range AS weight FROM range(1," +
-                            std::to_string(count - 1) +
+                            std::to_string(middle) +
                             ")) "
                             "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
                             "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))");
@@ -1234,4 +1304,90 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Nullable physical properties pre
                 "SELECT * FROM nullable_vertices WHERE vid BETWEEN 0 AND 3 AND weight IS NULL");
         }
     }
+}
+
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans preserve database instance isolation",
+                 "[graphar_schema][two_hop][degree]") {
+    using namespace duckdb;
+    const int64_t vertex_count = 8;
+    std::vector<VertexData> vertices;
+    for (int64_t vid = 0; vid < vertex_count; ++vid) {
+        vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
+    }
+    auto create_graph = [&](const std::string& name, int64_t neighbor, int64_t root_degree) {
+        std::vector<EdgeData> edges;
+        auto add = [&](int64_t src, int64_t dst, int64_t weight) {
+            edges.emplace_back(src, dst, std::unordered_map<std::string, PropertyValue>{{"weight", weight}});
+        };
+        for (int64_t weight = 1; weight <= root_degree; ++weight) add(0, neighbor, weight);
+        add(neighbor, neighbor + 1, root_degree + 1);
+        add(6, 7, root_degree + 2);
+        EdgesSchema schema("Person", "knows", "Person", root_degree + 1, true, {{"weight", "int64", false, false}},
+                           std::move(edges), vertex_count);
+        const auto folder = CreateTestGraph(name, {{"Person", 2, {{"id", "int64", false, true}}, vertices}}, {schema});
+        return folder + "/" + name + ".graph.yaml";
+    };
+    const int64_t first_degree = 2 * STANDARD_VECTOR_SIZE + 17;
+    const int64_t second_degree = 2 * STANDARD_VECTOR_SIZE + 31;
+    const auto first_path = create_graph("instance_first", 1, first_degree);
+    const auto second_path = create_graph("instance_second", 3, second_degree);
+    auto prepare = [&](Connection& con, const std::string& path, int64_t neighbor, int64_t root_degree,
+                       const char* mode, int threads) {
+        con.Query("SET threads=" + std::to_string(threads))->ThrowIfError();
+        con.Query(std::string("SET graphar_internal_reader_type='") + mode + "'")->ThrowIfError();
+        con.ForceParallelism();
+        con.Query("ATTACH '" + path + "' AS shared_graph (TYPE duckdb_graphar)")->ThrowIfError();
+        con.Query("CREATE TEMP TABLE reference_edges AS SELECT 0::BIGINT AS src," + std::to_string(neighbor) +
+                  "::BIGINT AS dst,range AS weight FROM range(1," + std::to_string(root_degree + 1) + ") UNION ALL " +
+                  "SELECT " + std::to_string(neighbor) + "," + std::to_string(neighbor + 1) + "," +
+                  std::to_string(root_degree + 1) + " UNION ALL SELECT 6,7," + std::to_string(root_degree + 2))
+            ->ThrowIfError();
+    };
+    auto verify = [&](Connection& con, const std::string& path) {
+        const std::string table = "shared_graph.main.Person_knows_Person";
+        const std::string args = "('" + path + "', src='Person', type='knows', dst='Person'";
+        auto difference = [&](const std::string& actual, const std::string& expected) {
+            auto result = con.Query("WITH got AS (" + actual + "), wanted AS (" + expected +
+                                    ") "
+                                    "SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
+                                    "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))");
+            result->ThrowIfError();
+            return result->Collection().GetValue(0, 0).GetValue<int64_t>();
+        };
+        return std::array<int64_t, 4>{
+            difference("SELECT _graphArSrcIndex,_graphArDstIndex,weight FROM " + table,
+                       "SELECT src,dst,weight FROM reference_edges"),
+            difference("SELECT e._graphArSrcIndex,e._graphArDstIndex,e.weight FROM " + table +
+                           " e JOIN (SELECT DISTINCT dst AS vid FROM reference_edges WHERE src=0) k "
+                           "ON e._graphArSrcIndex=k.vid",
+                       "SELECT src,dst,weight FROM reference_edges WHERE src IN "
+                       "(SELECT dst FROM reference_edges WHERE src=0)"),
+            difference("SELECT _graphArSrcIndex,_graphArDstIndex,weight FROM "
+                       "read_hop('Person_knows_Person', catalog='shared_graph', vid=0)",
+                       "SELECT src,dst,weight FROM reference_edges WHERE src=0 OR src IN "
+                       "(SELECT dst FROM reference_edges WHERE src=0)"),
+            difference("SELECT _graphArVertexIndex,out_degree,in_degree FROM degree" + args + ")",
+                       "SELECT vid,(SELECT count(*) FROM reference_edges WHERE src=vid),"
+                       "(SELECT count(*) FROM reference_edges WHERE dst=vid) FROM range(" +
+                           std::to_string(vertex_count) + ") v(vid)")};
+    };
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    prepare(conn, first_path, 1, first_degree, "auto", 4);
+    const std::array<int64_t, 4> expected{};
+    {
+        DuckDB other(nullptr);
+        Connection second(other);
+        (void)ExtensionHelper::LoadExtension(other, "duckdb_graphar");
+        prepare(second, second_path, 3, second_degree, "duckdb", 2);
+        std::barrier gate(2);
+        auto first = std::async(std::launch::async, [&] {
+            gate.arrive_and_wait();
+            return verify(conn, first_path);
+        });
+        gate.arrive_and_wait();
+        const auto result = verify(second, second_path);
+        REQUIRE(first.get() == expected);
+        REQUIRE(result == expected);
+    }
+    REQUIRE(verify(conn, first_path) == expected);
 }

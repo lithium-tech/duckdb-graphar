@@ -26,6 +26,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 
 namespace duckdb::graphar_scan {
 
@@ -112,14 +113,14 @@ public:
         if (purpose != Purpose::DATA || row_groups.empty()) partition_stats = vector<PartitionStatistics>();
     }
 
-    bool PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
-                     const ExpressionFilter& filter, RowRanges& ranges, RowRanges& windows) const {
+    void PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
+                     const ExpressionFilter& filter, RowRanges& ranges) const {
         // Parquet min/max alone do not describe NaN or a conversion to another logical type.
         const auto& type = types[projection];
         if (partition_stats.empty() || row_groups.empty() || type != logical_type || type.IsNested() ||
             type.InternalType() == PhysicalType::FLOAT || type.InternalType() == PhysicalType::DOUBLE)
-            return false;
-        if (filter.expr->IsVolatile() || filter.expr->CanThrow()) return false;
+            return;
+        if (filter.expr->IsVolatile() || filter.expr->CanThrow()) return;
         RowRanges kept(ranges.get_allocator().resource());
         bool rejected = false;
         VisitIntersectingRowGroups(ranges, row_groups, 0, [&](size_t index) {
@@ -142,10 +143,8 @@ public:
                 kept.push_back(group);
             return true;
         });
-        if (!rejected) return false;
+        if (!rejected) return;
         ranges = IntersectRanges(ranges, kept);
-        windows = IntersectRanges(windows, kept);
-        return true;
     }
 
     // The single-file bind retains its metadata reader and synchronizes the one-time
@@ -165,8 +164,8 @@ public:
 
 class NativeParquetCursor {
 public:
-    NativeParquetCursor(ExecutionContext& execution, std::shared_ptr<NativeParquetFile> file, const RowRanges& windows,
-                        int64_t start)
+    NativeParquetCursor(ExecutionContext& execution, std::shared_ptr<NativeParquetFile> file,
+                        std::span<const RowRange> ranges, int64_t start)
         : file(std::move(file)), types(this->file->types) {
         auto& context = execution.client;
         auto columns = this->file->columns;
@@ -180,18 +179,17 @@ public:
             filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(
                                               ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(start)));
         }
-        if (windows.back().second < this->file->row_count) {
+        if (ranges.back().second < this->file->row_count) {
             filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(
-                                              ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(windows.back().second)));
+                                              ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(ranges.back().second)));
         }
         if (filters.HasFilter(row_index)) filter_indices.emplace_back(row_index.GetIndex());
         const auto& row_groups = this->file->row_groups;
         if (!row_groups.empty()) {
-            // A full-file window needs no row-group index vector or IN filter.
+            // A full-file range needs no row-group index vector or IN filter.
             // Empty groups must not contribute to the selected group count.
-            if (windows.size() == 1 && start <= row_groups.front().first &&
-                windows.front().first <= row_groups.front().first &&
-                windows.front().second >= row_groups.back().second &&
+            if (ranges.size() == 1 && start <= row_groups.front().first &&
+                ranges.front().first <= row_groups.front().first && ranges.front().second >= row_groups.back().second &&
                 std::all_of(row_groups.begin(), row_groups.end(),
                             [](const RowRange& group) { return group.first < group.second; })) {
                 planned_groups = row_groups.size();
@@ -213,7 +211,7 @@ public:
                         for (auto group = first; group <= last; ++group) values.push_back(Value::UBIGINT(group));
                     }
                 };
-                VisitIntersectingRowGroups(windows, row_groups, start, [&](size_t group) {
+                VisitIntersectingRowGroups(ranges, row_groups, start, [&](size_t group) {
                     if (!count) {
                         first = group;
                     } else if (group - last != 1) {
@@ -309,10 +307,10 @@ private:
 };
 
 struct ScanTask : ChunkTask {
-    explicit ScanTask(std::pmr::memory_resource* memory) : ChunkTask{0, 0, RowRanges(memory)}, scan_windows(memory) {}
-    explicit ScanTask(ChunkTask task) : ChunkTask(std::move(task)), scan_windows(ranges.get_allocator().resource()) {}
+    explicit ScanTask(std::pmr::memory_resource* memory) : ChunkTask{0, 0, RowRanges(memory)} {}
+    explicit ScanTask(ChunkTask task) : ChunkTask(std::move(task)) {}
     std::vector<std::shared_ptr<NativeParquetFile>> parquet_files;
-    RowRanges scan_windows;
+    bool pruned = false;
 };
 
 }  // namespace duckdb::graphar_scan
