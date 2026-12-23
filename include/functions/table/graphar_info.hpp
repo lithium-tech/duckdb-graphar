@@ -1,6 +1,6 @@
 #pragma once
 
-#include "functions/function_base.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <duckdb/function/function_set.hpp>
 #include <duckdb/function/table_function.hpp>
@@ -10,11 +10,13 @@
 
 namespace duckdb {
 
-class GraphArVersionData : public GraphArGlobalState {
+class GraphArVersionData : public GlobalTableFunctionState {
 public:
     GraphArVersionData() = default;
 
     std::atomic<bool> finished{false};
+    //! Timed points of init and execute; the function has no bind data.
+    GraphArTimings timings;
 };
 
 class GraphArInfo : public TableFunction {

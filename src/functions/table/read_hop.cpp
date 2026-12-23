@@ -58,7 +58,7 @@ unique_ptr<FunctionData> ReadHop::FinishBind(ClientContext& context, TableFuncti
 void ReadHop::SetTableFunctionParamsCommon(TableFunction& fun) {
     fun.init_global = InitWrapper;
     fun.init_local = InitLocalWrapper;
-    graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+    graphar_scan::HopScanGlobal::SetCommonParameters<ReadHopBindData>(fun);
     fun.filter_pushdown = false;
 }
 

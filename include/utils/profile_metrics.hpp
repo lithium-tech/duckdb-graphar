@@ -120,6 +120,11 @@ struct GraphArTimingTotals {
 
 //! Time and number of calls of every timed point of one bind data or global
 //! state. All threads of a scan add to the same counters.
+//!
+//! A table function that reports timings keeps one of these as a member of its
+//! bind data (mutable: the planning callbacks get a const bind data) and one in
+//! its global state, makes them the target of its callbacks with
+//! GraphArStageScope, and passes both to GraphArReportTimings in get_metrics.
 class GraphArTimings {
     struct alignas(64) Cell {
         std::atomic<int64_t> nanos{0};
@@ -324,12 +329,12 @@ private:
     MetricsTimer timer;
 };
 
-//! Adds the timed points of the bind data and the global state to the scan,
-//! and reports them as the query-level metrics graphar.<key>.
-void GraphArGetMetrics(TableFunctionGetMetricsInput& input);
-
-//! The same, after the reader metrics of the shared chunk-based scanner.
-void GraphArGetScanMetrics(TableFunctionGetMetricsInput& input);
+//! For the get_metrics callback of a table function: shows the timed points of
+//! the scan with its operator and adds them to the query-level metrics
+//! graphar.<key>. `bind` holds the points of the planning callbacks (bind,
+//! cardinality, statistics), `run` those of init and execute; either may be
+//! null. The operator keeps one value per key, so the two are summed.
+void GraphArReportTimings(TableFunctionGetMetricsInput& input, GraphArTimings* bind, GraphArTimings* run);
 
 //! Lists the query-level metrics in duckdb_available_metrics().
 void GraphArRegisterMetrics(ExtensionLoader& loader);

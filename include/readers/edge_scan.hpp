@@ -1,6 +1,5 @@
 #pragma once
 
-#include "functions/function_base.hpp"
 #include "readers/adjacency_frontier.hpp"
 #include "readers/native_parquet_scan.hpp"
 #include "readers/offset_reader.hpp"
@@ -9,6 +8,7 @@
 #include "readers/scan_spec.hpp"
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 #include "utils/type_info.hpp"
 
 #include <arrow/api.h>
@@ -274,6 +274,8 @@ public:
     std::vector<NativeFilter> native_filters;
     std::vector<idx_t> generated_filters;
     std::atomic<idx_t> profiled_row_groups_to_scan{0};
+    //! Timed points of init and execute, shared by every worker of the scan.
+    GraphArTimings timings;
 
 private:
     std::optional<idx_t> frontier_column;
@@ -928,6 +930,16 @@ public:
         result.total_row_groups_to_scan =
             state.layout.profiled_row_groups_to_scan.fetch_add(groups, std::memory_order_relaxed) + groups;
         state.metrics.ResetMetrics();
+    }
+
+    //! get_metrics of a function on this scanner: the reader metrics above, then
+    //! the timings of its bind data and of its scan.
+    template <class BindData, class Global>
+    static void GetScanMetrics(TableFunctionGetMetricsInput& input) {
+        GetMetrics(input);
+        auto* bind = input.bind_data ? &input.bind_data->Cast<BindData>().timings : nullptr;
+        auto* run = input.global_state ? &input.global_state->Cast<Global>().timings : nullptr;
+        GraphArReportTimings(input, bind, run);
     }
 
 private:

@@ -1,6 +1,5 @@
 #include "functions/table/shortest_path.hpp"
 
-#include "functions/function_base.hpp"
 #include "functions/table/read_base.hpp"
 #include "readers/adjacency_parents.hpp"
 #include "readers/scan_memory.hpp"
@@ -27,13 +26,15 @@
 namespace duckdb {
 namespace {
 
-struct ShortestPathBindData final : GraphArBindData {
+struct ShortestPathBindData final : TableFunctionData {
     std::string table_name;
     graphar::IdType start_id = 0;
     graphar::IdType end_id = 0;
     std::shared_ptr<graphar::EdgeInfo> edge_info;
     std::shared_ptr<graphar::GraphInfo> graph_info;
     std::shared_ptr<graphar::VertexInfo> vertex_info;
+    //! Timed points of bind, which gets a const bind data afterwards.
+    mutable GraphArTimings timings;
 
     unique_ptr<FunctionData> Copy() const override { return make_uniq<ShortestPathBindData>(*this); }
     bool Equals(const FunctionData& other_p) const override {
@@ -43,12 +44,20 @@ struct ShortestPathBindData final : GraphArBindData {
     }
 };
 
-struct ShortestPathGlobalState final : GraphArGlobalState {
+struct ShortestPathGlobalState final : GlobalTableFunctionState {
     explicit ShortestPathGlobalState(ClientContext& context) : memory(context), path(&memory) {}
     graphar_scan::ScanMemoryResource memory;
     std::pmr::vector<graphar::IdType> path;
     idx_t current_step = 0;
+    //! Timed points of init (the search) and execute.
+    GraphArTimings timings;
 };
+
+void ShortestPathMetrics(TableFunctionGetMetricsInput& input) {
+    auto* bind = input.bind_data ? &input.bind_data->Cast<ShortestPathBindData>().timings : nullptr;
+    auto* run = input.global_state ? &input.global_state->Cast<ShortestPathGlobalState>().timings : nullptr;
+    GraphArReportTimings(input, bind, run);
+}
 
 }  // namespace
 
@@ -351,7 +360,7 @@ TableFunction ShortestPath::GetFunction() {
     func.GetSignature().AddKeywordOnly("src", LogicalType::VARCHAR);
     func.GetSignature().AddKeywordOnly("type", LogicalType::VARCHAR);
     func.GetSignature().AddKeywordOnly("dst", LogicalType::VARCHAR);
-    func.get_metrics = GraphArGetMetrics;
+    func.get_metrics = ShortestPathMetrics;
     return func;
 }
 
@@ -363,7 +372,7 @@ TableFunctionSet ShortestPath::GetFunctions() {
     set.AddFunction(GetFunction());
     TableFunction func_catalog("", {LogicalType::BIGINT, LogicalType::BIGINT, LogicalType::VARCHAR}, Function,
                                BindCatalog, InitGlobal);
-    func_catalog.get_metrics = GraphArGetMetrics;
+    func_catalog.get_metrics = ShortestPathMetrics;
     set.AddFunction(func_catalog);
     return set;
 }

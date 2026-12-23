@@ -1,6 +1,5 @@
 #include "functions/table/degree.hpp"
 
-#include "functions/function_base.hpp"
 #include "readers/offset_reader.hpp"
 #include "readers/scan_spec.hpp"
 #include "utils/func.hpp"
@@ -24,12 +23,14 @@
 namespace duckdb {
 namespace {
 
-struct DegreeBindData final : GraphArBindData {
+struct DegreeBindData final : TableFunctionData {
     std::shared_ptr<graphar::GraphInfo> graph_info;
     std::shared_ptr<graphar::EdgeInfo> edge_info;
     int64_t vertex_count = 0;
     bool has_src = false;
     bool has_dst = false;
+    //! Timed points of bind and cardinality, which get a const bind data.
+    mutable GraphArTimings timings;
 
     unique_ptr<FunctionData> Copy() const override { return make_uniq<DegreeBindData>(*this); }
     bool Equals(const FunctionData& other_p) const override {
@@ -38,7 +39,7 @@ struct DegreeBindData final : GraphArBindData {
     }
 };
 
-struct DegreeScanState final : GraphArGlobalState {
+struct DegreeScanState final : GlobalTableFunctionState {
     explicit DegreeScanState(std::shared_ptr<graphar_scan::ScanMemoryResource> memory) : memory(std::move(memory)) {}
 
     idx_t MaxThreads() const override { return max_threads; }
@@ -60,6 +61,8 @@ struct DegreeScanState final : GraphArGlobalState {
     int64_t vertex_count = 0;
     bool runtime_membership = false;
     std::atomic<idx_t> reported_groups{0};
+    //! Timed points of init and execute, shared by every worker.
+    GraphArTimings timings;
 };
 
 struct DegreeScanLocal final : LocalTableFunctionState {
@@ -379,7 +382,7 @@ TableFunction Degree::GetFunction() {
         const auto groups = state.metrics.total_row_groups_to_scan;
         result.total_row_groups_to_scan = global.reported_groups.fetch_add(groups, std::memory_order_relaxed) + groups;
         state.metrics.ResetMetrics();
-        GraphArGetMetrics(input);
+        GraphArReportTimings(input, &input.bind_data->Cast<DegreeBindData>().timings, &global.timings);
     };
     degree.filter_pushdown = true;
     degree.filter_prune = true;

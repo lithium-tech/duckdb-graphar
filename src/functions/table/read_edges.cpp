@@ -105,7 +105,8 @@ static void InitFunction(TableFunction& read_edges) {
     read_edges.statistics = ReadEdges::GetStatistics;
     read_edges.cardinality = ReadEdges::Cardinality;
     read_edges.get_partition_data = ReadEdges::GetScanPartitionData;
-    read_edges.get_metrics = GraphArGetScanMetrics;
+    read_edges.get_metrics =
+        graphar_scan::GraphScanLocal::GetScanMetrics<ReadBindData, graphar_scan::EdgeTableScanGlobal>;
     read_edges.get_virtual_columns = graphar_scan::ScanVirtualColumns;
 }
 //-------------------------------------------------------------------

@@ -80,7 +80,7 @@ void TwoHop::Execute(ClientContext& context, TableFunctionInput& input, DataChun
 void TwoHop::SetTableFunctionParamsCommon(TableFunction& fun) {
     fun.init_global = Init;
     fun.init_local = InitLocal;
-    graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+    graphar_scan::HopScanGlobal::SetCommonParameters<TwoHopBindData>(fun);
 }
 
 //-------------------------------------------------------------------

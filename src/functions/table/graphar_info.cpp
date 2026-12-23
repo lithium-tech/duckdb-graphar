@@ -46,7 +46,10 @@ void GraphArInfo::Execute(ClientContext& context, TableFunctionInput& data_p, Da
 
 TableFunctionSet GraphArInfo::GetFunctions() {
     TableFunction information_f = TableFunction("graphar_info", {}, Execute, Bind, Init);
-    information_f.get_metrics = GraphArGetMetrics;
+    information_f.get_metrics = [](TableFunctionGetMetricsInput& input) {
+        if (!input.global_state) return;
+        GraphArReportTimings(input, nullptr, &input.global_state->Cast<GraphArVersionData>().timings);
+    };
     return TableFunctionSet(information_f);
 }
 

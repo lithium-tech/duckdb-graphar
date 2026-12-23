@@ -101,7 +101,7 @@ unique_ptr<FunctionData> ReadHopFiltered::FinishBind(ClientContext& context, Tab
 void ReadHopFiltered::SetTableFunctionParamsCommon(TableFunction& fun) {
     fun.init_global = InitWrapper;
     fun.init_local = InitLocal;
-    graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+    graphar_scan::HopScanGlobal::SetCommonParameters<ReadHopFilteredBindData>(fun);
     fun.filter_pushdown = false;
     fun.GetSignature().AddKeywordOnly("edge_filter", LogicalType::VARCHAR, Value());
 }

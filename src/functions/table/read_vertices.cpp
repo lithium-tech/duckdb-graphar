@@ -95,7 +95,8 @@ static void InitFunction(TableFunction& read_vertices) {
     read_vertices.statistics = ReadVertices::GetStatistics;
     read_vertices.cardinality = ReadVertices::Cardinality;
     read_vertices.get_partition_data = ReadVertices::GetScanPartitionData;
-    read_vertices.get_metrics = GraphArGetScanMetrics;
+    read_vertices.get_metrics =
+        graphar_scan::GraphScanLocal::GetScanMetrics<ReadBindData, graphar_scan::VertexTableScanGlobal>;
     read_vertices.get_virtual_columns = graphar_scan::ScanVirtualColumns;
 }
 //-------------------------------------------------------------------

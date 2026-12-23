@@ -1,9 +1,9 @@
 #pragma once
 
-#include "functions/function_base.hpp"
 #include "usage_analytics/system_info.h"
 #include "usage_analytics/usage_analytics.h"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 #include "utils/pua_init.hpp"
 #include "utils/type_info.hpp"
 
@@ -50,7 +50,7 @@ struct ColumnStats {
     }
 };
 
-class ReadBindData : public GraphArBindData {
+class ReadBindData : public TableFunctionData {
 public:
     // Catalog entries borrow the database allocator; executable bindings retain its owner.
     explicit ReadBindData(Allocator& allocator) : allocator(allocator) {}
@@ -82,6 +82,9 @@ public:
 
     void LoadStatistics();
     static void LoadStatistics(const std::string& yaml, const std::unordered_map<std::string, ReadBindData*>& bindings);
+
+    //! Timed points of the planning callbacks, which get a const bind data.
+    mutable GraphArTimings timings;
 
     virtual std::string GetTableName() const { return table_name_; }
     void SetTableName(std::string table_name) { this->table_name_ = std::move(table_name); }

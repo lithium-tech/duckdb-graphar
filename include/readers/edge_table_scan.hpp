@@ -54,7 +54,7 @@ struct TablePartition {
     std::optional<PlanningCsrOffsetChunk> offsets;
 };
 
-class EdgeTableScanGlobal final : public GraphArGlobalState, public GraphScanLayout {
+class EdgeTableScanGlobal final : public GlobalTableFunctionState, public GraphScanLayout {
 public:
     EdgeTableScanGlobal(ClientContext& context, const std::shared_ptr<graphar::EdgeInfo>& info,
                         const std::string& graph_prefix, const vector<LogicalType>& types,
@@ -156,7 +156,7 @@ private:
     idx_t max_threads = 1;
 };
 
-class VertexTableScanGlobal final : public GraphArGlobalState, public GraphScanLayout {
+class VertexTableScanGlobal final : public GlobalTableFunctionState, public GraphScanLayout {
 public:
     VertexTableScanGlobal(ClientContext& context, const std::shared_ptr<graphar::VertexInfo>& info,
                           const std::string& graph_prefix, const vector<LogicalType>& types,

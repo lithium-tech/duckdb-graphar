@@ -17,7 +17,7 @@
 
 namespace duckdb::graphar_scan {
 
-class HopScanGlobal final : public GraphArGlobalState, public GraphScanLayout {
+class HopScanGlobal final : public GlobalTableFunctionState, public GraphScanLayout {
 public:
     HopScanGlobal(ClientContext& context, const std::shared_ptr<graphar::EdgeInfo>& info,
                   const std::string& graph_prefix, graphar::AdjListType adjacency, GraphArCounts& counts,
@@ -70,9 +70,11 @@ public:
             std::none_of(groups.begin(), groups.end(), [&](const auto& group) { return GroupActive(group, false); });
     }
 
+    //! BindData: the bind data of the hop function, which carries its planning timings.
+    template <class BindData>
     static void SetCommonParameters(TableFunction& fun) {
         fun.projection_pushdown = true;
-        fun.get_metrics = GraphArGetScanMetrics;
+        fun.get_metrics = GraphScanLocal::GetScanMetrics<BindData, HopScanGlobal>;
         fun.get_virtual_columns = ScanVirtualColumns;
     }
 
