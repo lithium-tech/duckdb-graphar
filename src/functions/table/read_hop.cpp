@@ -14,7 +14,7 @@ namespace duckdb {
 unique_ptr<FunctionData> ReadHop::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                 vector<LogicalType>& return_types, vector<Identifier>& names) {
     auto bind_data = make_uniq<ReadHopBindData>(context);
-    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
 
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -23,7 +23,7 @@ unique_ptr<FunctionData> ReadHop::BindGraphPath(ClientContext& context, TableFun
 unique_ptr<FunctionData> ReadHop::BindEdgePath(ClientContext& context, TableFunctionBindInput& input,
                                                vector<LogicalType>& return_types, vector<Identifier>& names) {
     auto bind_data = make_uniq<ReadHopBindData>(context);
-    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     HopBase::SetBindDataByEdgePath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -31,7 +31,7 @@ unique_ptr<FunctionData> ReadHop::BindEdgePath(ClientContext& context, TableFunc
 unique_ptr<FunctionData> ReadHop::BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                   vector<LogicalType>& return_types, vector<Identifier>& names) {
     auto bind_data = make_uniq<ReadHopBindData>(context);
-    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
 
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);

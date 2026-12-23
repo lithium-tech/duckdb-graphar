@@ -135,6 +135,8 @@ public:
 
     std::shared_ptr<NativeParquetFile> OpenParquet(ClientContext& context, const GroupProjection& group,
                                                    const ChunkTask& task) const {
+        // Timed wherever it is triggered: pruning, splitting, probing a batch boundary or reading.
+        GraphArTimingScope timer(GraphArPoint::OpenFile);
         auto path = GetGroupPath(group, task);
         if (path.has_error()) throw IOException(path.status().message());
         return std::make_shared<NativeParquetFile>(context, parquet_function, prefix + path.value(), group.names,
@@ -704,7 +706,6 @@ private:
             scan.Reset();
             auto get_cursor = [&](idx_t i, int64_t first) -> GroupCursor& {
                 if (!cursors[i]) {
-                    GraphArTimingScope open_timer(GraphArPoint::OpenFile);
                     cursors[i] = std::make_unique<GroupCursor>(execution, global, global.groups[i], task, i, first,
                                                                connections[i], filesystem, fs_prefix);
                 }
@@ -770,9 +771,9 @@ private:
             metrics.rows_scanned += candidates;
             auto read_group = [&](idx_t i, const SelectionVector* selection, idx_t size) {
                 const auto first = selection ? position + selection->get_index(0) : position;
-                auto& cursor = get_cursor(i, first);
+                // Includes creating the cursor: the Arrow backend reads its whole file there.
                 GraphArTimingScope read_timer(GraphArPoint::ReadChunk);
-                cursor.Read(context, scan, position, count, selection, size);
+                get_cursor(i, first).Read(context, scan, position, count, selection, size);
             };
             idx_t selected = candidates;
             SelectionVector native_selection;

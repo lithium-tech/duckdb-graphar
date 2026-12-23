@@ -147,7 +147,7 @@ void ApplyFilters(DegreeScanLocal& state, const vector<std::pair<idx_t, unique_p
 
 unique_ptr<NodeStatistics> DegreeCardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bind = bind_data->Cast<DegreeBindData>();
-    GraphArStageScope stage(bind.timings, GraphArPoint::Cardinality, context);
+    GraphArPlanStageScope stage(bind.timings, GraphArPoint::Cardinality, context);
     const auto count = bind.vertex_count;
     return make_uniq<NodeStatistics>(count, count);
 }
@@ -162,7 +162,7 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
     const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
 
     auto bind_data = make_uniq<DegreeBindData>();
-    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     bind_data->graph_info = LoadGraphInfo(file_path, context);
 
     auto& edge_info = bind_data->edge_info;

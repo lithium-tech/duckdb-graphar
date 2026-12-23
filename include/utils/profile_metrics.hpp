@@ -283,14 +283,39 @@ decltype(auto) GraphArLibraryCall(GraphArPoint point, Call&& call) {
 class GraphArStageScope {
 public:
     GraphArStageScope(GraphArTimings& timings, GraphArPoint point, ClientContext& context)
-        : target(&timings, context), scope(point) {}
+        : timings(timings), context(context), target(&timings, context), scope(std::in_place, point) {}
+    ~GraphArStageScope() { scope.reset(); }
 
     GraphArStageScope(const GraphArStageScope&) = delete;
     GraphArStageScope& operator=(const GraphArStageScope&) = delete;
 
+protected:
+    //! Ends the callback and adds what it recorded to the query metrics
+    //! graphar.<key> and graphar.<key>_count.
+    void Finish() {
+        scope.reset();
+        // While the callback unwinds, its data may already be destroyed: a bind
+        // hands its bind data over and fails before returning it.
+        if (std::uncaught_exceptions() == 0) {
+            timings.ReportTo(context);
+        }
+    }
+
 private:
+    GraphArTimings& timings;
+    ClientContext& context;
     GraphArTimingTarget target;
-    GraphArTimingScope scope;
+    std::optional<GraphArTimingScope> scope;
+};
+
+//! A planning callback: bind, cardinality or statistics. Its points go to the
+//! query metrics when the callback ends, because its scan may never run or run
+//! in another statement: a prepared statement binds once and executes many
+//! times. get_metrics still shows the points with the scan.
+class GraphArPlanStageScope : public GraphArStageScope {
+public:
+    using GraphArStageScope::GraphArStageScope;
+    ~GraphArPlanStageScope() { Finish(); }
 };
 
 //! Times Init of a scan whose global state does all of its work in the

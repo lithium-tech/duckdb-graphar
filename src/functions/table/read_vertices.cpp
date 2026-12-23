@@ -27,7 +27,7 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
     const std::string v_type = StringValue::Get(input.named_parameters.at("type"));
 
     auto bind_data = make_uniq<ReadBindData>(context);
-    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     auto graph_info = LoadGraphInfo(file_path, context);
 
     auto vertex_info = graph_info->GetVertexInfo(v_type);
@@ -50,7 +50,7 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadVertices::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
-    GraphArStageScope stage(bd.timings, GraphArPoint::Cardinality, context);
+    GraphArPlanStageScope stage(bd.timings, GraphArPoint::Cardinality, context);
     auto count = bd.GetCounts().VertexCount(context);
     return make_uniq<NodeStatistics>(count, count);
 }

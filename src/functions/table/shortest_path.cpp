@@ -64,7 +64,7 @@ void ShortestPathMetrics(TableFunctionGetMetricsInput& input) {
 unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                      vector<LogicalType>& return_types, vector<Identifier>& names) {
     auto bind_data = make_uniq<ShortestPathBindData>();
-    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     bind_data->start_id = input.inputs[0].GetValue<graphar::IdType>();
     bind_data->end_id = input.inputs[1].GetValue<graphar::IdType>();
 
@@ -113,7 +113,7 @@ unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, Tab
 unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                    vector<LogicalType>& return_types, vector<Identifier>& names) {
     auto bind_data = make_uniq<ShortestPathBindData>();
-    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     bind_data->start_id = input.inputs[0].GetValue<graphar::IdType>();
     bind_data->end_id = input.inputs[1].GetValue<graphar::IdType>();
 

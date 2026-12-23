@@ -30,7 +30,7 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
     const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
 
     auto bind_data = make_uniq<ReadBindData>(context);
-    GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     auto graph_info = LoadGraphInfo(file_path, context);
 
     auto edge_info = GetExactEdgeInfo(*graph_info, src_type, e_type, dst_type);
@@ -52,7 +52,7 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
-    GraphArStageScope stage(bd.timings, GraphArPoint::Cardinality, context);
+    GraphArPlanStageScope stage(bd.timings, GraphArPoint::Cardinality, context);
     auto& counts = bd.GetCounts();
     const auto [count, verified] = counts.EdgeTotal(context);
     if (!count) return make_uniq<NodeStatistics>();

@@ -160,7 +160,7 @@ public:
     static unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, const FunctionData* bind_data,
                                                     column_t column_index) {
         auto& read_bind_data = bind_data->Cast<ReadBindData>();
-        GraphArStageScope stage(read_bind_data.timings, GraphArPoint::Statistics, context);
+        GraphArPlanStageScope stage(read_bind_data.timings, GraphArPoint::Statistics, context);
         return read_bind_data.GetStatistics(column_index);
     }
 

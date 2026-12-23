@@ -220,6 +220,9 @@ TEST_CASE ("Files read through the GraphAr library are part of library.total", "
     REQUIRE(Calls(info, "reader.open_file_system") >= 1);
     REQUIRE(Calls(info, "reader.read_file") >= 1);
     REQUIRE(Calls(info, "reader.arrow_to_duck") >= 1);
+    // DuckDB's Parquet reader opens nothing.
+    REQUIRE(Calls(info, "execute.open_file") == 0);
+    REQUIRE(Calls(info, "reader.fetch") == 0);
     // The vertex count and the data files go through the library, one after the other.
     REQUIRE(Seconds(info, "library.total") + ROUNDING >=
             Seconds(info, "reader.read_file") + Seconds(info, "counts.read_file"));
@@ -390,6 +393,36 @@ TEST_CASE ("Nothing is reported while profiling is off", "[graphar_profile]") {
     REQUIRE_FALSE(session.con.Query("PRAGMA disable_profiling")->HasError());
     auto info = ScanExtraInfo(session.con, VertexScan());
     REQUIRE(info.empty());
+}
+
+TEST_CASE ("A prepared statement reports its bind where it binds", "[graphar_profile]") {
+    Session session(1);
+    auto& con = session.con;
+    // DuckDB profiles a statement that only plans with this coverage.
+    REQUIRE_FALSE(con.Query("SET profiling_coverage='ALL'")->HasError());
+    REQUIRE_FALSE(con.Query("PREPARE scan AS " + VertexScan())->HasError());
+    auto prepared = LastQueryMetrics(con);
+    REQUIRE(prepared["graphar.stage.bind_count"] == 1);
+    REQUIRE(prepared["graphar.stage.execute_count"] == 0);
+
+    REQUIRE_FALSE(con.Query("EXECUTE scan")->HasError());
+    // Like DuckDB's own planner time, the bind stays with PREPARE.
+    auto executed = LastQueryMetrics(con);
+    REQUIRE(executed.count("graphar.stage.bind") == 0);
+    REQUIRE(executed["graphar.stage.execute_count"] >= 1);
+    // The scan still shows the bind of its bind data next to the operator.
+    REQUIRE(Calls(ScanExtraInfo(con, "EXECUTE scan"), "stage.bind") == 1);
+}
+
+TEST_CASE ("A planning callback that fails leaves nothing behind", "[graphar_profile]") {
+    Session session(1);
+    // two_hop hands its bind data over and then rejects the NULL VID: the data
+    // is gone before the bind callback unwinds out of its stage scope.
+    auto failed = session.con.Query("SELECT count(*) FROM two_hop('" + GraphPath() +
+                                    "', src='Person', type='knows', dst='Person', vids=[NULL::BIGINT])");
+    REQUIRE(failed->HasError());
+    REQUIRE(duckdb::GraphArTimings::Current() == nullptr);
+    REQUIRE(Calls(ScanExtraInfo(session.con, VertexScan()), "stage.bind") == 1);
 }
 
 TEST_CASE ("A failing bind does not leave a timing target behind", "[graphar_profile]") {
