@@ -44,7 +44,13 @@ std::shared_ptr<graphar::EdgeInfo> GetExactEdgeInfo(const graphar::GraphInfo& gr
 }
 
 std::string GetEdgeTableName(const graphar::EdgeInfo& edge) {
-    return edge.GetSrcType() + "_" + edge.GetEdgeType() + "_" + edge.GetDstType();
+    const auto& src = edge.GetSrcType();
+    const auto& type = edge.GetEdgeType();
+    const auto& dst = edge.GetDstType();
+    std::string name;
+    name.reserve(src.size() + type.size() + dst.size() + 2);
+    name.append(src).append("_").append(type).append("_").append(dst);
+    return name;
 }
 
 void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& schema, ClientContext& context) {
@@ -73,7 +79,8 @@ void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, 
         for (idx_t col = 0; col < column_count; ++col) {
             types.emplace_back(schema.GetColumns().at(col)->GetDuckType(true));
         }
-        output.Initialize(context, types, std::max<idx_t>(STANDARD_VECTOR_SIZE, table.num_rows()));
+        output.Initialize(BufferAllocator::Get(context), types,
+                          std::max<idx_t>(STANDARD_VECTOR_SIZE, table.num_rows()));
     }
 
     const auto num_rows = table.num_rows();

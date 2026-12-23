@@ -27,13 +27,20 @@ std::string GetNameFromInfo(const std::shared_ptr<graphar::EdgeInfo>& info) { re
 GraphArTableSet::GraphArTableSet(GraphArSchemaEntry& schema) : schema(schema) {}
 
 void GraphArTableSet::Scan(ClientContext& context, const std::function<void(CatalogEntry&)>& callback) {
-    GraphArQueryTimer timer(context, GraphArMetrics::CATALOG_METRIC);
-    std::lock_guard<std::mutex> guard(entry_lock);
-    LoadEntries(context);
-    for (auto& entry : table_entries) callback(*entry.second);
-    for (auto& entry : view_entries) {
-        if (!entry.second.pending_owner) callback(*entry.second.entry);
+    vector<CatalogEntry*> entries;
+    {
+        // The callbacks below are DuckDB's work, not the catalog's.
+        GraphArQueryTimer timer(context, GraphArMetrics::CATALOG_METRIC);
+        std::lock_guard<std::mutex> guard(entry_lock);
+        LoadEntries(context);
+        entries.reserve(table_entries.size() + view_entries.size());
+        // Tables and committed views cannot be replaced or removed from this catalog.
+        for (auto& entry : table_entries) entries.push_back(entry.second.get());
+        for (auto& entry : view_entries) {
+            if (!entry.second.pending_owner) entries.push_back(entry.second.entry.get());
+        }
     }
+    for (auto* entry : entries) callback(*entry);
 }
 
 optional_ptr<CatalogEntry> GraphArTableSet::CreateNewEntry(CatalogTransaction transaction, CreateViewInfo& info) {
@@ -90,7 +97,7 @@ void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& in
             throw CatalogException("Duplicate GraphAr table name: %s", name);
         }
         create_info.SetTableName(Identifier(name));
-        auto bind_data = make_uniq<ReadBindData>();
+        auto bind_data = make_uniq<ReadBindData>(BufferAllocator::Get(catalog.GetDatabase()));
         if constexpr (std::is_same_v<InfoVector, graphar::VertexInfoVector>) {
             create_info.tags["type"] = "vertex";
             ReadVertices::SetBindData(catalog.GetGraphInfo(), info, *bind_data);
@@ -102,8 +109,7 @@ void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& in
                                 name);
         vector<ColumnDefinition> columns;
         for (idx_t i = 0; i < bind_data->GetFlattenPropNames().size(); ++i) {
-            columns.emplace_back(Identifier(bind_data->GetFlattenPropNames()[i]),
-                                 GraphArFunctions::graphArT2duckT(bind_data->GetFlattenPropTypes()[i]));
+            columns.emplace_back(Identifier(bind_data->GetFlattenPropNames()[i]), bind_data->GetFlattenPropTypes()[i]);
         }
         create_info.columns = ColumnList(std::move(columns));
         if (statistics_bindings) statistics_bindings->emplace(name, bind_data.get());

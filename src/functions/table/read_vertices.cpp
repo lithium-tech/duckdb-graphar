@@ -6,8 +6,6 @@
 
 #include <duckdb/storage/statistics/node_statistics.hpp>
 
-#include <algorithm>
-#include <iterator>
 #include <optional>
 #include <utility>
 
@@ -28,7 +26,7 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
     const auto file_path = StringValue::Get(input.inputs[0]);
     const std::string v_type = StringValue::Get(input.named_parameters.at("type"));
 
-    auto bind_data = make_uniq<ReadBindData>();
+    auto bind_data = make_uniq<ReadBindData>(context);
     GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     auto graph_info = LoadGraphInfo(file_path, context);
 
@@ -43,9 +41,7 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
     bind_data->SetTableName(file_path);
 
     names = StringsToIdentifiers(bind_data->flatten_prop_names);
-    std::transform(bind_data->flatten_prop_types.begin(), bind_data->flatten_prop_types.end(),
-                   std::back_inserter(return_types),
-                   [](const auto& return_type) { return GraphArFunctions::graphArT2duckT(return_type); });
+    return_types.insert(return_types.end(), bind_data->flatten_prop_types.begin(), bind_data->flatten_prop_types.end());
 
     return bind_data;
 }
@@ -55,22 +51,20 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
 unique_ptr<NodeStatistics> ReadVertices::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
     GraphArStageScope stage(bd.timings, GraphArPoint::Cardinality, context);
-    auto count = bd.GetCounts()->VertexCount(context);
+    auto count = bd.GetCounts().VertexCount(context);
     return make_uniq<NodeStatistics>(count, count);
 }
 unique_ptr<GlobalTableFunctionState> ReadVertices::InitScan(ClientContext& context, TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<ReadBindData>();
     const auto& vertex = std::get<std::shared_ptr<graphar::VertexInfo>>(bind.type_info);
-    vector<LogicalType> types;
-    for (const auto& type : bind.flatten_prop_types) types.push_back(GraphArFunctions::graphArT2duckT(type));
     GraphArInitScope init(context);
     {
         GraphArTimingScope analytics_timer(GraphArPoint::InitUsageAnalytics);
         EmitScanEvent(context, bind);
     }
-    auto global = make_uniq<graphar_scan::VertexTableScanGlobal>(context, vertex, bind.graph_info->GetPrefix(), types,
-                                                                 bind.flatten_prop_names, bind.GetCounts(),
-                                                                 graphar_scan::BuildScanSpec(context, input, 1));
+    auto global = make_uniq<graphar_scan::VertexTableScanGlobal>(
+        context, vertex, bind.graph_info->GetPrefix(), bind.flatten_prop_types, bind.flatten_prop_names, bind.counts,
+        graphar_scan::BuildScanSpec(context, input, 1));
     init.CopyTo(global->timings);
     return global;
 }

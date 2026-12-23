@@ -41,6 +41,14 @@ Initialize submodules before building:
 git submodule update --init --recursive
 ```
 
+Release and debug builds require the official DuckDB release pinned by
+`DUCKDB_RELEASE_TAG` and `DUCKDB_RELEASE_COMMIT` in the Makefile. The checked-in
+submodule must point at that commit and its tracked source files must be
+unchanged. Build from a Git checkout with initialized submodules, not a source
+tarball without Git metadata. The release check does not require a local tag.
+When changing the release with `scripts/change-duckdb.sh`, update the Makefile
+release tag and commit together with the submodule revisions.
+
 Build the extension:
 
 ```shell
@@ -65,7 +73,7 @@ directory to query its vertex/edge tables:
 
 The `data/` directory is not tracked in full; the source datasets must be
 converted to GraphAr format before use. Run the same scripts as CI after
-`make release`; data generation uses `build/release/duckdb`:
+`make release` to install the GraphAr CLI and generate the fixtures:
 
 ```bash
 # Install the GraphAr CLI (builds against the locally built arrow/graphar)
@@ -89,8 +97,7 @@ The following graphs are produced:
   contiguous vertex window. It uses `vertex_chunk_size: 64` and
   `edge_chunk_size: 256`, so vertex data spans 60 chunks and edge adj_lists are
   split across the 60 source-vertex chunks. Its purpose is to exercise
-  cross-chunk reads and to expose fail-potential scenarios that a single-chunk
-  graph cannot reproduce (see `test/sql/graphar/multichunk.test`).
+  cross-chunk reads (see `test/sql/graphar/multichunk.test`).
 
 ## Querying edges and neighborhoods
 
@@ -134,6 +141,11 @@ for planning costs and metadata that avoids cold partition count reads.
 See [scan execution and memory](docs/functions.md#read_edges) for memory accounting
 and scan constraints.
 
+GraphAr data must be valid and remain unchanged for the lifetime of the bound
+or attached snapshot. The extension relies on GraphAr and DuckDB to supply
+valid data. Invalid GraphAr data may result in incorrect query results or
+process termination.
+
 **Security:** GraphAr SDK metadata and compatibility reads may bypass DuckDB's
 filesystem restrictions. Do not rely on DuckDB's external-access settings or
 filesystem allowlists to isolate untrusted SQL using this extension.
@@ -148,10 +160,10 @@ TLS configuration, and DuckDB's separate `httpfs` access.
 
 ## Telemetry
 
-The extension always logs product-usage events (e.g. graph attach/detach and
-graph read operations) as JSONL files. It is always enabled and cannot be turned
-off. The JSONL spool directory and rotation behavior are controlled by these
-`SET` options:
+The extension attempts to log product-usage events (e.g. graph attach/detach
+and graph read operations) to JSONL files. Telemetry is enabled by default;
+there is no SQL setting to disable it. Event delivery is best-effort. The JSONL
+spool directory and rotation behavior are controlled by these `SET` options:
 
 - `graphar_pua_sink_jsonl_file_path` - output directory for the JSONL files.
 - `graphar_pua_sink_jsonl_file_rotation_size_bytes` - file segment size (default 16 MB).
@@ -168,10 +180,10 @@ the process; changing them later has no effect.
 
 ## Running tests
 
-The extension has two test suites, both built by default: SQL end-to-end
-[SQLLogicTests](https://duckdb.org/dev/sqllogictest/intro.html) under
-`test/sql/` (run by DuckDB's `unittest` binary), and C++ unit tests (Catch2)
-under `test/cpp/` (own `unittest_graphar` binary). Run both suites explicitly:
+The extension provides [SQLLogicTests](https://duckdb.org/dev/sqllogictest/intro.html)
+under `test/sql/`, Catch2 tests under `test/cpp/`, and standalone algorithm
+suites under `test/standalone/`. Generate the GraphAr fixtures as described
+above before running the SQL and C++ integration tests:
 
 ```bash
 make test-sql-release   # SQL tests (test/sql/)
@@ -192,5 +204,6 @@ executables directly from an already built release tree (as CI does):
 ./build/release/extension/duckdb_graphar/test/cpp/graphar_hop_frontier_test
 ```
 
-These tests cover the algorithmic kernel; they do not replace the SQL and
-C++ integration suites or verify loading the extension binary.
+## Benchmarking
+
+See [benchmarking queries](docs/benchmarks.md) for performance measurement.

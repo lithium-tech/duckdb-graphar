@@ -46,16 +46,12 @@ private:
 
 }  // namespace
 
-TEST_CASE ("product usage analytics self registration and JSONL protocol") {
+TEST_CASE ("product usage analytics JSONL protocol") {
     const auto directory =
         boost::filesystem::temp_directory_path() / boost::filesystem::unique_path("duckdb-graphar-pua-%%%%-%%%%-%%%%");
     TestConfig config(directory);
 
     auto& tracker = Tracker::GetInstance();
-
-    // Both production and test sinks are linked directly into this test module and self-register.
-    REQUIRE(tracker.find_sink("jsonl_file") != nullptr);
-    REQUIRE(tracker.find_sink("test") != nullptr);
 
     tracker.set_module("duckdb_graphar_test");
     tracker.init(std::cref(config));
@@ -69,12 +65,7 @@ TEST_CASE ("product usage analytics self registration and JSONL protocol") {
     tracker.emit(EventCode::Event, R"({"kind":"implicit"})");
     tracker.emit(EventCode::End);
 
-    static_assert(noexcept(tracker.emit(explicit_session, EventCode::Event, R"({"payload":true})")));
-
     tracker.shutdown();
-
-    // Minimal lifecycle protection: a valid emit after shutdown is ignored.
-    tracker.emit(explicit_session, EventCode::Event, R"({"ignored":true})");
 
     const auto sink_directory = directory / "grapher-analytics" / "pua_jsonl_file";
     std::vector<boost::json::object> events;

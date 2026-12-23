@@ -19,14 +19,8 @@ GraphArCatalog::GraphArCatalog(AttachedDatabase& db_p, const std::string& path_,
     : Catalog(db_p), path(path_), graph_info(graph_info_) {
     CatalogSearchEntry entry(Identifier(database_name), Identifier("main"));
     ClientData::Get(context).catalog_search_path->Set({entry}, CatalogSetPathType::SET_DIRECTLY);
-    usage_analytics::EnsureInitialized(context);
-    auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
-    const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
-    boost::json::object payload;
-    payload["path"] = path;
-    analytics::usage_analytics::AddSystemInfo(payload);
-    tracker.emit(analytics::usage_analytics::MakeQuerySession(process_id, usage_analytics::GetActiveQueryId(context)),
-                 analytics::usage_analytics::EventCode::Start, std::move(payload));
+    usage_analytics::EmitEvent(context, analytics::usage_analytics::EventCode::Start,
+                               [&](boost::json::object& payload) { payload["path"] = path; });
 }
 GraphArCatalog::~GraphArCatalog() = default;
 
@@ -36,10 +30,7 @@ void GraphArCatalog::Initialize(bool load_builtin) {
 }
 
 void GraphArCatalog::OnDetach(ClientContext& context) {
-    auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
-    const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
-    tracker.emit(analytics::usage_analytics::MakeQuerySession(process_id, usage_analytics::GetActiveQueryId(context)),
-                 analytics::usage_analytics::EventCode::End);
+    usage_analytics::EmitEvent(context, analytics::usage_analytics::EventCode::End, [](boost::json::object&) {});
 }
 
 optional_ptr<CatalogEntry> GraphArCatalog::CreateSchema(CatalogTransaction transaction, CreateSchemaInfo& info) {

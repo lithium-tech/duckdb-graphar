@@ -12,7 +12,7 @@ template <typename T>
 bool TryParseInteger(const std::string& s, T& out) {
     auto begin = s.data();
     const auto end = begin + s.size();
-    // from_chars accepts a minus sign but not the previously supported leading plus.
+    // from_chars does not accept a leading plus.
     if (begin != end && *begin == '+') {
         ++begin;
         if (begin != end && *begin == '-') return false;
@@ -22,29 +22,27 @@ bool TryParseInteger(const std::string& s, T& out) {
 }
 
 template <typename T>
-bool ValidateAndConvertIntegerStats(const std::string& min_str, const std::string& max_str, Value& out_min,
-                                    Value& out_max, Value (*creator)(T)) {
+std::optional<std::pair<int64_t, int64_t>> ValidateIntegerStats(const std::string& min_str,
+                                                                const std::string& max_str) {
     T min_val, max_val;
     if (!TryParseInteger(min_str, min_val) || !TryParseInteger(max_str, max_val) || min_val > max_val) {
-        return false;
+        return std::nullopt;
     }
-    out_min = creator(min_val);
-    out_max = creator(max_val);
-    return true;
+    return std::pair<int64_t, int64_t>{min_val, max_val};
 }
 
-bool ValidateAndConvertStats(const std::string& min_str, const std::string& max_str, const LogicalType& duck_type,
-                             Value& out_min, Value& out_max) {
+std::optional<std::pair<int64_t, int64_t>> ValidateStats(const std::string& min_str, const std::string& max_str,
+                                                         const LogicalType& duck_type) {
     switch (duck_type.id()) {
         case LogicalTypeId::SMALLINT:
-            return ValidateAndConvertIntegerStats<int16_t>(min_str, max_str, out_min, out_max, Value::SMALLINT);
+            return ValidateIntegerStats<int16_t>(min_str, max_str);
         case LogicalTypeId::INTEGER:
-            return ValidateAndConvertIntegerStats<int32_t>(min_str, max_str, out_min, out_max, Value::INTEGER);
+            return ValidateIntegerStats<int32_t>(min_str, max_str);
         case LogicalTypeId::BIGINT:
-            return ValidateAndConvertIntegerStats<int64_t>(min_str, max_str, out_min, out_max, Value::BIGINT);
+            return ValidateIntegerStats<int64_t>(min_str, max_str);
         default:
             // YAML floating-point bounds do not guarantee conservative DuckDB ordering (NaN, rounding).
-            return false;
+            return std::nullopt;
     }
 }
 
@@ -55,8 +53,10 @@ void ReadBindData::LoadStatistics() {
     const auto statistics = extra_info.find("statistics");
     if (statistics == extra_info.end() || statistics->second.empty()) return;
 
-    const auto table_name_key =
-        params.size() == 1 ? params[0] : GetEdgeTableName(*std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info));
+    const auto* vertex_info = std::get_if<std::shared_ptr<graphar::VertexInfo>>(&type_info);
+    const auto table_name_key = vertex_info
+                                    ? (*vertex_info)->GetType()
+                                    : GetEdgeTableName(*std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info));
     // Statistics keys share a flattened namespace for vertex and edge relations.
     size_t matches = 0;
     for (const auto& vertex : graph_info->GetVertexInfos()) {
@@ -110,13 +110,8 @@ void ReadBindData::LoadStatistics(const std::string& yaml,
                 }
                 if (min_val.empty() || max_val.empty()) continue;
                 const auto col_idx = it - bind.flatten_prop_names.begin();
-                const auto duck_type = GraphArFunctions::graphArT2duckT(bind.flatten_prop_types[col_idx]);
-                Value typed_min, typed_max;
-                if (ValidateAndConvertStats(min_val, max_val, duck_type, typed_min, typed_max)) {
-                    auto& stats = bind.column_stats[col_idx];
-                    stats.min_val = std::move(typed_min);
-                    stats.max_val = std::move(typed_max);
-                    stats.has_min_max = true;
+                if (auto bounds = ValidateStats(min_val, max_val, bind.flatten_prop_types[col_idx])) {
+                    bind.column_stats[col_idx].min_max = bounds;
                 }
             }
         }

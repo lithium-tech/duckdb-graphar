@@ -1,14 +1,10 @@
 file(GLOB_RECURSE PUA_PRODUCTION_SINK_SOURCES CONFIGURE_DEPENDS
     "${EXTENSION_ROOT_DIR}/src/sinks/*.cpp"
 )
-file(GLOB_RECURSE PUA_TEST_SINK_SOURCES CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_LIST_DIR}/sinks/*.cpp"
-)
 
 add_executable(unittest_product_usage_analytics
     test_product_usage_analytics.cpp
     ${PUA_PRODUCTION_SINK_SOURCES}
-    ${PUA_TEST_SINK_SOURCES}
 )
 
 target_link_libraries(unittest_product_usage_analytics

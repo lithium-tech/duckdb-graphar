@@ -10,6 +10,7 @@
 
 #include <mutex>
 #include <stdio.h>
+#include <utility>
 
 namespace {
 
@@ -82,15 +83,15 @@ public:
     }
 
     void shutdown() noexcept override {
-        const std::lock_guard lock(emit_mutex_);
         try {
-            if (backend_) {
-                backend_->rotate_file();
+            const std::lock_guard lock(emit_mutex_);
+            auto backend = std::move(backend_);
+            if (backend) {
+                backend->rotate_file();
             }
         } catch (...) {
             // Best-effort finalization only.
         }
-        backend_.reset();
     }
 
 private:

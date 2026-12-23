@@ -1,5 +1,5 @@
 # Benchmarking Queries
-The extension was tested using a set of simple query scenarios:
+The following query scenarios can be used to benchmark the extension:
 
 * **Vertex count** – Returns the total number of vertices.
 
@@ -46,38 +46,9 @@ The extension was tested using a set of simple query scenarios:
   );
   ```
 
-The historical benchmark description specifies a highest-degree root for
-VID-filtered queries. The example root `42` above is illustrative; the exact
-root used for each historical measurement is not recorded here.
+Select roots and target vertices deterministically for the chosen dataset snapshot. Record their VIDs and degrees, the SQL text, hardware, software revisions, backend, thread count and memory limit.
 
-To select target vertices for path queries, the following procedure was used:
-
-1. A 1-hop query was performed from the high-degree vertex – the first and last vertices from the result were selected.
-2. A 1-hop query was performed from the last vertex from the previous step – again, the first and last were selected.
-3. This was repeated one more time.
-
-As a result, 6 target vertices were chosen:
-
-* 2 vertices within 1 hop,
-* 2 within 2 hops,
-* 2 within 3 hops.
-
-**Test Environment:**
-All benchmarks were performed on a machine with **16 GB RAM** and **4 CPU cores**.
-
-## Benchmark results
-
-- Social network of [GitHub](benchmarks/git.csv) developers
-- Social circles from Twitter
-- YouTube online social network
-- Social network of Twitch users
-- Social circles from Google+
-- Pokec online social network
-- LiveJournal online social network
-- LDBC [sf-30](benchmarks/ldbc-sf-30.csv)
-- LDBC sf-300
-
-## Edge scan scenarios for future measurements
+## Edge scan measurement methodology
 
 The shared scanner also supports ordinary SQL queries on attached edge tables.
 In addition to the single-root examples, compare batched constant VID filters
@@ -87,7 +58,8 @@ and predicates. Record the chosen plan and whether a runtime filter reaches
 the edge scan; a JOIN alone does not guarantee physical CSR pruning.
 
 Use the [function reference](functions.md#read_edges) for query examples.
+Record the presence and values of [optional edge totals](functions.md#optional-edge-cardinality-metadata)
+and keep them consistent between runs; differing metadata can change JOIN plans.
 Measure cold and warm runs separately and distinguish rows returned, bytes
 read, and elapsed time. DuckDB's outer query metrics may not capture all
-work performed by GraphAr/Arrow or the explicit CSV compatibility connection. No new benchmark
-results are supplied here.
+work performed by GraphAr/Arrow or the explicit CSV compatibility connection.

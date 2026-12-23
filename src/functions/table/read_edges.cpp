@@ -6,8 +6,6 @@
 
 #include <duckdb/storage/statistics/node_statistics.hpp>
 
-#include <algorithm>
-#include <iterator>
 #include <optional>
 #include <utility>
 
@@ -31,7 +29,7 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
     const std::string dst_type = StringValue::Get(input.named_parameters.at("dst"));
     const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
 
-    auto bind_data = make_uniq<ReadBindData>();
+    auto bind_data = make_uniq<ReadBindData>(context);
     GraphArStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     auto graph_info = LoadGraphInfo(file_path, context);
 
@@ -45,9 +43,7 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
     bind_data->SetTableName(file_path);
 
     names = StringsToIdentifiers(bind_data->flatten_prop_names);
-    std::transform(bind_data->flatten_prop_types.begin(), bind_data->flatten_prop_types.end(),
-                   std::back_inserter(return_types),
-                   [](const auto& return_type) { return GraphArFunctions::graphArT2duckT(return_type); });
+    return_types.insert(return_types.end(), bind_data->flatten_prop_types.begin(), bind_data->flatten_prop_types.end());
 
     return bind_data;
 }
@@ -57,11 +53,11 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
 unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
     GraphArStageScope stage(bd.timings, GraphArPoint::Cardinality, context);
-    const auto& counts = bd.GetCounts();
-    const auto count = counts->EdgeTotal(context);
+    auto& counts = bd.GetCounts();
+    const auto [count, verified] = counts.EdgeTotal(context);
     if (!count) return make_uniq<NodeStatistics>();
     // Only a completed physical layout establishes a cardinality bound.
-    if (!counts->KnownTotalLayout()) return make_uniq<NodeStatistics>(*count);
+    if (!verified) return make_uniq<NodeStatistics>(*count);
     return make_uniq<NodeStatistics>(*count, *count);
 }
 //-------------------------------------------------------------------
@@ -70,16 +66,15 @@ unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const 
 unique_ptr<GlobalTableFunctionState> ReadEdges::InitScan(ClientContext& context, TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<ReadBindData>();
     const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(bind.type_info);
-    vector<LogicalType> types;
-    for (const auto& type : bind.flatten_prop_types) types.push_back(GraphArFunctions::graphArT2duckT(type));
     GraphArInitScope init(context);
     {
         GraphArTimingScope analytics_timer(GraphArPoint::InitUsageAnalytics);
         EmitScanEvent(context, bind);
     }
-    auto spec = graphar_scan::BuildEdgeScanSpec(context, *edge, input, bind.GetCounts()->KnownTotalLayout());
-    auto global = make_uniq<graphar_scan::EdgeTableScanGlobal>(
-        context, edge, bind.graph_info->GetPrefix(), types, bind.flatten_prop_names, bind.GetCounts(), std::move(spec));
+    auto spec = graphar_scan::BuildEdgeScanSpec(context, *edge, input);
+    auto global = make_uniq<graphar_scan::EdgeTableScanGlobal>(context, edge, bind.graph_info->GetPrefix(),
+                                                               bind.flatten_prop_types, bind.flatten_prop_names,
+                                                               bind.counts, std::move(spec));
     init.CopyTo(global->timings);
     return global;
 }

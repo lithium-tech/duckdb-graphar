@@ -10,6 +10,9 @@ namespace duckdb {
 
 class ReadHopFilteredBindData : public HopBaseBindData {
 public:
+    using HopBaseBindData::HopBaseBindData;
+    ReadHopFilteredBindData(const ReadHopFilteredBindData& other);
+
     vector<column_t> predicate_columns;
     unique_ptr<Expression> predicate;
 

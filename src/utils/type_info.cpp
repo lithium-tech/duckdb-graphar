@@ -5,7 +5,6 @@
 #include "utils/profile_metrics.hpp"
 
 #include <duckdb/common/exception.hpp>
-#include <duckdb/common/exception/binder_exception.hpp>
 #include <duckdb/common/file_system.hpp>
 #include <duckdb/main/client_context.hpp>
 
@@ -13,21 +12,55 @@
 
 #include <boost/json/parse.hpp>
 
-#include <cstring>
 #include <limits>
 #include <utility>
 
 namespace duckdb {
 
-GraphArCounts::GraphArCounts(TypeInfoPtr info, std::string prefix) : info(std::move(info)), prefix(std::move(prefix)) {
-    if (const auto* edge = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&this->info)) {
-        if ((*edge)->GetChunkSize() <= 0 || (*edge)->GetSrcChunkSize() <= 0 || (*edge)->GetDstChunkSize() <= 0) {
-            throw BinderException("Invalid GraphAr chunk size");
-        }
-    } else if (std::get<std::shared_ptr<graphar::VertexInfo>>(this->info)->GetChunkSize() <= 0) {
-        throw BinderException("Invalid GraphAr chunk size");
+namespace {
+
+void NormalizeCountPrefix(std::string& prefix) {
+    if (!prefix.empty() && prefix.back() != '/') prefix += '/';
+}
+
+bool UseArrowCounts(ClientContext& context, const TypeInfoPtr& info) {
+    const auto mode = GraphArSettings::internal_reader_type(context);
+    if (mode != "auto") return mode == "arrow";
+    for (const auto& group : GetPropertyGroups(info)) {
+        if (group && group->GetFileType() == graphar::FileType::PARQUET) return false;
     }
-    if (!this->prefix.empty() && this->prefix.back() != '/') this->prefix += '/';
+    if (const auto* edge = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&info)) {
+        for (auto adjacency : all_adj_list_types) {
+            const auto list = (*edge)->GetAdjacentList(adjacency);
+            if (list && list->GetFileType() == graphar::FileType::PARQUET) return false;
+        }
+    }
+    return true;
+}
+
+int64_t ReadCountFile(ClientContext& context, const std::string& path, graphar::FileSystem* arrow_fs = nullptr) {
+    int64_t count = 0;
+    if (arrow_fs) {
+        GraphArLibraryScope timer(GraphArPoint::ReadCountFile);
+        auto result = arrow_fs->ReadFileToValue<graphar::IdType>(path);
+        if (result.has_error()) throw IOException(result.status().message());
+        count = result.value();
+    } else {
+        // DuckDB's own file system reads the count: not a call into the library.
+        GraphArTimingScope timer(GraphArPoint::ReadCountFile);
+        auto& filesystem = FileSystem::GetFileSystem(context);
+        auto handle = filesystem.OpenFile(path, FileFlags::FILE_FLAGS_READ);
+        handle->Read(&count, sizeof(count), 0);
+    }
+    context.BlockingInterruptCheck();
+    return count;
+}
+
+}  // namespace
+
+GraphArCounts::GraphArCounts(Allocator& allocator, TypeInfoPtr info, std::string prefix)
+    : info(std::move(info)), prefix(std::move(prefix)), memory(allocator), layouts(&memory) {
+    NormalizeCountPrefix(this->prefix);
 }
 
 GraphArCounts::EdgeTotals GraphArCounts::ReadEdgeTotals(const graphar::GraphInfo& graph) {
@@ -53,8 +86,9 @@ GraphArCounts::EdgeTotals GraphArCounts::ReadEdgeTotals(const graphar::GraphInfo
     return totals;
 }
 
-GraphArCounts::GraphArCounts(TypeInfoPtr info, const graphar::GraphInfo& graph, const EdgeTotals* totals)
-    : GraphArCounts(std::move(info), graph.GetPrefix()) {
+GraphArCounts::GraphArCounts(Allocator& allocator, TypeInfoPtr info, const graphar::GraphInfo& graph,
+                             const EdgeTotals* totals)
+    : GraphArCounts(allocator, std::move(info), graph.GetPrefix()) {
     const auto* edge = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&this->info);
     if (!edge) return;
     EdgeTotals local_totals;
@@ -67,57 +101,46 @@ GraphArCounts::GraphArCounts(TypeInfoPtr info, const graphar::GraphInfo& graph, 
 }
 
 GraphArCounts::Reader::Reader(ClientContext& context, GraphArCounts& counts)
-    : context(context), counts(counts), use_arrow([&] {
-          const auto mode = GraphArSettings::internal_reader_type(context);
-          if (mode != "auto") return mode == "arrow";
-          for (const auto& group : GetPropertyGroups(counts.info)) {
-              if (group && group->GetFileType() == graphar::FileType::PARQUET) return false;
-          }
-          if (const auto* edge = std::get_if<std::shared_ptr<graphar::EdgeInfo>>(&counts.info)) {
-              for (auto adjacency : all_adj_list_types) {
-                  const auto list = (*edge)->GetAdjacentList(adjacency);
-                  if (list && list->GetFileType() == graphar::FileType::PARQUET) return false;
-              }
-          }
-          return true;
-      }()) {}
+    : context(context), counts(counts), use_arrow(UseArrowCounts(context, counts.info)) {}
 
 int64_t GraphArCounts::Reader::ReadCount(graphar::Result<std::string> relative) {
     if (relative.has_error()) throw IOException(relative.status().message());
     context.BlockingInterruptCheck();
-    int64_t count = 0;
-    if (use_arrow) {
-        GraphArLibraryScope timer(GraphArPoint::ReadCountFile);
-        graphar::FileSystem* filesystem;
-        {
-            // Publish the operation's filesystem and resolved prefix together. No file read holds this lock.
-            std::lock_guard<std::mutex> guard(filesystem_lock);
-            if (!arrow_fs) {
-                std::string resolved_prefix;
-                auto fs = GraphArLibraryCall(GraphArPoint::OpenFileSystem, [&] {
-                    return graphar::FileSystemFromUriOrPath(counts.prefix, &resolved_prefix);
-                });
-                if (fs.has_error()) throw IOException(fs.status().message());
-                arrow_prefix = std::move(resolved_prefix);
-                arrow_fs = fs.value();
-            }
-            filesystem = arrow_fs.get();
+    if (!use_arrow) return ReadCountFile(context, counts.prefix + relative.value());
+
+    graphar::FileSystem* filesystem;
+    {
+        // Publish the operation's filesystem and resolved prefix together. No file read holds this lock.
+        std::lock_guard<std::mutex> guard(filesystem_lock);
+        if (!arrow_fs) {
+            std::string resolved_prefix;
+            auto fs = GraphArLibraryCall(GraphArPoint::OpenFileSystem, [&] {
+                return graphar::FileSystemFromUriOrPath(counts.prefix, &resolved_prefix);
+            });
+            if (fs.has_error()) throw IOException(fs.status().message());
+            arrow_prefix = std::move(resolved_prefix);
+            arrow_fs = std::move(fs).value();
         }
-        auto bytes = filesystem->ReadFileToValue<std::string>(arrow_prefix + relative.value());
-        if (bytes.has_error()) throw IOException(bytes.status().message());
-        if (bytes.value().size() != sizeof(count)) throw IOException("Invalid GraphAr count file length");
-        std::memcpy(&count, bytes.value().data(), sizeof(count));
-    } else {
-        // DuckDB's own file system reads the count: not a call into the library.
-        GraphArTimingScope timer(GraphArPoint::ReadCountFile);
-        auto& filesystem = FileSystem::GetFileSystem(context);
-        auto handle = filesystem.OpenFile(counts.prefix + relative.value(), FileFlags::FILE_FLAGS_READ);
-        if (handle->GetFileSize() != sizeof(count)) throw IOException("Invalid GraphAr count file length");
-        handle->Read(&count, sizeof(count), 0);
+        filesystem = arrow_fs.get();
     }
+    return ReadCountFile(context, arrow_prefix + relative.value(), filesystem);
+}
+
+int64_t GraphArCounts::ReadVertexCount(ClientContext& context, const std::shared_ptr<graphar::VertexInfo>& vertex,
+                                       std::string prefix) {
+    const TypeInfoPtr info(vertex);
+    NormalizeCountPrefix(prefix);
+    const bool use_arrow = UseArrowCounts(context, info);
+    auto relative = vertex->GetVerticesNumFilePath();
+    if (relative.has_error()) throw IOException(relative.status().message());
     context.BlockingInterruptCheck();
-    if (count < 0) throw IOException("Negative GraphAr count");
-    return count;
+    if (!use_arrow) return ReadCountFile(context, prefix + relative.value());
+
+    std::string resolved_prefix;
+    auto fs = GraphArLibraryCall(GraphArPoint::OpenFileSystem,
+                                 [&] { return graphar::FileSystemFromUriOrPath(prefix, &resolved_prefix); });
+    if (fs.has_error()) throw IOException(fs.status().message());
+    return ReadCountFile(context, resolved_prefix + relative.value(), fs.value().get());
 }
 
 int64_t GraphArCounts::VertexCount(ClientContext& context) { return Reader(context, *this).VertexCount(); }
@@ -134,11 +157,11 @@ int64_t GraphArCounts::Reader::VertexCount() {
     return counts.vertices.value;
 }
 
-int64_t GraphArCounts::Reader::VertexCount(graphar::AdjListType adjacency) {
+GraphArCounts::LayoutCounts& GraphArCounts::Reader::GetLayout(graphar::AdjListType adjacency) {
     LayoutCounts* layout;
     {
         std::lock_guard<std::mutex> guard(counts.lock);
-        layout = &counts.layouts[adjacency];
+        layout = &counts.layouts.try_emplace(adjacency, &counts.memory).first->second;
     }
     std::call_once(layout->vertices.once, [&] {
         const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(counts.info);
@@ -147,50 +170,46 @@ int64_t GraphArCounts::Reader::VertexCount(graphar::AdjListType adjacency) {
                               ? edge->GetSrcChunkSize()
                               : edge->GetDstChunkSize();
         const auto count = ReadCount(edge->GetVerticesNumFilePath(adjacency));
-        std::lock_guard<std::mutex> guard(counts.lock);
         const auto partitions = count / size + (count % size != 0);
-        if (!partitions && counts.total && *counts.total != 0) {
-            throw IOException("GraphAr edge total does not match partition counts");
+        if (!partitions) {
+            std::lock_guard<std::mutex> guard(counts.lock);
+            counts.total = 0;
+            counts.total_verified = true;
         }
+        // The once flag publishes immutable layout geometry to subsequent readers.
         layout->vertices.value = count;
         layout->partitions = partitions;
-        if (!partitions) {
-            counts.total = 0;
-            if (!counts.total_layout) counts.total_layout = adjacency;
-        }
     });
     context.BlockingInterruptCheck();
-    return layout->vertices.value;
+    return *layout;
+}
+
+int64_t GraphArCounts::Reader::VertexCount(graphar::AdjListType adjacency) {
+    return GetLayout(adjacency).vertices.value;
 }
 
 int64_t GraphArCounts::Reader::EdgeCount(graphar::AdjListType adjacency, int64_t chunk) {
-    VertexCount(adjacency);
-    LayoutCounts* layout;
+    auto& layout = GetLayout(adjacency);
     CountEntry* entry;
     {
         std::lock_guard<std::mutex> guard(counts.lock);
-        layout = &counts.layouts.at(adjacency);
-        // Entries live for the snapshot; rehashing does not invalidate references to them.
-        entry = &layout->edges.try_emplace(chunk).first->second;
+        // Node addresses survive rehash; entries remain valid for the snapshot lifetime.
+        entry = &layout.edges.try_emplace(chunk).first->second;
     }
     std::call_once(entry->once, [&] {
         const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(counts.info);
         const auto count = ReadCount(edge->GetEdgesNumFilePath(chunk, adjacency));
         std::lock_guard<std::mutex> guard(counts.lock);
-        if (count > std::numeric_limits<int64_t>::max() - layout->rows)
+        if (count > std::numeric_limits<int64_t>::max() - layout.rows)
             throw IOException("GraphAr edge count exceeds BIGINT");
-        const auto rows = layout->rows + count;
-        const bool complete = layout->loaded + 1 == layout->partitions;
-        if (counts.total && (rows > *counts.total || (complete && rows != *counts.total))) {
-            throw IOException("GraphAr edge total does not match partition counts");
-        }
-        // Publish only after all checks: call_once retries a throwing callable.
+        const auto rows = layout.rows + count;
+        const bool complete = layout.loaded + 1 == layout.partitions;
         entry->value = count;
-        layout->rows = rows;
-        ++layout->loaded;
+        layout.rows = rows;
+        ++layout.loaded;
         if (complete) {
             counts.total = rows;
-            if (!counts.total_layout) counts.total_layout = adjacency;
+            counts.total_verified = true;
         }
     });
     context.BlockingInterruptCheck();
@@ -202,13 +221,11 @@ std::optional<int64_t> GraphArCounts::KnownTotal() {
     return total;
 }
 
-std::optional<graphar::AdjListType> GraphArCounts::KnownTotalLayout() {
-    std::lock_guard<std::mutex> guard(lock);
-    return total_layout;
-}
-
-std::optional<int64_t> GraphArCounts::EdgeTotal(ClientContext& context) {
-    if (auto count = KnownTotal()) return count;
+std::pair<std::optional<int64_t>, bool> GraphArCounts::EdgeTotal(ClientContext& context) {
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        if (total) return {total, total_verified};
+    }
     Reader reader(context, *this);
     const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(info);
     // Do not enumerate partition counts merely to estimate a multi-partition relation.
@@ -217,10 +234,11 @@ std::optional<int64_t> GraphArCounts::EdgeTotal(ClientContext& context) {
         reader.VertexCount(adjacency);
         {
             std::lock_guard<std::mutex> guard(lock);
-            if (total || layouts.at(adjacency).partitions != 1) return total;
+            if (total || layouts.at(adjacency).partitions != 1) return {total, total_verified};
         }
         reader.EdgeCount(adjacency, 0);
-        return KnownTotal();
+        std::lock_guard<std::mutex> guard(lock);
+        return {total, total_verified};
     }
     throw IOException("GraphAr edge has no adjacency layout");
 }

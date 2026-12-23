@@ -90,8 +90,8 @@ attached GraphAr catalog.
   machinery. Output-only property data cursors are opened lazily after a window
   has surviving rows.
 
-Layout selection uses the VID domain to estimate selectivity. An unrestricted
-scan prefers an adjacency layout with complete count metadata, if available.
+Layout selection uses the VID domain to estimate selectivity, then runtime
+membership and whether the layout is ordered.
 With `preserve_insertion_order=true`, batches follow partition, file and
 physical row order within the chosen layout. Use `ORDER BY` to guarantee a
 specific result order across layouts or plans.
@@ -116,31 +116,21 @@ Floating-point YAML bounds are not exported. Files can be split at row-group
 boundaries shared by projected groups when more parallelism is needed; this
 may open output-group metadata before reading their data.
 Arrow reads materialize a projected file table. The explicit CSV topology path
-in `two_hop` uses a streaming DuckDB query.
+in `two_hop` uses a streaming DuckDB query with file-level parallelism owned by the outer scan.
 
-Full and selective vertex/edge scans and both physical hop phases prepare
-partitions incrementally. A complete partition uses its count file rather than
-CSR offsets. Selective Parquet CSR mapping uses a forward stream; full degree
-chunks stream sequentially. Runtime membership prunes only intervals whose
-statistics prove rejection, with remaining predicates evaluated by DuckDB.
-This may read more data than exact membership selection.
+Full and selective scans prepare data incrementally. Unfiltered `COUNT(*)` and
+queries without physical projected or predicate columns can use count metadata
+without reading topology or property files. Conservative pruning may read more
+data than exact membership selection.
 
-Unfiltered `COUNT(*)` and queries with no physical projected or predicate
-columns use metadata-only tasks without opening topology or property files.
-Hop roots are validated before execution; later data-file and offset errors
-may be reported when their partitions are read. The second hop phase begins
-after root tasks and their frontier merges complete, including in synchronous
-execution.
+Extension-owned scalable graph state and scan chunks use DuckDB's buffer
+allocator but are not independently spillable. GraphAr SDK and Arrow allocations
+are not fully accounted for by DuckDB. Schema and native filter metadata also
+consume memory. DuckDB's memory limit is not a strict per-query or process-wide
+byte budget.
 
-Planning queues are bounded by worker count, not by total query bytes. VID
-ranges, row-group indices and sparse/dense frontier storage use DuckDB's buffer
-allocator and are not independently spillable. File-local buffers, Arrow
-materialization and snapshot metadata also consume memory; DuckDB's accounting
-is not a strict per-query byte budget.
-
-Counts are shared within a bound or attached snapshot. GraphAr files must
-remain unchanged while attached or in use by a prepared statement. Reattach
-or rebind after replacing files.
+GraphAr files must remain unchanged while attached or in use by a prepared
+statement. Reattach or rebind after replacing files.
 
 Attached table names must be unique under DuckDB's
 case-insensitive name lookup. A duplicate generated name rejects catalog table
@@ -189,10 +179,9 @@ relation records use the bounded planning path for the affected relation.
 
 Publish totals from the completed graph, not input rows before import; keep
 metadata consistent with the read-only snapshot. Declared totals avoid cold
-partition count reads for cardinality estimation. They are estimates until a
-complete adjacency layout has been counted, at which point they also provide
-an upper bound. A detected disagreement with partition counts is an error;
-selective scans may not read all counts. This check does not validate data rows.
+partition count reads for cardinality estimation. Declared totals are estimates,
+not upper bounds. Once a complete adjacency layout has been counted, its
+physical total replaces the estimate and provides an upper bound.
 
 DuckDB profiling reports candidate rows, the selected layout and reader, and
 native Parquet metrics. `row_groups_scanned` counts reader work, including CSR
@@ -273,13 +262,10 @@ The result is indexed by the source vertex type's VID domain. For an edge
 connecting different vertex types, destination VIDs refer to different
 vertices, even when both domains have the same size. `in_degree` is therefore
 `NULL` for that relationship. Recognized constant VID
-filters restrict the requested vertex ranges. Parquet chunks use native
-physical-row selection in `auto` and `duckdb` modes. Full degree chunks stream
-sequentially through the native scan, with contiguous degree arithmetic within
-each batch. Explicit Arrow mode and non-Parquet offsets may still read a touched
-file in full. DuckDB evaluates the pushed predicates over the
-resulting vectors. Projection pushdown avoids computing degree columns not
-needed by the query.
+filters restrict the requested vertex ranges. Parquet offsets support native
+physical-row selection in `auto` and `duckdb` modes. Degree scans with
+Arrow-backed offsets use one worker and may read a touched file in full.
+Projection pushdown avoids computing degree columns not needed by the query.
 
 #### Examples
 ```sql
@@ -340,10 +326,8 @@ The traversal has two phases:
 Each expanded vertex is visited once. Self-loops, cycles and parallel edges
 are retained in the returned edge multiset, but do not cause repeated
 expansion of a vertex. The second phase does not expand its destinations again.
-An out-of-domain VID selected for expansion (a root or first-hop frontier
-vertex) causes an error rather than silently dropping edges. This is not a
-validation of every endpoint in the graph. There is no guaranteed traversal
-row order.
+An out-of-domain root selected for expansion causes an error. There is no
+guaranteed traversal row order.
 
 **This is not a table of length-two paths.** Each row is a single stored edge,
 not a `(root, intermediate, target)` triple. Multiple roots share the same
@@ -372,9 +356,8 @@ FROM two_hop('data/snap-musae-github/graphar/Git.graph.yaml',
 SELECT * FROM two_hop('Person_knows_Person', catalog='git', vid=42);
 ```
 
-The positional EdgeInfo path form (`two_hop(edge_path, vid=42)`) is retained
-for compatibility; use the named `edgePath` form for new calls. If `catalog`
-is omitted when using a table name, normal catalog lookup is used.
+The positional EdgeInfo path form (`two_hop(edge_path, vid=42)`) is also supported.
+If `catalog` is omitted when using a table name, normal catalog lookup is used.
 
 ### read_hop
 
@@ -440,8 +423,7 @@ An outer `WHERE` is an ordinary result filter and does not
 change which vertices are expanded, independently of optimizer pushdown.
 
 Omitting `edge_filter` or setting it to `NULL` is a binding error. Use
-`read_hop` for an unfiltered traversal. Calls relying on legacy optimizer-dependent
-`WHERE` pushdown must move the traversal predicate to `edge_filter`.
+`read_hop` for an unfiltered traversal.
 
 #### Examples
 
@@ -523,7 +505,15 @@ The relationship must be directed, with the same source and destination
 vertex type. The bidirectional BFS uses both `ordered_by_source` and
 `ordered_by_dest` adjacency lists. It returns one shortest path, which may
 not be unique when multiple shortest paths exist. Use `ORDER BY step_number`
-when consuming the result in path order.
+when consuming the result in path order. A requested vertex outside the domain
+returns no path.
+
+The GraphAr SDK initializes adjacency collections across the partition domain
+before traversal. With the supported GraphAr SDK, an offset lookup failure in
+`find_src()` or `find_dst()` can return the end iterator just as an empty adjacency does;
+this function cannot distinguish those cases through that API. An empty result
+is therefore not a reliable proof of disconnection if the underlying files
+are incomplete or inaccessible.
 
 #### Examples
 ```sql

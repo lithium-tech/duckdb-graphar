@@ -19,7 +19,7 @@ unique_ptr<GlobalTableFunctionState> GraphArInfo::Init(ClientContext& context, T
     auto data = make_uniq<GraphArVersionData>();
     GraphArStageScope stage(data->timings, GraphArPoint::Init, context);
     GraphArTimingScope analytics_timer(GraphArPoint::InitUsageAnalytics);
-    usage_analytics::EmitGraphOperationEvent(context, "graphar_info");
+    usage_analytics::EmitGraphOperationEvent(context, "graphar_info", [] { return std::string_view{}; });
     return data;
 }
 
