@@ -4,9 +4,12 @@
 #include "usage_analytics/system_info.h"
 #include "usage_analytics/usage_analytics.h"
 
+#include <duckdb/common/constants.hpp>
+#include <duckdb/common/types/uuid.hpp>
 #include <duckdb/main/client_context.hpp>
 
 #include <mutex>
+#include <string_view>
 
 namespace duckdb {
 
@@ -53,11 +56,21 @@ private:
 
 namespace usage_analytics {
 
+// DuckDB query numbers are database-local. Namespace them by a connection-lifetime
+// identity kept in DuckDB's registered state, not by a reusable object address.
+struct QueryIdentity final : ClientContextState {
+    const std::string id = UUID::ToString(UUID::GenerateRandomUUID());
+};
+
 inline std::string GetActiveQueryId(ClientContext& context) {
     if (context.transaction.HasActiveTransaction()) {
-        return std::to_string(context.transaction.GetActiveQuery());
+        const auto query = context.transaction.GetActiveQuery();
+        if (query != MAXIMUM_QUERY_ID) {
+            auto identity = context.registered_state->GetOrCreate<QueryIdentity>("duckdb_graphar.query_identity");
+            return identity->id + ":" + std::to_string(query);
+        }
     }
-    return "no_transaction";
+    return UUID::ToString(UUID::GenerateRandomUUID());
 }
 
 // Initializes the tracker lazily on first use, reading the current config from
@@ -65,34 +78,42 @@ inline std::string GetActiveQueryId(ClientContext& context) {
 // options before the first event (e.g. before attaching a graph), while changes
 // made later in the session are ignored.
 inline void EnsureInitialized(ClientContext& context) {
-    static std::mutex mutex;
-    static bool initialized = false;
-
-    std::lock_guard<std::mutex> lock(mutex);
-    if (initialized) {
-        return;
-    }
-
-    auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
-    tracker.set_module("duckdb_graphar");
-    DuckDBPuaConfig analytics_config(context);
-    tracker.init(std::cref(analytics_config));
-    initialized = true;
+    static std::once_flag initialized;
+    std::call_once(initialized, [&] {
+        DuckDBPuaConfig analytics_config(context);
+        auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
+        tracker.set_module("duckdb_graphar");
+        tracker.init(std::cref(analytics_config));
+    });
 }
 
-inline void EmitGraphOperationEvent(ClientContext& context, const std::string& function_name,
-                                    const std::string& table_name = "") {
-    EnsureInitialized(context);
-    auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
-    const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
-    boost::json::object payload;
-    payload["function"] = function_name;
-    if (!table_name.empty()) {
-        payload["table"] = table_name;
+template <class Fill>
+inline void EmitEvent(ClientContext& context, analytics::usage_analytics::EventCode code, Fill&& fill) noexcept {
+    try {
+        EnsureInitialized(context);
+        auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
+        if (tracker.disabled()) return;
+        boost::json::object payload;
+        fill(payload);
+        const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
+        if (code != analytics::usage_analytics::EventCode::End) analytics::usage_analytics::AddSystemInfo(payload);
+        tracker.emit(analytics::usage_analytics::MakeQuerySession(process_id, GetActiveQueryId(context)), code,
+                     std::move(payload));
+    } catch (...) {
+        // Do not propagate analytics exceptions to SQL execution.
     }
-    analytics::usage_analytics::AddSystemInfo(payload);
-    tracker.emit(analytics::usage_analytics::MakeQuerySession(process_id, GetActiveQueryId(context)),
-                 analytics::usage_analytics::EventCode::Event, std::move(payload));
+}
+
+template <class TableName>
+inline void EmitGraphOperationEvent(ClientContext& context, std::string_view function_name,
+                                    TableName&& table_name) noexcept {
+    EmitEvent(context, analytics::usage_analytics::EventCode::Event, [&](boost::json::object& payload) {
+        payload["function"] = boost::json::string_view(function_name.data(), function_name.size());
+        const auto& name = table_name();
+        if (!name.empty()) {
+            payload["table"] = boost::json::string_view(name.data(), name.size());
+        }
+    });
 }
 
 }  // namespace usage_analytics

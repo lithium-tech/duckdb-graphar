@@ -4,8 +4,7 @@
 #include "readers/scan_spec.hpp"
 #include "utils/func.hpp"
 
-#include <algorithm>
-#include <iterator>
+#include <utility>
 
 namespace duckdb {
 //-------------------------------------------------------------------
@@ -13,7 +12,7 @@ namespace duckdb {
 //-------------------------------------------------------------------
 unique_ptr<FunctionData> ReadHop::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                 vector<LogicalType>& return_types, vector<Identifier>& names) {
-    auto bind_data = make_uniq<ReadHopBindData>();
+    auto bind_data = make_uniq<ReadHopBindData>(context);
 
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -21,14 +20,14 @@ unique_ptr<FunctionData> ReadHop::BindGraphPath(ClientContext& context, TableFun
 
 unique_ptr<FunctionData> ReadHop::BindEdgePath(ClientContext& context, TableFunctionBindInput& input,
                                                vector<LogicalType>& return_types, vector<Identifier>& names) {
-    auto bind_data = make_uniq<ReadHopBindData>();
+    auto bind_data = make_uniq<ReadHopBindData>(context);
     HopBase::SetBindDataByEdgePath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
 
 unique_ptr<FunctionData> ReadHop::BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                   vector<LogicalType>& return_types, vector<Identifier>& names) {
-    auto bind_data = make_uniq<ReadHopBindData>();
+    auto bind_data = make_uniq<ReadHopBindData>(context);
 
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -37,15 +36,14 @@ unique_ptr<FunctionData> ReadHop::BindEdgeCatalog(ClientContext& context, TableF
 unique_ptr<FunctionData> ReadHop::FinishBind(ClientContext& context, TableFunctionBindInput& input,
                                              unique_ptr<ReadHopBindData> bind_data, vector<LogicalType>& return_types,
                                              vector<Identifier>& names) {
-    HopBase::SetTwoHopBindData(input, *bind_data);
+    HopBase::SetTwoHopBindData(context, input, *bind_data);
 
     ReadBase::SetBindData(bind_data->graph_info, bind_data->edge_info, *bind_data, GetFunctionName(),
                           {SRC_GID_COLUMN, DST_GID_COLUMN});
 
     names = StringsToIdentifiers(bind_data->GetFlattenPropNames());
     const auto& fpt = bind_data->GetFlattenPropTypes();
-    std::transform(fpt.begin(), fpt.end(), std::back_inserter(return_types),
-                   [](const auto& return_type) { return GraphArFunctions::graphArT2duckT(return_type); });
+    return_types.insert(return_types.end(), fpt.begin(), fpt.end());
 
     return std::move(bind_data);
 }
@@ -87,11 +85,10 @@ TableFunctionSet ReadHop::GetFunctions() {
 unique_ptr<GlobalTableFunctionState> ReadHop::InitWrapper(ClientContext& context, TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<ReadHopBindData>();
     EmitScanEvent(context, bind);
-    vector<LogicalType> types;
-    for (const auto& type : bind.GetFlattenPropTypes()) types.push_back(GraphArFunctions::graphArT2duckT(type));
     return make_uniq<graphar_scan::HopScanGlobal>(
-        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), *bind.GetCounts(), bind.vids,
-        bind.excluded_vids, types, bind.GetFlattenPropNames(), input.column_ids, vector<column_t>{}, nullptr);
+        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.GetCounts(), bind.GetVids(),
+        bind.GetExcludedVids(), bind.GetFlattenPropTypes(), bind.GetFlattenPropNames(), input.column_ids,
+        vector<column_t>{}, nullptr);
 }
 
 unique_ptr<LocalTableFunctionState> ReadHop::InitLocalWrapper(ExecutionContext& context, TableFunctionInitInput&,

@@ -32,11 +32,14 @@ std::string make_uuid() {
     }
 }
 
-const std::string kDefaultModule = [] {
-    boost::system::error_code ec;
-    const auto path = boost::dll::program_location(ec);
-    return ec ? std::string{"unknown"} : path.filename().string();
-}();
+const std::string& DefaultModule() {
+    static const std::string module = [] {
+        boost::system::error_code ec;
+        const auto path = boost::dll::program_location(ec);
+        return ec ? std::string{"unknown"} : path.filename().string();
+    }();
+    return module;
+}
 
 std::int64_t event_ts() {
     const auto now = std::chrono::system_clock::now().time_since_epoch();
@@ -53,10 +56,10 @@ class Tracker::Impl {
 public:
     Impl() {
         common_fields_.emplace(fields::kProcessId, make_uuid());
-        common_fields_.emplace(fields::kModule, kDefaultModule);
+        common_fields_.emplace(fields::kModule, DefaultModule());
     }
 
-    void init(const Tracker& tracker, config::ConfigRef config) noexcept {
+    void init(const Tracker& tracker, config::ConfigRef config) {
         if (!shutdown_.load(std::memory_order_acquire)) {
             return;
         }
@@ -81,8 +84,8 @@ public:
         }
     }
 
-    void set_module(const std::string& module) noexcept {
-        common_fields_[fields::kModule] = module.empty() ? kDefaultModule : module;
+    void set_module(const std::string& module) {
+        common_fields_[fields::kModule] = module.empty() ? DefaultModule() : module;
     }
 
     const boost::json::object& common_fields() const noexcept { return common_fields_; }
@@ -100,7 +103,7 @@ public:
         sinks_.push_back({name, sink, construct});
     }
 
-    void register_sinks_from(const Impl& source) noexcept {
+    void register_sinks_from(const Impl& source) {
         for (const auto& registered : source.sinks_) {
             auto sink = registered.construct();
             ISink& component = *sink;
@@ -146,8 +149,8 @@ public:
                 std::optional<Session> session;
                 if (sessions_.try_emplace_and_cvisit(
                         thread_id,
-                        [&session](auto& item) noexcept { session = item.second; },
-                        [&session](auto& item) noexcept { session = item.second; })) {
+                        [&session](auto& item) { session = item.second; },
+                        [&session](auto& item) { session = item.second; })) {
                     emit_one(*session, EventCode::Start, {});
                 }
 
@@ -244,11 +247,11 @@ Tracker::Tracker() : impl_(std::make_unique<Impl>()) {}
 
 Tracker::~Tracker() noexcept { shutdown(); }
 
-void Tracker::init(config::ConfigRef config) noexcept { impl_->init(*this, config); }
+void Tracker::init(config::ConfigRef config) { impl_->init(*this, config); }
 
 void Tracker::shutdown() noexcept { impl_->shutdown(); }
 
-void Tracker::set_module(const std::string& module) noexcept { impl_->set_module(module); }
+void Tracker::set_module(const std::string& module) { impl_->set_module(module); }
 
 const boost::json::object& Tracker::common_fields() const noexcept { return impl_->common_fields(); }
 
@@ -256,11 +259,11 @@ void Tracker::disable(bool disabled) noexcept { impl_->disable(disabled); }
 
 bool Tracker::disabled() const noexcept { return impl_->disabled(); }
 
-void Tracker::register_sink(const std::string& name, ISink& sink, std::unique_ptr<ISink> (*construct)()) noexcept {
+void Tracker::register_sink(const std::string& name, ISink& sink, std::unique_ptr<ISink> (*construct)()) {
     impl_->register_sink(name, sink, construct);
 }
 
-void Tracker::register_sinks_from(const Tracker& source) noexcept { impl_->register_sinks_from(*source.impl_); }
+void Tracker::register_sinks_from(const Tracker& source) { impl_->register_sinks_from(*source.impl_); }
 
 void Tracker::clear_sinks() noexcept { impl_->clear_sinks(); }
 

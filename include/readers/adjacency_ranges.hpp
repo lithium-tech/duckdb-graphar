@@ -5,6 +5,7 @@
 #include <limits>
 #include <memory_resource>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -21,13 +22,6 @@ struct ChunkTask {
     int64_t edge_chunk;
     RowRanges ranges;
 };
-
-inline int64_t CheckedRangeLength(int64_t begin, int64_t end) {
-    if (begin < 0 || end < begin) {
-        throw std::invalid_argument("Invalid GraphAr adjacency range");
-    }
-    return end - begin;
-}
 
 // A resumable partition cursor. Pull supplies ordered partition-relative ranges on demand.
 // Retain at most one mapped range beyond the next physical file, even for a huge CSR run.
@@ -63,10 +57,7 @@ public:
         auto refill = [&] {
             while (current.first == current.second && !exhausted) {
                 exhausted = !pull(current);
-                if (exhausted)
-                    current = {0, 0};
-                else
-                    CheckedRangeLength(current.first, current.second);
+                if (exhausted) current = {0, 0};
             }
             return current.first != current.second;
         };
@@ -111,45 +102,10 @@ inline int64_t LogicalTaskSize(int64_t rows, size_t workers) {
     return rows / threads + (rows % threads != 0);
 }
 
-// Trim only after windows have been coalesced. Keep their internal gaps and batch origins.
-inline void TrimWindows(RowRanges& windows, const RowRanges& ranges) {
-    size_t r = 0, out = 0;
-    for (auto window : windows) {
-        while (r < ranges.size() && ranges[r].second <= window.first) ++r;
-        auto end = window.first;
-        while (r < ranges.size() && ranges[r].first < window.second) {
-            end = std::min(window.second, ranges[r].second);
-            if (ranges[r].second > window.second) break;
-            ++r;
-        }
-        if (end > window.first) windows[out++] = {window.first, end};
-    }
-    windows.resize(out);
-}
-
-// The scan processes whole vector windows, including gaps within a window.
-inline RowRanges CoverWindows(const RowRanges& ranges, int64_t width) {
-    RowRanges result(ranges.get_allocator().resource());
-    if (ranges.empty()) return result;
-    const auto limit = ranges.back().second;
-    for (const auto& range : ranges) {
-        const auto begin = result.empty() ? range.first : std::max(range.first, result.back().second);
-        if (range.second <= begin) continue;
-        const auto length = range.second - begin;
-        const auto padding = (width - length % width) % width;
-        const auto end = range.second + std::min(padding, limit - range.second);
-        if (!result.empty() && result.back().second == begin)
-            result.back().second = end;
-        else
-            result.emplace_back(begin, end);
-    }
-    TrimWindows(result, ranges);
-    return result;
-}
-
 // The visitor returns false when no further row groups are needed.
 template <class Visit>
-inline void VisitIntersectingRowGroups(const RowRanges& ranges, const RowRanges& groups, int64_t start, Visit visit) {
+inline void VisitIntersectingRowGroups(std::span<const RowRange> ranges, const RowRanges& groups, int64_t start,
+                                       Visit visit) {
     size_t r = 0;
     while (r < ranges.size() && ranges[r].second <= start) ++r;
     if (r == ranges.size() || groups.empty()) return;

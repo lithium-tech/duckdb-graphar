@@ -3,6 +3,7 @@
 #include "readers/adjacency_ranges.hpp"
 
 #include <limits>
+#include <span>
 
 namespace duckdb::graphar_scan {
 
@@ -27,34 +28,45 @@ public:
                 ranges[used++] = range;
             }
         }
-        if (used != ranges.size()) {
+        if (used == 1 && ranges.front() == full_range) {
+            RowRanges empty(ranges.get_allocator());
+            ranges.swap(empty);
+            full = true;
+        } else if (used != ranges.size()) {
             ranges.resize(used);
             // Avoid retaining capacity for discarded ranges.
             ranges.shrink_to_fit();
         }
     }
     static VidRanges Full(std::pmr::memory_resource* memory = std::pmr::get_default_resource()) {
-        return VidRanges(RowRanges({{0, limit}}, memory));
+        VidRanges result{RowRanges(memory)};
+        result.full = true;
+        return result;
     }
-    bool IsFull() const { return ranges.size() == 1 && ranges[0] == RowRange{0, limit}; }
-    bool Empty() const { return ranges.empty(); }
-    const RowRanges& Ranges() const { return ranges; }
+    bool IsFull() const { return full; }
+    bool Empty() const { return !full && ranges.empty(); }
+    std::span<const RowRange> Ranges() const {
+        return full ? std::span<const RowRange>(&full_range, 1) : std::span<const RowRange>(ranges);
+    }
     uint64_t Count() const {
         uint64_t result = 0;
-        for (const auto& r : ranges) result += r.second - r.first;
+        for (const auto& r : Ranges()) result += r.second - r.first;
         return result;
     }
     void Intersect(VidRanges&& other) {
         if (other.IsFull()) return;
         if (IsFull()) {
             ranges = std::move(other.ranges);
+            full = false;
             return;
         }
         ranges = IntersectRanges(ranges, other.ranges);
     }
 
 private:
+    static constexpr RowRange full_range{0, limit};
     RowRanges ranges;
+    bool full = false;
 };
 
 // Reserve partition descriptors in physical order without copying the underlying VID intervals.
@@ -83,12 +95,13 @@ public:
 
     int64_t Count() const { return count; }
     int64_t RowCount() const { return rows; }
+    std::span<const RowRange> Ranges() const { return domain.Ranges(); }
 
     Selection Reserve() {
-        const auto& ranges = domain.Ranges();
+        const auto ranges = domain.Ranges();
         const auto chunk = std::max(position, ranges[next_range].first) / chunk_size;
         const auto first = next_range;
-        const auto end = chunk * chunk_size + Width(chunk);
+        const auto end = Base(chunk) + Width(chunk);
         if (ranges[next_range].second <= end) {
             ++next_range;
             // Skip a long run of intervals inside one partition without holding the queue lock for a linear scan.
@@ -103,11 +116,12 @@ public:
         return {chunk, first, last};
     }
 
-    int64_t Width(int64_t chunk) const { return std::min(vertex_count - chunk * chunk_size, chunk_size); }
+    int64_t Base(int64_t chunk) const { return chunk * chunk_size; }
+    int64_t Width(int64_t chunk) const { return std::min(vertex_count - Base(chunk), chunk_size); }
 
     bool NextRange(Selection& selected, RowRange& range) const {
         if (selected.first == selected.last) return false;
-        const auto base = selected.chunk * chunk_size;
+        const auto base = Base(selected.chunk);
         const auto end = base + Width(selected.chunk);
         const auto& input = domain.Ranges()[selected.first++];
         range = {std::max(base, input.first) - base, std::min(end, input.second) - base};

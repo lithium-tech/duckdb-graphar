@@ -1,5 +1,7 @@
 #pragma once
 
+#include "readers/sparse_growth.hpp"
+
 #include <boost/unordered/unordered_flat_set.hpp>
 
 #include <algorithm>
@@ -32,6 +34,10 @@ public:
             exhausted = true;
         return Ready();
     }
+    bool Parked() {
+        --acquiring;
+        return Ready();
+    }
     bool Complete() {
         --outstanding;
         return Ready();
@@ -44,7 +50,7 @@ private:
     bool exhausted = false;
 };
 
-// Promote when the allocated sparse ID slots reach the bitmap size.
+// Promote when bitmap storage is no larger than the sparse storage or a required growth.
 class ChunkVertices {
     using SparseSet = boost::unordered_flat_set<uint64_t, boost::hash<uint64_t>, std::equal_to<uint64_t>,
                                                 std::pmr::polymorphic_allocator<uint64_t>>;
@@ -65,7 +71,11 @@ public:
             bits[index / 64] |= uint64_t{1} << (index % 64);
             return;
         }
-        if (sparse.insert(index).second && sparse.bucket_count() >= words) {
+        if (PromoteBeforeGrowth(sparse, sparse.size() + 1, words)) {
+            if (sparse.contains(index)) return;
+            MakeDense();
+            bits[index / 64] |= uint64_t{1} << (index % 64);
+        } else if (sparse.insert(index).second && sparse.bucket_count() >= words) {
             MakeDense();
         }
     }
@@ -78,6 +88,9 @@ public:
         return bits.empty() ? sparse.empty()
                             : std::none_of(bits.begin(), bits.end(), [](auto word) { return word != 0; });
     }
+
+private:
+    friend class ChunkFrontier;
 
     bool Exclude(const ChunkVertices& other) {
         if (bits.empty()) {
@@ -116,7 +129,7 @@ public:
                         size += !sparse.contains(index);
                         if (size >= words) break;
                     }
-                    if (size >= words) {
+                    if (PromoteBeforeGrowth(sparse, size, words)) {
                         MakeDense();
                     } else if (size > sparse.max_load()) {
                         sparse.reserve(size);
@@ -138,6 +151,7 @@ public:
         }
     }
 
+public:
     // A dense cursor borrows immutable root bits, or takes ownership of a consumed frontier chunk.
     // Sparse chunks need a local sort, but never a materialized vector of CSR ranges.
     class RangeCursor {
@@ -222,7 +236,7 @@ private:
         for (auto index : sparse) bits[index / 64] |= uint64_t{1} << (index % 64);
         ReleaseSparse();
     }
-    uint64_t words;
+    const uint64_t words;
     std::mutex merge_lock;
     SparseSet sparse;
     std::pmr::vector<uint64_t> bits;
@@ -231,19 +245,20 @@ private:
 // Chunk-local IDs preserve CSR order without a global VID sort.
 class ChunkFrontier {
 public:
-    explicit ChunkFrontier(uint64_t chunk_size, std::pmr::memory_resource* memory = std::pmr::get_default_resource())
-        : chunk_size(chunk_size), memory(memory), chunks(memory) {}
+    explicit ChunkFrontier(uint64_t chunk_size, std::pmr::memory_resource* memory = std::pmr::get_default_resource(),
+                           std::optional<uint64_t> domain = std::nullopt)
+        : chunk_size(chunk_size), memory(memory), domain(domain), chunks(memory) {}
 
     ChunkFrontier(const ChunkFrontier&) = delete;
     ChunkFrontier& operator=(const ChunkFrontier&) = delete;
     ChunkFrontier(ChunkFrontier&&) = delete;
     ChunkFrontier& operator=(ChunkFrontier&&) = delete;
 
-    void Clear() { chunks.clear(); }
     bool Empty() const { return chunks.empty(); }
 
     bool Contains(int64_t vid) const {
         const auto id = static_cast<uint64_t>(vid);
+        if (domain && id >= *domain) return false;
         const auto it = chunks.find(id / chunk_size);
         return it != chunks.end() && it->second.Contains(id % chunk_size);
     }
@@ -251,14 +266,19 @@ public:
     class Inserter {
     public:
         explicit Inserter(ChunkFrontier& frontier) : frontier(frontier) {}
-        void Insert(int64_t vid) {
+        bool Insert(int64_t vid) {
             const auto id = static_cast<uint64_t>(vid);
+            if (frontier.domain && id >= *frontier.domain) return false;
             const auto chunk = id / frontier.chunk_size;
             if (!last || chunk != last_chunk) {
-                last = &frontier.chunks.try_emplace(chunk, frontier.chunk_size, frontier.memory).first->second;
+                const auto width = frontier.domain
+                                       ? std::min(frontier.chunk_size, *frontier.domain - chunk * frontier.chunk_size)
+                                       : frontier.chunk_size;
+                last = &frontier.chunks.try_emplace(chunk, width, frontier.memory).first->second;
                 last_chunk = chunk;
             }
             last->Insert(id % frontier.chunk_size);
+            return true;
         }
 
     private:
@@ -272,6 +292,7 @@ public:
         explicit Membership(const ChunkFrontier& frontier) : frontier(frontier) {}
         bool Contains(int64_t vid) {
             const auto id = static_cast<uint64_t>(vid);
+            if (frontier.domain && id >= *frontier.domain) return false;
             const auto chunk = id / frontier.chunk_size;
             if (!initialized || chunk != last_chunk) {
                 const auto it = frontier.chunks.find(chunk);
@@ -346,8 +367,9 @@ public:
     }
 
 private:
-    uint64_t chunk_size;
-    std::pmr::memory_resource* memory;
+    const uint64_t chunk_size;
+    std::pmr::memory_resource* const memory;
+    const std::optional<uint64_t> domain;
     std::mutex merge_lock;
     std::pmr::map<uint64_t, ChunkVertices> chunks;
 };

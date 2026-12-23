@@ -32,10 +32,10 @@ public:
         return instance;
     }
 
-    void init(config::ConfigRef config = std::nullopt) noexcept;
+    void init(config::ConfigRef config = std::nullopt);
     void shutdown() noexcept;
 
-    void set_module(const std::string& module) noexcept;
+    void set_module(const std::string& module);
     const boost::json::object& common_fields() const noexcept;
 
     void disable(bool disabled = true) noexcept;
@@ -43,11 +43,11 @@ public:
 
     template <SinkComponent Sink>
     requires std::default_initializable<Sink>
-    void register_sink(Sink& sink) noexcept {
+    void register_sink(Sink& sink) {
         register_sink(Sink::kName, sink, []() -> std::unique_ptr<ISink> { return std::make_unique<Sink>(); });
     }
 
-    void register_sinks_from(const Tracker& source) noexcept;
+    void register_sinks_from(const Tracker& source);
     void clear_sinks() noexcept;
 
     ISink* find_sink(const std::string& name) noexcept;
@@ -95,7 +95,7 @@ private:
     }
 
     void register_sink(
-        const std::string& name, ISink& sink, std::unique_ptr<ISink> (*construct)()) noexcept;
+        const std::string& name, ISink& sink, std::unique_ptr<ISink> (*construct)());
 
     void emit_payload(EventCode code, boost::json::object&& payload);
     void emit_payload(const Session& session, EventCode code, boost::json::object&& payload);
@@ -107,6 +107,13 @@ private:
 #define TRACKER_INSTANCE() ::analytics::usage_analytics::Tracker::GetInstance()
 #define TRACKER_REGISTER_COMPONENT_SINK(sink)                                           \
     [[maybe_unused]] const bool BOOST_PP_CAT(tracker_sink_registration_, __COUNTER__) = \
-        (TRACKER_INSTANCE().register_sink(sink), true)
+        [] {                                                                          \
+            try {                                                                      \
+                TRACKER_INSTANCE().register_sink(sink);                                \
+                return true;                                                           \
+            } catch (...) {                                                            \
+                return false;                                                          \
+            }                                                                          \
+        }()
 
 }  // namespace analytics::usage_analytics

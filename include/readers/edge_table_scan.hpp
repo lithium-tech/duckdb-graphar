@@ -1,6 +1,7 @@
 #pragma once
 
 #include "readers/edge_scan.hpp"
+#include "readers/native_partition_wait.hpp"
 #include "readers/partition_scan_queue.hpp"
 #include "readers/scan_spec.hpp"
 #include "utils/type_info.hpp"
@@ -18,17 +19,14 @@ inline bool IsOrderedLayout(graphar::AdjListType layout) {
 }
 
 inline ScanSpec BuildEdgeScanSpec(ClientContext& context, const graphar::EdgeInfo& info,
-                                  const TableFunctionInitInput& input,
-                                  std::optional<graphar::AdjListType> counted_layout = std::nullopt) {
+                                  const TableFunctionInitInput& input) {
     auto spec = BuildScanSpec(context, input, 2);
     bool found = false;
+    std::optional<uint64_t> domain_counts[2];
     auto score = [&](graphar::AdjListType layout) {
         const auto col = IsSourceLayout(layout) ? 0 : 1;
-        // Reuse completed count metadata for unrestricted scans.
-        const bool reuse = spec.domains[0].IsFull() && spec.domains[1].IsFull() && spec.membership[0].empty() &&
-                           spec.membership[1].empty() && counted_layout == layout;
-        return std::make_tuple(spec.domains[col].Count(), spec.membership[col].empty(), !reuse,
-                               !IsOrderedLayout(layout));
+        if (!domain_counts[col]) domain_counts[col] = spec.domains[col].Count();
+        return std::make_tuple(*domain_counts[col], spec.membership[col].empty(), !IsOrderedLayout(layout));
     };
     for (auto layout : all_adj_list_types) {
         if (!info.HasAdjacentListType(layout)) continue;
@@ -54,7 +52,6 @@ struct TablePartition {
     PhysicalPartition files;
     VidPartitions::Selection selected;
     std::optional<PlanningCsrOffsetChunk> offsets;
-    int64_t previous_end = 0;
 };
 
 class EdgeTableScanGlobal final : public GlobalTableFunctionState, public GraphScanLayout {
@@ -63,7 +60,7 @@ public:
                         const std::string& graph_prefix, const vector<LogicalType>& types,
                         const vector<std::string>& names, const std::shared_ptr<GraphArCounts>& counts, ScanSpec spec)
         : GraphScanLayout(context, info, graph_prefix, spec.adjacency, types, names, spec.output_columns,
-                          spec.predicate_columns, spec.multi_filter.get(), false, false, spec.memory),
+                          spec.predicate_columns, std::move(spec.multi_filter), false, false, spec.memory),
           counts(counts),
           count_reader(context, *counts),
           edge_chunk_size(info->GetChunkSize()) {
@@ -88,25 +85,25 @@ public:
 
     idx_t MaxThreads() const override { return max_threads; }
 
-    bool Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
-        if (!queue) return false;
+    PartitionAcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
+        if (!queue) return PartitionAcquireResult::EXHAUSTED;
         auto prepare = [&](ChunkTask physical, uint64_t workers) {
             return PrepareTask(context, std::move(physical), workers);
         };
-        bool acquired;
+        PartitionAcquireResult acquired;
         if (selection) {
             auto& local = input.local_state->Cast<GraphScanLocal>();
             acquired = queue->Next([&](int64_t) { return selection->Reserve(); },
                                    [&](auto selected) { return ReadPartition(context, local, selected); },
                                    [&](TablePartition& part) { return NextFile(context, local, part); }, prepare, task,
-                                   task_id, [&] { context.BlockingInterruptCheck(); });
+                                   task_id, [&] { context.BlockingInterruptCheck(); }, &input);
         } else {
             acquired = queue->Next(
                 [&](int64_t chunk) {
                     context.InterruptCheck();
                     return count_reader.EdgeCount(adjacency, chunk);
                 },
-                prepare, task, task_id, [&] { context.BlockingInterruptCheck(); });
+                prepare, task, task_id, [&] { context.BlockingInterruptCheck(); }, &input);
         }
         return acquired;
     }
@@ -141,8 +138,6 @@ private:
                     FilterPropagateResult::FILTER_ALWAYS_FALSE)
                     continue;
                 result = local.MapEdgeRange(context, count_reader, part.selected.chunk, width, range, part.offsets);
-                if (result.first < part.previous_end) throw IOException("Invalid GraphAr adjacency range order");
-                part.previous_end = result.second;
                 if (part.selected.first == part.selected.last) part.offsets.reset();
                 return true;
             }
@@ -157,7 +152,7 @@ private:
     const int64_t edge_chunk_size;
     std::optional<VidPartitions> selection;
     std::vector<const Expression*> membership_expressions;
-    std::optional<PartitionScanQueue<ScanTask, TablePartition>> queue;
+    std::optional<PartitionScanQueue<ScanTask, TablePartition, NativePartitionWait>> queue;
     idx_t max_threads = 1;
 };
 
@@ -167,7 +162,7 @@ public:
                           const std::string& graph_prefix, const vector<LogicalType>& types,
                           const vector<std::string>& names, const std::shared_ptr<GraphArCounts>& counts, ScanSpec spec)
         : GraphScanLayout(context, info, graph_prefix, types, names, spec.output_columns, spec.predicate_columns,
-                          spec.multi_filter.get(), spec.memory) {
+                          std::move(spec.multi_filter), spec.memory) {
         SetNativeFilters(std::move(spec.native_filters));
         if (spec.domains[0].Empty()) return;
         vertex_count = counts->VertexCount(context);
@@ -188,23 +183,23 @@ public:
 
     idx_t MaxThreads() const override { return max_threads; }
 
-    bool Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
-        if (!queue) return false;
+    PartitionAcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
+        if (!queue) return PartitionAcquireResult::EXHAUSTED;
         auto prepare = [&](ChunkTask physical, uint64_t workers) {
             return PrepareTask(context, std::move(physical), workers);
         };
-        bool acquired;
+        PartitionAcquireResult acquired;
         if (selection) {
             auto& local = input.local_state->Cast<GraphScanLocal>();
             acquired =
                 queue->Next([&](int64_t) { return selection->Reserve(); },
                             [&](auto selected) { return TablePartition(selected, vertex_chunk_size, memory.get()); },
                             [&](TablePartition& part) { return NextFile(context, local, part); }, prepare, task,
-                            task_id, [&] { context.BlockingInterruptCheck(); });
+                            task_id, [&] { context.BlockingInterruptCheck(); }, &input);
         } else {
             acquired = queue->Next(
                 [&](int64_t chunk) { return std::min(vertex_count - chunk * vertex_chunk_size, vertex_chunk_size); },
-                prepare, task, task_id, [&] { context.BlockingInterruptCheck(); });
+                prepare, task, task_id, [&] { context.BlockingInterruptCheck(); }, &input);
         }
         return acquired;
     }
@@ -229,7 +224,7 @@ private:
     int64_t vertex_count = 0;
     std::optional<VidPartitions> selection;
     std::vector<const Expression*> membership_expressions;
-    std::optional<PartitionScanQueue<ScanTask, TablePartition>> queue;
+    std::optional<PartitionScanQueue<ScanTask, TablePartition, NativePartitionWait>> queue;
     idx_t max_threads = 1;
 };
 

@@ -94,8 +94,8 @@ static void LoadInternal(ExtensionLoader& loader) {
 
     config.AddExtensionOption("graphar_internal_reader_type",
                               "Internal reader to use for reading graph data files: 'auto' (default, DuckDB for "
-                              "parquet, Arrow otherwise), 'duckdb' (always DuckDB, parquet only), 'arrow' (always "
-                              "Arrow).",
+                              "Parquet, Arrow otherwise), 'duckdb' (Parquet and CSV topology in two_hop), "
+                              "'arrow' (always Arrow).",
                               LogicalType::VARCHAR, Value("auto"));
     config.AddExtensionOption("graphar_pua_sink_jsonl_file_path", "Product usage analytics JSONL spool directory.",
                               LogicalType::VARCHAR, Value(""));

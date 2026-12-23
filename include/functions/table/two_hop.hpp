@@ -7,6 +7,7 @@
 namespace duckdb {
 class TwoHopBindData final : public HopBaseBindData {
 public:
+    using HopBaseBindData::HopBaseBindData;
     unique_ptr<FunctionData> Copy() const override { return make_uniq<TwoHopBindData>(*this); }
     bool Equals(const FunctionData& other_p) const override {
         const auto& other = other_p.Cast<TwoHopBindData>();
@@ -46,7 +47,7 @@ public:
     }
     static void Register(ExtensionLoader& loader) { loader.RegisterFunction(GetFunctions()); }
 
-    static std::string GetFunctionName() { return "two_hop"; }
+    static constexpr const char* GetFunctionName() { return "two_hop"; }
 };
 
 }  // namespace duckdb

@@ -6,8 +6,6 @@
 
 #include <duckdb/storage/statistics/node_statistics.hpp>
 
-#include <algorithm>
-#include <iterator>
 #include <optional>
 #include <utility>
 
@@ -31,12 +29,12 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
     const auto file_path = StringValue::Get(input.inputs[0]);
     const std::string v_type = StringValue::Get(input.named_parameters.at("type"));
 
-    auto bind_data = make_uniq<ReadBindData>();
+    auto bind_data = make_uniq<ReadBindData>(context);
     auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
     if (maybe_graph_info.has_error()) {
         throw IOException("Failed to load graph info from path: %s", file_path);
     }
-    auto graph_info = maybe_graph_info.value();
+    auto graph_info = std::move(maybe_graph_info).value();
 
     auto vertex_info = graph_info->GetVertexInfo(v_type);
 
@@ -49,9 +47,7 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
     bind_data->SetTableName(file_path);
 
     names = StringsToIdentifiers(bind_data->flatten_prop_names);
-    std::transform(bind_data->flatten_prop_types.begin(), bind_data->flatten_prop_types.end(),
-                   std::back_inserter(return_types),
-                   [](const auto& return_type) { return GraphArFunctions::graphArT2duckT(return_type); });
+    return_types.insert(return_types.end(), bind_data->flatten_prop_types.begin(), bind_data->flatten_prop_types.end());
 
     if (timer) timer->print();
 
@@ -62,17 +58,15 @@ unique_ptr<FunctionData> ReadVertices::Bind(ClientContext& context, TableFunctio
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadVertices::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
-    auto count = bd.GetCounts()->VertexCount(context);
+    auto count = bd.GetCounts().VertexCount(context);
     return make_uniq<NodeStatistics>(count, count);
 }
 unique_ptr<GlobalTableFunctionState> ReadVertices::InitScan(ClientContext& context, TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<ReadBindData>();
     const auto& vertex = std::get<std::shared_ptr<graphar::VertexInfo>>(bind.type_info);
-    vector<LogicalType> types;
-    for (const auto& type : bind.flatten_prop_types) types.push_back(GraphArFunctions::graphArT2duckT(type));
     EmitScanEvent(context, bind);
-    return make_uniq<graphar_scan::VertexTableScanGlobal>(context, vertex, bind.graph_info->GetPrefix(), types,
-                                                          bind.flatten_prop_names, bind.GetCounts(),
+    return make_uniq<graphar_scan::VertexTableScanGlobal>(context, vertex, bind.graph_info->GetPrefix(),
+                                                          bind.flatten_prop_types, bind.flatten_prop_names, bind.counts,
                                                           graphar_scan::BuildScanSpec(context, input, 1));
 }
 

@@ -29,7 +29,7 @@ show_current_version() {
     else
         echo "  duckdb submodule: not initialized"
     fi
-    
+
     if [ -d "$PROJECT_ROOT/extension-ci-tools" ] && [ -e "$PROJECT_ROOT/extension-ci-tools/.git" ]; then
         cd "$PROJECT_ROOT/extension-ci-tools"
         tools_version=$(git describe --tags --always --match 'v*' 2>/dev/null || git rev-parse --short HEAD 2>/dev/null || echo "unknown")
@@ -38,7 +38,7 @@ show_current_version() {
     else
         echo "  extension-ci-tools submodule: not initialized"
     fi
-    
+
     exit 0
 }
 
@@ -67,70 +67,29 @@ fi
 echo "=========================================="
 echo ""
 
-# Update duckdb submodule
-echo "Step 1: Updating duckdb submodule..."
-if [ -d "$PROJECT_ROOT/duckdb" ] && [ -e "$PROJECT_ROOT/duckdb/.git" ]; then
-    cd "$PROJECT_ROOT/duckdb"
+# Resolve both targets before changing either checkout.
+SUBMODULES=(duckdb extension-ci-tools)
+COMMITS=()
+for submodule in "${SUBMODULES[@]}"; do
+    directory="$PROJECT_ROOT/$submodule"
+    if [ ! -e "$directory/.git" ]; then
+        echo "Error: $submodule submodule not initialized" >&2
+        exit 1
+    fi
     if [ "$FAST_MODE" = false ]; then
-        echo "  Fetching tags from origin..."
-        git fetch --tags origin
-        echo ""
-    else
-        echo "  Skipping fetch (using local tags only)..."
+        git -C "$directory" fetch --tags origin
     fi
-    echo "  Checking out $NEW_VERSION..."
-    if git rev-parse "$NEW_VERSION" >/dev/null 2>&1; then
-        git checkout "$NEW_VERSION"
-        echo "  ✓ Updated duckdb to $NEW_VERSION"
-    else
-        echo "  ✗ Version $NEW_VERSION not found"
-        if [ "$FAST_MODE" = false ]; then
-            echo "  Available tags (last 10):"
-            git tag -l 'v*' | tail -10
-        else
-            echo "  Try running without --fast to fetch remote tags"
-        fi
+    if ! commit=$(git -C "$directory" rev-parse --verify "$NEW_VERSION^{commit}"); then
+        echo "Error: Version $NEW_VERSION not found in $submodule" >&2
+        exit 1
     fi
-    cd "$PROJECT_ROOT"
-else
-    echo "  ✗ duckdb submodule not initialized"
-    echo "  Run: git submodule update --init duckdb"
-fi
-echo ""
+    COMMITS+=("$commit")
+done
 
-# Update extension-ci-tools submodule
-echo "Step 2: Updating extension-ci-tools submodule..."
-if [ -d "$PROJECT_ROOT/extension-ci-tools" ] && [ -e "$PROJECT_ROOT/extension-ci-tools/.git" ]; then
-    cd "$PROJECT_ROOT/extension-ci-tools"
-    if [ "$FAST_MODE" = false ]; then
-        echo "  Fetching tags from origin..."
-        git fetch --tags origin
-        echo ""
-    else
-        echo "  Skipping fetch (using local tags only)..."
-    fi
-    echo "  Checking out $NEW_VERSION..."
-    if git rev-parse "$NEW_VERSION" >/dev/null 2>&1; then
-        git checkout "$NEW_VERSION"
-        echo "  ✓ Updated extension-ci-tools to $NEW_VERSION"
-    else
-        echo "  ✗ Version $NEW_VERSION not found"
-        if [ "$FAST_MODE" = false ]; then
-            echo "  Available tags (last 10):"
-            git tag -l 'v*' | tail -10
-        else
-            echo "  Try running without --fast to fetch remote tags"
-        fi
-    fi
-    cd "$PROJECT_ROOT"
-else
-    echo "  ✗ extension-ci-tools submodule not initialized"
-    echo "  Run: git submodule update --init extension-ci-tools"
-fi
-echo ""
+for i in "${!SUBMODULES[@]}"; do
+    git -C "$PROJECT_ROOT/${SUBMODULES[$i]}" checkout --detach "${COMMITS[$i]}"
+done
 
-echo "=========================================="
 echo "Completed: DuckDB version set to $NEW_VERSION"
-echo "=========================================="
-echo ""
+echo "Update the Makefile release pin and commit the submodule revisions."
 echo "Verify with: $0 --current"

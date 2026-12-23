@@ -12,6 +12,9 @@
 #include <duckdb/main/client_context.hpp>
 #include <duckdb/main/profiler/profiling_node.hpp>
 #include <duckdb/parser/tableref/table_function_ref.hpp>
+#include <duckdb/planner/expression/bound_between_expression.hpp>
+#include <duckdb/planner/expression/bound_conjunction_expression.hpp>
+#include <duckdb/planner/expression/bound_constant_expression.hpp>
 #include <duckdb/planner/expression/bound_reference_expression.hpp>
 #include <duckdb/planner/filter/expression_filter.hpp>
 #include <duckdb/planner/table_filter_set.hpp>
@@ -23,6 +26,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 
 namespace duckdb::graphar_scan {
 
@@ -109,14 +113,14 @@ public:
         if (purpose != Purpose::DATA || row_groups.empty()) partition_stats = vector<PartitionStatistics>();
     }
 
-    bool PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
-                     const ExpressionFilter& filter, RowRanges& ranges, RowRanges& windows) const {
+    void PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
+                     const ExpressionFilter& filter, RowRanges& ranges) const {
         // Parquet min/max alone do not describe NaN or a conversion to another logical type.
         const auto& type = types[projection];
         if (partition_stats.empty() || row_groups.empty() || type != logical_type || type.IsNested() ||
             type.InternalType() == PhysicalType::FLOAT || type.InternalType() == PhysicalType::DOUBLE)
-            return false;
-        if (filter.expr->IsVolatile() || filter.expr->CanThrow()) return false;
+            return;
+        if (filter.expr->IsVolatile() || filter.expr->CanThrow()) return;
         RowRanges kept(ranges.get_allocator().resource());
         bool rejected = false;
         VisitIntersectingRowGroups(ranges, row_groups, 0, [&](size_t index) {
@@ -139,10 +143,8 @@ public:
                 kept.push_back(group);
             return true;
         });
-        if (!rejected) return false;
+        if (!rejected) return;
         ranges = IntersectRanges(ranges, kept);
-        windows = IntersectRanges(windows, kept);
-        return true;
     }
 
     // The single-file bind retains its metadata reader and synchronizes the one-time
@@ -162,8 +164,8 @@ public:
 
 class NativeParquetCursor {
 public:
-    NativeParquetCursor(ExecutionContext& execution, std::shared_ptr<NativeParquetFile> file, const RowRanges& windows,
-                        int64_t start)
+    NativeParquetCursor(ExecutionContext& execution, std::shared_ptr<NativeParquetFile> file,
+                        std::span<const RowRange> ranges, int64_t start)
         : file(std::move(file)), types(this->file->types) {
         auto& context = execution.client;
         auto columns = this->file->columns;
@@ -177,34 +179,77 @@ public:
             filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(
                                               ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(start)));
         }
-        if (windows.back().second < this->file->row_count) {
+        if (ranges.back().second < this->file->row_count) {
             filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(
-                                              ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(windows.back().second)));
+                                              ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(ranges.back().second)));
         }
         if (filters.HasFilter(row_index)) filter_indices.emplace_back(row_index.GetIndex());
         const auto& row_groups = this->file->row_groups;
         if (!row_groups.empty()) {
-            // A full-file window needs no row-group index vector or IN filter.
+            // A full-file range needs no row-group index vector or IN filter.
             // Empty groups must not contribute to the selected group count.
-            if (windows.size() == 1 && start <= row_groups.front().first &&
-                windows.front().first <= row_groups.front().first &&
-                windows.front().second >= row_groups.back().second &&
+            if (ranges.size() == 1 && start <= row_groups.front().first &&
+                ranges.front().first <= row_groups.front().first && ranges.front().second >= row_groups.back().second &&
                 std::all_of(row_groups.begin(), row_groups.end(),
                             [](const RowRange& group) { return group.first < group.second; })) {
                 planned_groups = row_groups.size();
             } else {
-                const auto groups = IntersectingRowGroups(windows, row_groups, start);
-                planned_groups = groups.size();
-                if (!groups.empty() && groups.size() < row_groups.size()) {
+                // Keep consecutive selections as endpoints. Emit completed runs directly
+                // into native predicates, without materializing another array of group IDs.
+                size_t first = 0, last = 0, count = 0;
+                vector<Value> values;
+                vector<unique_ptr<Expression>> runs;
+                auto append_run = [&] {
+                    // BETWEEN has four expression nodes; allow one extra OR node.
+                    // Keep short runs in one IN expression, rather than a larger tree.
+                    if (last - first + 1 > 5) {
+                        runs.push_back(BoundBetweenExpression::Create(
+                            make_uniq<BoundReferenceExpression>(LogicalType::UBIGINT, 0),
+                            make_uniq<BoundConstantExpression>(Value::UBIGINT(first)),
+                            make_uniq<BoundConstantExpression>(Value::UBIGINT(last)), true, true));
+                    } else {
+                        for (auto group = first; group <= last; ++group) values.push_back(Value::UBIGINT(group));
+                    }
+                };
+                VisitIntersectingRowGroups(ranges, row_groups, start, [&](size_t group) {
+                    if (!count) {
+                        first = group;
+                    } else if (group - last != 1) {
+                        append_run();
+                        first = group;
+                    }
+                    last = group;
+                    ++count;
+                    return true;
+                });
+                planned_groups = count;
+                if (count && count < row_groups.size()) {
                     const auto index = columns.size();
                     columns.push_back(this->file->row_group_number);
                     types.push_back(LogicalType::UBIGINT);
-                    vector<Value> values;
-                    values.reserve(groups.size());
-                    for (auto group : groups) values.push_back(Value::UBIGINT(group));
-                    auto expression = ExpressionFilter::CreateInExpression(
-                        make_uniq<BoundReferenceExpression>(LogicalType::UBIGINT, 0), std::move(values));
-                    filters.PushFilter(ProjectionIndex(index), make_uniq<ExpressionFilter>(std::move(expression)));
+                    if (values.empty() && runs.empty()) {
+                        if (count == 1) {
+                            filters.PushFilter(ProjectionIndex(index),
+                                               ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_EQUAL,
+                                                                                        Value::UBIGINT(first)));
+                        } else {
+                            filters.PushFilter(ProjectionIndex(index), ExpressionFilter::CreateComparisonFilter(
+                                                                           ExpressionType::COMPARE_GREATERTHANOREQUALTO,
+                                                                           Value::UBIGINT(first)));
+                            filters.PushFilter(ProjectionIndex(index),
+                                               ExpressionFilter::CreateComparisonFilter(
+                                                   ExpressionType::COMPARE_LESSTHANOREQUALTO, Value::UBIGINT(last)));
+                        }
+                    } else {
+                        append_run();
+                        if (!values.empty()) {
+                            runs.push_back(ExpressionFilter::CreateInExpression(
+                                make_uniq<BoundReferenceExpression>(LogicalType::UBIGINT, 0), std::move(values)));
+                        }
+                        filters.PushFilter(ProjectionIndex(index),
+                                           make_uniq<ExpressionFilter>(BoundConjunctionExpression::Create(
+                                               ExpressionType::CONJUNCTION_OR, std::move(runs))));
+                    }
                     filter_indices.emplace_back(index);
                 }
             }
@@ -262,10 +307,10 @@ private:
 };
 
 struct ScanTask : ChunkTask {
-    explicit ScanTask(std::pmr::memory_resource* memory) : ChunkTask{0, 0, RowRanges(memory)}, scan_windows(memory) {}
-    explicit ScanTask(ChunkTask task) : ChunkTask(std::move(task)), scan_windows(ranges.get_allocator().resource()) {}
+    explicit ScanTask(std::pmr::memory_resource* memory) : ChunkTask{0, 0, RowRanges(memory)} {}
+    explicit ScanTask(ChunkTask task) : ChunkTask(std::move(task)) {}
     std::vector<std::shared_ptr<NativeParquetFile>> parquet_files;
-    RowRanges scan_windows;
+    bool pruned = false;
 };
 
 }  // namespace duckdb::graphar_scan

@@ -100,17 +100,11 @@ jobs:
             ${{ matrix.os }}-ccache-
 
       - name: Cache Arrow and GraphAr
-        id: cache-third-party
         uses: actions/cache@v5
         with:
           path: |
             third_party/
           key: ${{ matrix.os }}-third-party-${{ hashFiles('Makefile') }}
-
-      - name: Skip Arrow/GraphAr build if cached
-        if: steps.cache-third-party.outputs.cache-hit == 'true'
-        run: |
-          echo "Arrow and GraphAr restored from cache"
 
       - name: Build
         run: |
@@ -118,13 +112,7 @@ jobs:
 
       - name: Verify DuckDB build version
         run: |
-          VERSION=$(build/release/duckdb --version)
-          echo "DuckDB version: $VERSION"
-          if echo "$VERSION" | grep -q 'v0\.0\.1'; then
-            echo "::warning::DuckDB build reports v0.0.1 (shallow clone or git describe failed). Expected a real version like v1.5.5. Manually verify this is intended."
-          else
-            echo "DuckDB version looks correct (not v0.0.1)."
-          fi
+          make verify-duckdb-binary
 
       - name: Run standalone tests
         timeout-minutes: 5

@@ -15,7 +15,7 @@ unique_ptr<FunctionData> GraphArInfo::Bind(ClientContext& context, TableFunction
 }
 
 unique_ptr<GlobalTableFunctionState> GraphArInfo::Init(ClientContext& context, TableFunctionInitInput& input) {
-    usage_analytics::EmitGraphOperationEvent(context, "graphar_info");
+    usage_analytics::EmitGraphOperationEvent(context, "graphar_info", [] { return std::string_view{}; });
     return make_uniq<GraphArVersionData>();
 }
 

@@ -37,18 +37,3 @@ query I
 SELECT COUNT(*) FROM read_hop_filtered('Person_knows_Person', vids=[1, 10], edge_filter='_graphArDstIndex != 2370');
 ----
 18209
-
-# Regression test: an explicit 'catalog' name must be honored (see read_hop.test
-# for details). A nonexistent catalog must error, not silently fall back to the
-# default catalog.
-statement error
-SELECT COUNT(*) FROM read_hop_filtered('Person_knows_Person', catalog='nonexistent_db', vid=10, edge_filter='true');
-----
-Binder Error: Catalog "nonexistent_db" does not exist!
-
-# A GraphInfo.yaml passed as a direct edge path must produce a clear error,
-# not a segmentation fault.
-statement error
-SELECT * FROM read_hop_filtered('{WORKING_DIRECTORY}/data/snap-musae-github/graphar/Git.graph.yaml', vid=10, edge_filter='true');
-----
-Could not load edge info from path

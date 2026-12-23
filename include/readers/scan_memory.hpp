@@ -9,11 +9,12 @@
 namespace duckdb::graphar_scan {
 
 // Adapter only: DuckDB owns accounting, eviction and allocation failure. No private budget
-// or reservation is maintained. Used for planning ranges and frontier storage.
+// or reservation is maintained. The allocator must outlive the resource and its containers.
 // These allocations are not spillable themselves.
 class ScanMemoryResource final : public std::pmr::memory_resource {
 public:
-    explicit ScanMemoryResource(ClientContext& context) : allocator(BufferAllocator::Get(context)) {}
+    explicit ScanMemoryResource(Allocator& allocator) : allocator(allocator) {}
+    explicit ScanMemoryResource(ClientContext& context) : ScanMemoryResource(BufferAllocator::Get(context)) {}
 
 private:
     void* do_allocate(size_t bytes, size_t alignment) override {

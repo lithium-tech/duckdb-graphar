@@ -8,6 +8,7 @@
 
 #include <duckdb/common/exception.hpp>
 #include <duckdb/function/table_function.hpp>
+#include <duckdb/main/client_context.hpp>
 #include <duckdb/main/extension/extension_loader.hpp>
 #include <duckdb/storage/statistics/numeric_stats.hpp>
 
@@ -15,6 +16,7 @@
 
 #include <algorithm>
 #include <filesystem>
+#include <optional>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
@@ -33,16 +35,14 @@ class ReadHop;
 class ReadHopFiltered;
 
 struct ColumnStats {
-    bool has_min_max = false;
-    Value min_val{};
-    Value max_val{};
+    std::optional<std::pair<int64_t, int64_t>> min_max;
     bool is_nullable = true;
 
     unique_ptr<BaseStatistics> ToStatistics(const LogicalType& type) const {
         auto stats = BaseStatistics::CreateUnknown(type);
-        if (has_min_max && type.IsNumeric()) {
-            NumericStats::SetMin(stats, min_val);
-            NumericStats::SetMax(stats, max_val);
+        if (min_max) {
+            NumericStats::SetMin(stats, Value::Numeric(type, min_max->first));
+            NumericStats::SetMax(stats, Value::Numeric(type, min_max->second));
         }
         if (!is_nullable) stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
         return stats.ToUnique();
@@ -51,25 +51,32 @@ struct ColumnStats {
 
 class ReadBindData : public TableFunctionData {
 public:
-    ReadBindData() = default;
+    // Catalog entries borrow the database allocator; executable bindings retain its owner.
+    explicit ReadBindData(Allocator& allocator) : allocator(allocator) {}
+    explicit ReadBindData(ClientContext& context) : allocator(BufferAllocator::Get(context)), database(context.db) {}
+    ReadBindData(const ReadBindData& other, ClientContext& context) : ReadBindData(other) { database = context.db; }
+    ReadBindData(const ReadBindData&) = default;
+    ReadBindData& operator=(const ReadBindData&) = delete;
     virtual ~ReadBindData() = default;
-    unique_ptr<FunctionData> Copy() const override { return make_uniq<ReadBindData>(*this); }
+    unique_ptr<FunctionData> Copy() const override {
+        if (!database) throw InternalException("GraphAr catalog bindings must be copied with a client context");
+        return make_uniq<ReadBindData>(*this);
+    }
     bool Equals(const FunctionData& other_p) const override {
         const auto& other = other_p.Cast<ReadBindData>();
         return graph_info == other.graph_info && type_info == other.type_info &&
                flatten_prop_names == other.flatten_prop_names && flatten_prop_types == other.flatten_prop_types;
     }
     const vector<std::string>& GetFlattenPropNames() const { return flatten_prop_names; }
-    const vector<std::string>& GetFlattenPropTypes() const { return flatten_prop_types; }
+    const vector<LogicalType>& GetFlattenPropTypes() const { return flatten_prop_types; }
     const std::shared_ptr<graphar::GraphInfo>& GetGraphInfo() const { return graph_info; }
 
-    const std::shared_ptr<GraphArCounts>& GetCounts() const { return counts; }
+    GraphArCounts& GetCounts() const { return *counts; }
     const TypeInfoPtr& GetTypeInfo() const { return type_info; }
 
     unique_ptr<BaseStatistics> GetStatistics(column_t column_index) const {
         if (column_index >= column_stats.size()) return nullptr;
-        const auto type = GraphArFunctions::graphArT2duckT(flatten_prop_types[column_index]);
-        return column_stats[column_index].ToStatistics(type);
+        return column_stats[column_index].ToStatistics(flatten_prop_types[column_index]);
     }
 
     void LoadStatistics();
@@ -80,13 +87,15 @@ public:
 
 private:
     vector<std::string> flatten_prop_names;
-    vector<std::string> flatten_prop_types;
+    vector<LogicalType> flatten_prop_types;
     std::shared_ptr<graphar::GraphInfo> graph_info;
     std::string table_name_;
     std::string function_name;
-    vector<std::string> params;
 
     TypeInfoPtr type_info;
+    Allocator& allocator;
+    // Destroy allocator-dependent state before releasing the executable binding's database.
+    shared_ptr<DatabaseInstance> database;
     std::shared_ptr<GraphArCounts> counts;
     std::vector<ColumnStats> column_stats;
 
@@ -114,7 +123,7 @@ public:
         }
         const auto& groups = GetPropertyGroups(type_info);
         auto names = std::move(id_columns);
-        bind_data.flatten_prop_types.assign(names.size(), "int64");
+        bind_data.flatten_prop_types.assign(names.size(), LogicalType::BIGINT);
         constexpr bool has_statistics = std::is_same_v<ReadFinal, ReadVertices> || std::is_same_v<ReadFinal, ReadEdges>;
         if constexpr (has_statistics) {
             bind_data.column_stats.clear();
@@ -124,8 +133,8 @@ public:
         for (const auto& group : groups) {
             for (const auto& property : group->GetProperties()) {
                 names.push_back(property.name);
-                auto type = property.type->ToTypeName();
-                if (property.cardinality != graphar::Cardinality::SINGLE) type = "list<" + type + ">";
+                auto type = GraphArFunctions::graphArT2duckT(property.type->ToTypeName());
+                if (property.cardinality != graphar::Cardinality::SINGLE) type = LogicalType::LIST(type);
                 bind_data.flatten_prop_types.push_back(std::move(type));
                 if constexpr (has_statistics) {
                     bind_data.column_stats.emplace_back().is_nullable = property.is_nullable;
@@ -136,15 +145,9 @@ public:
         bind_data.function_name = std::move(function_name);
         bind_data.flatten_prop_names = std::move(names);
         // A catalog hop already holds the table snapshot's counts.
-        if (!bind_data.counts) bind_data.counts = std::make_shared<GraphArCounts>(type_info, *graph_info, totals);
-        if (std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info)) {
-            const auto& vertex_info = std::get<std::shared_ptr<graphar::VertexInfo>>(type_info);
-            bind_data.params = {vertex_info->GetType()};
-        } else {
-            const auto& edge_info = std::get<std::shared_ptr<graphar::EdgeInfo>>(type_info);
-            bind_data.params = {edge_info->GetSrcType(), edge_info->GetEdgeType(), edge_info->GetDstType()};
+        if (!bind_data.counts) {
+            bind_data.counts = std::make_shared<GraphArCounts>(bind_data.allocator, type_info, *graph_info, totals);
         }
-
         bind_data.type_info = std::move(type_info);
         bind_data.graph_info = std::move(graph_info);
     }
@@ -154,25 +157,24 @@ public:
         return bind_data->Cast<ReadBindData>().GetStatistics(column_index);
     }
 
-    static void EmitScanEvent(ClientContext& context, const ReadBindData& bind_data) {
-        boost::json::object payload;
-        payload["function"] = bind_data.function_name;
-        boost::json::array params;
-        for (const auto& param : bind_data.params) {
-            params.push_back(boost::json::value(param));
-        }
-        payload["params"] = std::move(params);
-        const auto table_name = bind_data.GetTableName();
-        if (!table_name.empty()) {
-            payload["table"] = table_name;
-        }
-        analytics::usage_analytics::AddSystemInfo(payload);
-        usage_analytics::EnsureInitialized(context);
-        auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
-        const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
-        tracker.emit(
-            analytics::usage_analytics::MakeQuerySession(process_id, usage_analytics::GetActiveQueryId(context)),
-            analytics::usage_analytics::EventCode::Event, std::move(payload));
+    static void EmitScanEvent(ClientContext& context, const ReadBindData& bind_data) noexcept {
+        usage_analytics::EmitEvent(context, analytics::usage_analytics::EventCode::Event, [&](auto& payload) {
+            payload["function"] = bind_data.function_name;
+            boost::json::array params;
+            if (const auto* vertex = std::get_if<std::shared_ptr<graphar::VertexInfo>>(&bind_data.type_info)) {
+                params.push_back(boost::json::value((*vertex)->GetType()));
+            } else {
+                const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(bind_data.type_info);
+                params.push_back(boost::json::value(edge->GetSrcType()));
+                params.push_back(boost::json::value(edge->GetEdgeType()));
+                params.push_back(boost::json::value(edge->GetDstType()));
+            }
+            payload["params"] = std::move(params);
+            const auto table_name = bind_data.GetTableName();
+            if (!table_name.empty()) {
+                payload["table"] = table_name;
+            }
+        });
     }
 
     static void Register(ExtensionLoader& loader) { loader.RegisterFunction(ReadFinal::GetFunction()); }

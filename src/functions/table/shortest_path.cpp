@@ -1,6 +1,8 @@
 #include "functions/table/shortest_path.hpp"
 
 #include "functions/table/read_base.hpp"
+#include "readers/adjacency_parents.hpp"
+#include "readers/scan_memory.hpp"
 #include "storage/graphar_catalog.hpp"
 #include "storage/graphar_table_entry.hpp"
 #include "utils/pua_init.hpp"
@@ -13,6 +15,7 @@
 #include <graphar/high-level/graph_reader.h>
 
 #include <algorithm>
+#include <deque>
 #include <limits>
 #include <numeric>
 #include <queue>
@@ -37,7 +40,9 @@ struct ShortestPathBindData final : TableFunctionData {
 };
 
 struct ShortestPathGlobalState final : GlobalTableFunctionState {
-    std::vector<graphar::IdType> path;
+    explicit ShortestPathGlobalState(ClientContext& context) : memory(context), path(&memory) {}
+    graphar_scan::ScanMemoryResource memory;
+    std::pmr::vector<graphar::IdType> path;
     idx_t current_step = 0;
 };
 
@@ -60,18 +65,18 @@ unique_ptr<FunctionData> ShortestPath::BindGraphPath(ClientContext& context, Tab
     if (maybe_graph_info.has_error()) {
         throw IOException("Failed to load graph info from path: %s", file_path);
     }
-    bind_data->graph_info = maybe_graph_info.value();
+    bind_data->graph_info = std::move(maybe_graph_info).value();
     bind_data->table_name = file_path;
 
     // Get edge info by type names
-    auto edge_info = GetExactEdgeInfo(*bind_data->graph_info, src_type, e_type, dst_type);
+    auto& edge_info = bind_data->edge_info;
+    edge_info = GetExactEdgeInfo(*bind_data->graph_info, src_type, e_type, dst_type);
     if (!edge_info) {
         throw BinderException("Edges of this type are not found: " + src_type + "_" + e_type + "_" + dst_type);
     }
-    bind_data->edge_info = edge_info;
 
-    auto src_vtype = edge_info->GetSrcType();
-    auto dst_vtype = edge_info->GetDstType();
+    const auto& src_vtype = edge_info->GetSrcType();
+    const auto& dst_vtype = edge_info->GetDstType();
     if (src_vtype != dst_vtype) {
         throw InvalidInputException(
             "Shortest path requires same vertex type for source and destination. "
@@ -130,8 +135,8 @@ unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, Table
         bind_data->graph_info = table_info.GetGraphInfo();
         bind_data->table_name = table_info.GetTableName();
 
-        auto src_type = bind_data->edge_info->GetSrcType();
-        auto dst_type = bind_data->edge_info->GetDstType();
+        const auto& src_type = bind_data->edge_info->GetSrcType();
+        const auto& dst_type = bind_data->edge_info->GetDstType();
         if (src_type != dst_type) {
             throw InvalidInputException(
                 "Shortest path requires same vertex type for source and destination. "
@@ -157,9 +162,10 @@ unique_ptr<FunctionData> ShortestPath::BindCatalog(ClientContext& context, Table
 }
 
 unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& context, TableFunctionInitInput& input) {
-    auto global_state = make_uniq<ShortestPathGlobalState>();
+    auto global_state = make_uniq<ShortestPathGlobalState>(context);
     const auto& bind_data = input.bind_data->Cast<ShortestPathBindData>();
-    usage_analytics::EmitGraphOperationEvent(context, "shortest_path", bind_data.table_name);
+    usage_analytics::EmitGraphOperationEvent(context, "shortest_path",
+                                             [&]() -> const auto& { return bind_data.table_name; });
 
     if (!bind_data.edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_source) ||
         !bind_data.edge_info->HasAdjacentListType(graphar::AdjListType::ordered_by_dest)) {
@@ -167,7 +173,7 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
     }
 
     const auto vertex_count =
-        GraphArCounts(bind_data.vertex_info, bind_data.graph_info->GetPrefix()).VertexCount(context);
+        GraphArCounts::ReadVertexCount(context, bind_data.vertex_info, bind_data.graph_info->GetPrefix());
 
     if (bind_data.start_id < 0 || bind_data.end_id < 0 || bind_data.start_id >= vertex_count ||
         bind_data.end_id >= vertex_count) {
@@ -197,24 +203,25 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                 bind_data.edge_info->GetEdgeType() + "->" + bind_data.edge_info->GetDstType());
         }
 
-        auto forward_edges = forward_edges_result.value();
-        auto backward_edges = backward_edges_result.value();
+        auto forward_edges = std::move(forward_edges_result).value();
+        auto backward_edges = std::move(backward_edges_result).value();
 
         // Bidirectional BFS: search from both start and end
-        std::vector<bool> visited_forward(vertex_count, false);
-        std::vector<bool> visited_backward(vertex_count, false);
-        std::vector<graphar::IdType> parent_forward(vertex_count, std::numeric_limits<graphar::IdType>::max());
-        std::vector<graphar::IdType> parent_backward(vertex_count, std::numeric_limits<graphar::IdType>::max());
+        auto* memory = &global_state->memory;
+        const auto chunk_size = bind_data.vertex_info->GetChunkSize();
+        graphar_scan::AdjacencyParents parent_forward(vertex_count, chunk_size, memory);
+        graphar_scan::AdjacencyParents parent_backward(vertex_count, chunk_size, memory);
 
-        std::queue<graphar::IdType> q_forward;
-        std::queue<graphar::IdType> q_backward;
+        std::queue<graphar::IdType, std::pmr::deque<graphar::IdType>> q_forward{
+            std::pmr::deque<graphar::IdType>(memory)};
+        std::queue<graphar::IdType, std::pmr::deque<graphar::IdType>> q_backward{
+            std::pmr::deque<graphar::IdType>(memory)};
 
         q_forward.push(bind_data.start_id);
         q_backward.push(bind_data.end_id);
-        visited_forward[bind_data.start_id] = true;
-        visited_backward[bind_data.end_id] = true;
-        parent_forward[bind_data.start_id] = bind_data.start_id;
-        parent_backward[bind_data.end_id] = bind_data.end_id;
+        // Both roots have already been validated against vertex_count.
+        (void)parent_forward.Insert(bind_data.start_id, bind_data.start_id);
+        (void)parent_backward.Insert(bind_data.end_id, bind_data.end_id);
 
         graphar::IdType meeting_vertex = std::numeric_limits<graphar::IdType>::max();
         bool found = false;
@@ -239,18 +246,13 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                             scanned = 0;
                         }
                         auto dst = forward_iter.destination();
-                        if (dst >= 0 && dst < vertex_count && !visited_forward[dst]) {
-                            visited_forward[dst] = true;
-                            parent_forward[dst] = curr;
-
-                            // Check if frontiers meet
-                            if (visited_backward[dst]) {
-                                meeting_vertex = dst;
-                                found = true;
-                                break;
-                            }
-                            q_forward.push(dst);
+                        if (!parent_forward.Insert(dst, curr)) continue;
+                        if (parent_backward.Find(dst) != graphar_scan::AdjacencyParents::missing) {
+                            meeting_vertex = dst;
+                            found = true;
+                            break;
                         }
+                        q_forward.push(dst);
                     } while (forward_iter.next_src());
                 }
             }
@@ -275,18 +277,13 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
                             scanned = 0;
                         }
                         auto src = backward_iter.source();
-                        if (src >= 0 && src < vertex_count && !visited_backward[src]) {
-                            visited_backward[src] = true;
-                            parent_backward[src] = curr;
-
-                            // Check if frontiers meet
-                            if (visited_forward[src]) {
-                                meeting_vertex = src;
-                                found = true;
-                                break;
-                            }
-                            q_backward.push(src);
+                        if (!parent_backward.Insert(src, curr)) continue;
+                        if (parent_forward.Find(src) != graphar_scan::AdjacencyParents::missing) {
+                            meeting_vertex = src;
+                            found = true;
+                            break;
                         }
+                        q_backward.push(src);
                     } while (backward_iter.next_dst());
                 }
             }
@@ -294,21 +291,22 @@ unique_ptr<GlobalTableFunctionState> ShortestPath::InitGlobal(ClientContext& con
 
         if (found) {
             // Reconstruct path: start -> meeting_vertex (forward) + meeting_vertex -> end (backward)
-            std::vector<graphar::IdType> forward_path;
+            auto& forward_path = global_state->path;
             auto curr = meeting_vertex;
             while (curr != bind_data.start_id) {
+                if (forward_path.size() % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
                 forward_path.push_back(curr);
-                curr = parent_forward[curr];
+                curr = parent_forward.Find(curr);
             }
             forward_path.push_back(bind_data.start_id);
             std::reverse(forward_path.begin(), forward_path.end());
 
             curr = meeting_vertex;
             while (curr != bind_data.end_id) {
-                curr = parent_backward[curr];
+                if (forward_path.size() % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
+                curr = parent_backward.Find(curr);
                 forward_path.push_back(curr);
             }
-            global_state->path = std::move(forward_path);
         }
     }
 
