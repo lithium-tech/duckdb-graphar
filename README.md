@@ -206,4 +206,6 @@ executables directly from an already built release tree (as CI does):
 
 ## Benchmarking
 
-See [benchmarking queries](docs/benchmarks.md) for performance measurement.
+See [benchmarking queries](docs/benchmarks.md) for performance measurement and
+[profiling metrics](docs/metrics.md) for the timings the extension reports
+through DuckDB's profiler.
