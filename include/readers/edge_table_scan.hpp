@@ -43,14 +43,15 @@ inline ScanSpec BuildEdgeScanSpec(ClientContext& context, const graphar::EdgeInf
 // Any worker may resume it, exclusively, outside the queue lock.
 struct TablePartition {
     TablePartition(int64_t chunk, int64_t size, int64_t rows, std::pmr::memory_resource* memory)
-        : files(chunk, size, rows, memory), selected{chunk, 0, 0} {}
+        : files(chunk, size, rows, memory), selected{chunk, 0, 0}, batch(memory) {}
     TablePartition(VidPartitions::Selection selected, int64_t size, std::pmr::memory_resource* memory)
-        : files(selected.chunk, size, memory), selected(selected) {}
+        : files(selected.chunk, size, memory), selected(selected), batch(memory) {}
 
     PhysicalPartition& Files() { return files; }
 
     PhysicalPartition files;
     VidPartitions::Selection selected;
+    CsrRangeBatch batch;
     std::optional<PlanningCsrOffsetChunk> offsets;
 };
 
@@ -129,7 +130,7 @@ private:
         const auto width = selection->Width(part.selected.chunk);
         auto& membership = local.PlanningMembership(membership_expressions);
         idx_t work = 0;
-        auto pull = [&](RowRange& result) {
+        auto next = [&]() -> std::optional<RowRange> {
             RowRange range;
             while (selection->NextRange(part.selected, range)) {
                 if (work++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
@@ -137,14 +138,24 @@ private:
                 if (membership.CheckRange(context, base + range.first, base + range.second) ==
                     FilterPropagateResult::FILTER_ALWAYS_FALSE)
                     continue;
-                result = local.MapEdgeRange(context, count_reader, part.selected.chunk, width, range, part.offsets);
-                if (part.selected.first == part.selected.last) part.offsets.reset();
-                return true;
+                return range;
             }
-            part.offsets.reset();
-            return false;
+            return std::nullopt;
         };
-        return part.files.NextFile(pull);
+        return part.files.NextFile([&](RowRange& result) {
+            const auto ranges = part.batch.Next(next, [&](RowRange first) {
+                return part.offsets && part.offsets->NeedsLookahead(first.second) ? STANDARD_VECTOR_SIZE : 1;
+            });
+            if (ranges.empty()) return false;
+            result = local.MapEdgeRange(context, count_reader, part.selected.chunk, width, ranges.front(), part.offsets,
+                                        ranges);
+            if (part.batch.Done(part.selected.first == part.selected.last)) {
+                part.files.FinishRanges(ranges.front().second == width);
+                part.offsets.reset();
+                part.batch.Release();
+            }
+            return true;
+        });
     }
 
     const std::shared_ptr<GraphArCounts> counts;
@@ -210,7 +221,7 @@ private:
         const auto base = part.selected.chunk * vertex_chunk_size;
         auto& membership = local.PlanningMembership(membership_expressions);
         idx_t work = 0;
-        return part.files.NextFile([&](RowRange& range) {
+        auto task = part.files.NextFile([&](RowRange& range) {
             while (selection->NextRange(part.selected, range)) {
                 if (work++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
                 if (membership.CheckRange(context, base + range.first, base + range.second) !=
@@ -219,6 +230,8 @@ private:
             }
             return false;
         });
+        if (task) task->file_rows = selection->Width(part.selected.chunk);
+        return task;
     }
 
     int64_t vertex_count = 0;

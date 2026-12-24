@@ -90,14 +90,19 @@ public:
               context, definition, path, std::vector<std::string>{},
               sequential ? graphar_scan::NativeParquetFile::Purpose::CSR_SEQUENTIAL
                          : graphar_scan::NativeParquetFile::Purpose::CSR_SELECTIVE,
-              memory)),
-          length(file->row_count) {}
+              memory)) {}
 
-    std::pair<int64_t, int64_t> GetRange(int64_t start, int64_t count, OperatorMetrics& metrics) {
+    std::pair<int64_t, int64_t> GetRange(int64_t start, int64_t count, OperatorMetrics& metrics,
+                                         std::span<const graphar_scan::RowRange> upcoming = {}) {
         // GraphAr offsets are relative to the vertex partition; offset[0] is always zero.
-        const auto begin = start == 0 ? 0 : ValueAt(start, metrics);
-        const auto end = ValueAt(start + count, metrics);
+        const auto begin = start == 0 ? 0 : ValueAt(start, metrics, upcoming);
+        const auto end = ValueAt(start + count, metrics, upcoming);
         return {begin, end};
+    }
+
+    bool NeedsLookahead(int64_t end) const {
+        return cursor && !file->row_groups.empty() && active_group.second < file->row_groups.back().second &&
+               end >= active_group.second;
     }
 
     void ReadDegrees(int64_t start, int64_t count, int64_t* output, OperatorMetrics& metrics) {
@@ -121,18 +126,20 @@ public:
     }
 
 private:
-    int64_t ValueAt(int64_t row, OperatorMetrics& metrics) {
-        EnsureRow(row, metrics);
+    int64_t ValueAt(int64_t row, OperatorMetrics& metrics, std::span<const graphar_scan::RowRange> upcoming = {}) {
+        EnsureRow(row, metrics, upcoming);
         return FlatVector::GetData<int64_t>(batch.data[0])[row - first_row];
     }
 
-    void EnsureRow(int64_t row, OperatorMetrics& metrics) {
+    void EnsureRow(int64_t row, OperatorMetrics& metrics, std::span<const graphar_scan::RowRange> upcoming = {}) {
         if (cursor && row >= first_row && row - first_row < static_cast<int64_t>(batch.size())) return;
         auto& context = execution.client;
         context.BlockingInterruptCheck();
-        // Forward requests within the active row group reuse decoder state. A distant endpoint
-        // jumps directly to its group. Planning maps disjoint ranges monotonically.
-        if (!cursor || row < first_row || row >= active_group.second) {
+        // The planning producer maps disjoint VID runs monotonically. A cursor can
+        // cover several selected offset groups, with gaps omitted by native pruning.
+        // Requests through its last selected group are from the same lookahead batch
+        // (or later endpoints in that final group), never from an omitted group.
+        if (!cursor || row < first_row || (!file->row_groups.empty() && row >= active_group.second)) {
             const auto group = std::upper_bound(
                 file->row_groups.begin(), file->row_groups.end(), row,
                 [](int64_t value, const graphar_scan::RowRange& range) { return value < range.second; });
@@ -141,9 +148,40 @@ private:
             }
             if (cursor) batch.Reset();
             cursor.reset();
-            active_group = file->row_groups.empty() ? graphar_scan::RowRange{0, length} : *group;
-            cursor = std::make_unique<graphar_scan::NativeParquetCursor>(
-                execution, file, std::span<const graphar_scan::RowRange>(&active_group, 1), row);
+            if (!file->row_groups.empty()) active_group = *group;
+            // Select complete offset row groups so the next planning batch can
+            // reuse the final group. No offsets are decoded ahead of requests here.
+            graphar_scan::RowRanges groups(file->row_groups.get_allocator().resource());
+            if (!file->row_groups.empty() && !upcoming.empty() && upcoming.back().second >= active_group.second) {
+                auto current_group = group;
+                auto append = [&](int64_t endpoint) {
+                    if (endpoint < active_group.second) return;
+                    const auto next = std::upper_bound(
+                        current_group + 1, file->row_groups.end(), endpoint,
+                        [](int64_t value, const graphar_scan::RowRange& range) { return value < range.second; });
+                    if (next == file->row_groups.end() || endpoint < next->first) {
+                        throw IOException("GraphAr physical offset row is missing");
+                    }
+                    if (groups.empty()) groups.push_back(active_group);
+                    if (groups.back().second == next->first)
+                        groups.back().second = next->second;
+                    else
+                        groups.push_back(*next);
+                    active_group.second = next->second;
+                    current_group = next;
+                };
+                for (const auto& range : upcoming) {
+                    append(range.first);
+                    append(range.second);
+                }
+            }
+            // With no exact group geometry, stream from the requested row to native EOF.
+            std::span<const graphar_scan::RowRange> ranges;
+            if (!file->row_groups.empty()) {
+                ranges = groups.empty() ? std::span<const graphar_scan::RowRange>(&active_group, 1)
+                                        : std::span<const graphar_scan::RowRange>(groups);
+            }
+            cursor = std::make_unique<graphar_scan::NativeParquetCursor>(execution, file, ranges, row);
             // Within one file only the optional row-group-number column can change the projection.
             if (batch.ColumnCount() != cursor->types.size()) {
                 batch.Destroy();
@@ -155,8 +193,9 @@ private:
             cursor->GetMetrics(context, metrics);
             context.BlockingInterruptCheck();
             if (!batch.size()) throw IOException("GraphAr physical offset row is missing");
-            if (first_row < active_group.first || first_row > row || first_row >= active_group.second ||
-                batch.size() > static_cast<uint64_t>(active_group.second - first_row)) {
+            if (first_row > row || (!file->row_groups.empty() &&
+                                    (first_row < active_group.first || first_row >= active_group.second ||
+                                     batch.size() > static_cast<uint64_t>(active_group.second - first_row)))) {
                 throw IOException("Invalid GraphAr physical offset batch");
             }
             batch.Flatten();
@@ -167,7 +206,6 @@ private:
     ThreadContext thread;
     ExecutionContext execution;
     const std::shared_ptr<graphar_scan::NativeParquetFile> file;
-    const int64_t length;
     graphar_scan::RowRange active_group{0, 0};
     int64_t first_row = 0;
     std::unique_ptr<graphar_scan::NativeParquetCursor> cursor;
@@ -180,9 +218,15 @@ public:
     explicit PlanningCsrOffsetChunk(CsrOffsetChunk offsets) : data(std::move(offsets)) {}
     explicit PlanningCsrOffsetChunk(std::unique_ptr<NativeCsrOffsetChunk> offsets) : data(std::move(offsets)) {}
 
-    std::pair<int64_t, int64_t> GetRange(int64_t start, int64_t count, OperatorMetrics& metrics) {
+    std::pair<int64_t, int64_t> GetRange(int64_t start, int64_t count, OperatorMetrics& metrics,
+                                         std::span<const graphar_scan::RowRange> upcoming = {}) {
         if (auto* arrow = std::get_if<CsrOffsetChunk>(&data)) return arrow->GetRange(start, count);
-        return std::get<std::unique_ptr<NativeCsrOffsetChunk>>(data)->GetRange(start, count, metrics);
+        return std::get<std::unique_ptr<NativeCsrOffsetChunk>>(data)->GetRange(start, count, metrics, upcoming);
+    }
+
+    bool NeedsLookahead(int64_t end) const {
+        const auto* native = std::get_if<std::unique_ptr<NativeCsrOffsetChunk>>(&data);
+        return native && (*native)->NeedsLookahead(end);
     }
 
     void ReadDegrees(int64_t start, int64_t count, int64_t* output, OperatorMetrics& metrics) {

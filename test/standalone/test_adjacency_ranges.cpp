@@ -1,3 +1,4 @@
+#include "readers/adjacency_frontier.hpp"
 #include "readers/adjacency_ranges.hpp"
 #include "readers/partition_scan_queue.hpp"
 #include "readers/vid_ranges.hpp"
@@ -52,21 +53,10 @@ static std::vector<int64_t> CandidateRows(const RowRanges& ranges, int64_t width
 }
 
 static void CheckLogicalBalance(const std::vector<int64_t>& rows, size_t workers) {
-    int64_t total = 0;
-    size_t partitions = 0;
-    for (auto count : rows) {
-        AddLogicalRows(total, count);
-        partitions += count != 0;
-    }
-    const auto target = LogicalTaskSize(total, workers);
-    if (!total) {
-        CHECK(target == 1);
-        return;
-    }
-    const auto threads = static_cast<int64_t>(std::min<uint64_t>(workers, total));
-    CHECK(target == total / threads + (total % threads != 0));
-    size_t tasks = 0;
+    constexpr int64_t minimum = 2048;
     for (size_t i = 0; i < rows.size(); ++i) {
+        const auto target = LogicalTaskSize(rows[i], workers, minimum);
+        CHECK(target >= minimum);
         PhysicalPartition part(i, target, rows[i], std::pmr::get_default_resource());
         int64_t seen = 0, next_chunk = 0;
         while (auto task = part.NextFile()) {
@@ -74,11 +64,320 @@ static void CheckLogicalBalance(const std::vector<int64_t>& rows, size_t workers
             CHECK(task->edge_chunk == next_chunk++);
             CHECK(task->ranges == RowRanges({{0, std::min(target, rows[i] - seen)}}));
             seen += task->ranges.front().second;
-            ++tasks;
         }
         CHECK(seen == rows[i]);
+        CHECK(static_cast<size_t>(next_chunk) <= workers);
     }
-    CHECK(tasks <= partitions + workers - 1);
+}
+
+static void CheckCsrLookahead() {
+    std::mt19937_64 random(0x4353524241544348ULL);
+    for (int trial = 0; trial < 4000; ++trial) {
+        TrackingMemory memory;
+        {
+            RowRanges input;
+            int64_t position = 0;
+            for (size_t n = random() % 256; n > 0; --n) {
+                const auto begin = position + 1 + static_cast<int64_t>(random() % 20);
+                position = begin + 1 + static_cast<int64_t>(random() % 32);
+                input.emplace_back(begin, position);
+            }
+            CsrRangeBatch batch(&memory);
+            size_t consumed = 0, pulled = 0;
+            auto pull = [&]() -> std::optional<RowRange> {
+                if (pulled == input.size()) return std::nullopt;
+                return input[pulled++];
+            };
+            while (true) {
+                const auto limit = size_t{1} + random() % 32;
+                const auto ranges = batch.Next(pull, [&](RowRange first) {
+                    CHECK(first == input[consumed]);
+                    return limit;
+                });
+                if (ranges.empty()) break;
+                CHECK(consumed + ranges.size() <= input.size());
+                CHECK(std::equal(ranges.begin(), ranges.end(), input.begin() + consumed));
+                CHECK(pulled == consumed + ranges.size());
+                ++consumed;
+                CHECK(batch.Done(pulled == input.size()) == (consumed == input.size()));
+            }
+            CHECK(consumed == input.size());
+            batch.Release();
+            CHECK(memory.live == 0);
+        }
+        CHECK(memory.live == 0);
+    }
+    std::cout << "4000 bounded CSR lookahead comparisons passed\n";
+}
+
+// A controlled producer can publish peers before the first file completes.
+// This models available independent work, not the DuckDB scheduler.
+struct PlanningProbe {
+    using Request = std::atomic<size_t>*;
+    bool Park(Request request) {
+        if (!request) return false;
+        ++*request;
+        return true;
+    }
+    void Wake(std::unique_lock<std::mutex>&) {}
+};
+
+static void CheckSkewedWork() {
+    RowRanges groups;
+    for (int64_t i = 0; i < 1024; i += 64) groups.emplace_back(i, i + 64);
+    auto prepare = [&](ChunkTask physical, uint64_t workers) {
+        return SplitOrKeep(std::move(physical), groups, workers);
+    };
+    // Two waves of uniform work already saturate all workers. Do not split.
+    PartitionScanQueue<ChunkTask> uniform(64, 1024, 32, true, std::pmr::get_default_resource(), true);
+    ChunkTask task;
+    uint64_t id;
+    size_t tasks = 0;
+    while (uniform.Next([](int64_t) { return int64_t{1024}; }, prepare, task, id, [] {}) ==
+           PartitionAcquireResult::READY) {
+        CHECK(task.ranges == RowRanges({{0, 1024}}));
+        if (++tasks % 32 == 0)
+            for (size_t i = 0; i < 32; ++i) uniform.Complete();
+    }
+    CHECK(tasks == 64);
+
+    // Skew observed in already prepared peers can justify splitting even
+    // when the number of unreserved partitions exceeds the worker count.
+    PartitionScanQueue<ChunkTask, PhysicalPartition, PlanningProbe> skewed(64, 1024, 32, true,
+                                                                           std::pmr::get_default_resource(), true);
+    std::atomic<size_t> parked{0};
+    std::promise<void> entered;
+    auto started = entered.get_future();
+    auto next = [&](ChunkTask& output, uint64_t& task_id, bool block, bool first) {
+        return skewed.Next([](int64_t chunk) { return chunk; },
+                           [&](int64_t chunk) {
+                               if (first && chunk == 0) {
+                                   entered.set_value();
+                                   const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+                                   while (parked.load() != 31) {
+                                       if (std::chrono::steady_clock::now() > deadline)
+                                           throw std::runtime_error("peer preparation did not complete");
+                                       std::this_thread::yield();
+                                   }
+                               }
+                               return PhysicalPartition(chunk, 1024, chunk == 0 ? 1024 : 1,
+                                                        std::pmr::get_default_resource());
+                           },
+                           [](PhysicalPartition& part) { return part.NextFile(); }, prepare, output, task_id, [] {},
+                           block ? &parked : nullptr);
+    };
+    auto first = std::async(std::launch::async, [&] { return next(task, id, false, true); });
+    started.get();
+    std::vector<std::future<PartitionAcquireResult>> peers;
+    for (size_t i = 0; i < 31; ++i) {
+        peers.push_back(std::async(std::launch::async, [&] {
+            ChunkTask other;
+            uint64_t other_id;
+            return next(other, other_id, true, false);
+        }));
+    }
+    for (auto& peer : peers) CHECK(peer.get() == PartitionAcquireResult::BLOCKED);
+    CHECK(first.get() == PartitionAcquireResult::READY);
+    std::vector<int64_t> rows(64);
+    size_t heavy_parts = 0;
+    do {
+        if (task.vertex_chunk == 0) ++heavy_parts;
+        for (const auto& range : task.ranges) rows[task.vertex_chunk] += range.second - range.first;
+        skewed.Complete();
+    } while (next(task, id, false, false) == PartitionAcquireResult::READY);
+    CHECK(heavy_parts > 1 && heavy_parts <= 32);
+    CHECK(rows[0] == 1024);
+    CHECK(std::all_of(rows.begin() + 1, rows.end(), [](auto count) { return count == 1; }));
+
+    // A final heavy file arrives before the earlier small tasks complete.
+    // Both known-count and selective producers must expose their last file
+    // when the final range ends exactly at a physical chunk boundary.
+    struct SelectivePartition {
+        int64_t chunk;
+        PhysicalPartition files;
+        CsrRangeBatch batch;
+        std::optional<ChunkVertices::RangeCursor> vids;
+        SelectivePartition(int64_t chunk, std::optional<uint64_t> dense_begin)
+            : chunk(chunk),
+              files(chunk, 1024, std::pmr::get_default_resource()),
+              batch(std::pmr::get_default_resource()) {
+            ChunkVertices vertices(65536);
+            if (chunk == 31 && dense_begin) {
+                for (auto vid = *dense_begin; vid < *dense_begin + 4096; ++vid) vertices.Insert(vid);
+            } else {
+                vertices.Insert(0);
+            }
+            vids.emplace(std::move(vertices));
+        }
+        PhysicalPartition& Files() { return files; }
+    };
+    auto check_tail = [&](auto& tail, auto next_tail) {
+        for (int64_t i = 0; i < 31; ++i) {
+            CHECK(next_tail() == PartitionAcquireResult::READY);
+            CHECK(task.vertex_chunk == i && task.ranges == RowRanges({{0, 1}}));
+        }
+        CHECK(next_tail() == PartitionAcquireResult::READY);
+        CHECK(task.vertex_chunk == 31);
+        for (size_t i = 0; i < 31; ++i) tail.Complete();
+        size_t parts = 0;
+        int64_t rows = 0;
+        do {
+            CHECK(task.vertex_chunk == 31);
+            ++parts;
+            for (const auto& range : task.ranges) {
+                CHECK(range.first == rows);
+                rows = range.second;
+            }
+            CHECK(task.file_rows == 1024);
+            tail.Complete();
+        } while (next_tail() == PartitionAcquireResult::READY);
+        CHECK(parts > 1 && parts <= std::min<size_t>(32, groups.size()) && rows == 1024);
+        return parts;
+    };
+    PartitionScanQueue<ChunkTask> tail(32, 1024, 32, true, std::pmr::get_default_resource(), true);
+    const auto tail_parts = check_tail(tail, [&] {
+        return tail.Next([](int64_t chunk) { return chunk == 31 ? int64_t{1024} : int64_t{1}; }, prepare, task, id,
+                         [] {});
+    });
+    auto check_selective_tail = [&](std::optional<uint64_t> dense_begin) {
+        PartitionScanQueue<ChunkTask, SelectivePartition> selective_tail(32, 1024, 32, true,
+                                                                         std::pmr::get_default_resource(), true);
+        return check_tail(selective_tail, [&] {
+            return selective_tail.Next([](int64_t chunk) { return chunk; },
+                                       [&](int64_t chunk) { return SelectivePartition(chunk, dense_begin); },
+                                       [](SelectivePartition& part) {
+                                           return part.files.NextFile([&](RowRange& range) {
+                                               const auto ranges = part.batch.Next(
+                                                   [&]() -> std::optional<RowRange> {
+                                                       const auto next = part.vids->Next([] {});
+                                                       if (!next) return std::nullopt;
+                                                       return RowRange{static_cast<int64_t>(next->first),
+                                                                       static_cast<int64_t>(next->second)};
+                                                   },
+                                                   [](RowRange) { return size_t{1}; });
+                                               if (ranges.empty()) return false;
+                                               range = {0, part.chunk == 31 ? int64_t{1024} : int64_t{1}};
+                                               if (part.batch.Done(part.vids->Exhausted())) {
+                                                   part.files.FinishRanges();
+                                                   part.batch.Release();
+                                               }
+                                               return true;
+                                           });
+                                       },
+                                       prepare, task, id, [] {});
+        });
+    };
+    const auto selective_tail_parts = check_selective_tail(std::nullopt);
+    const auto dense_early = check_selective_tail(0);
+    const auto dense_late = check_selective_tail(65536 - 4096);
+
+    // Knowing the producer is done does not discard the remainder of a
+    // mapped range that spans several edge chunks.
+    PhysicalPartition spanning(0, 1024, std::pmr::get_default_resource());
+    const auto first_file = spanning.NextFile([&](RowRange& range) {
+        range = {7, 2050};
+        spanning.FinishRanges();
+        return true;
+    });
+    CHECK(first_file && first_file->edge_chunk == 0 && first_file->ranges == RowRanges({{7, 1024}}));
+    CHECK(first_file->file_rows == 1024);
+    CHECK(!spanning.Empty());
+    const auto second = spanning.NextFile();
+    CHECK(second && second->edge_chunk == 1 && second->ranges == RowRanges({{0, 1024}}));
+    CHECK(!spanning.Empty());
+    const auto last = spanning.NextFile();
+    CHECK(last && last->edge_chunk == 2 && last->ranges == RowRanges({{0, 2}}));
+    CHECK(!last->file_rows);
+    CHECK(spanning.Empty());
+    CHECK(!spanning.NextFile());
+
+    // Full-partition counts describe the last short file exactly; a selective
+    // producer may establish that same end through its final CSR endpoint.
+    PhysicalPartition full(0, 1024, 2050, std::pmr::get_default_resource());
+    CHECK(full.NextFile()->file_rows == 1024);
+    CHECK(full.NextFile()->file_rows == 1024);
+    CHECK(full.NextFile()->file_rows == 2);
+    PhysicalPartition suffix(0, 1024, std::pmr::get_default_resource());
+    const auto short_file = suffix.NextFile([&](RowRange& range) {
+        range = {2049, 2050};
+        suffix.FinishRanges(true);
+        return true;
+    });
+    CHECK(short_file && short_file->file_rows == 2 && short_file->ranges == RowRanges({{1, 2}}));
+    CHECK(suffix.Empty());
+    const auto weighted = SplitTask({0, 0, {{0, 1000}}}, {{0, 700}, {700, 800}, {800, 900}, {900, 1000}}, 2);
+    CHECK(weighted.size() == 2);
+    CHECK(std::max(weighted[0].ranges.front().second, 1000 - weighted[1].ranges.front().first) == 700);
+    const auto unequal =
+        SplitTask({0, 0, {{0, 5600}}},
+                  {{0, 200}, {200, 600}, {600, 2200}, {2200, 2300}, {2300, 2400}, {2400, 4000}, {4000, 5600}}, 4);
+    CHECK(unequal.size() == 4);
+    for (const auto& part : unequal) CHECK(part.ranges.back().second - part.ranges.front().first <= 1700);
+    std::cout << "Shared split budget: uniform 64 tasks, observed heavy file " << heavy_parts
+              << " tasks, terminal heavy file " << tail_parts << " tasks, selective terminal file "
+              << selective_tail_parts << " tasks, dense early/late " << dense_early << "/" << dense_late << " tasks\n";
+}
+
+static void CheckLogicalBudget(size_t partitions, int64_t rows, size_t workers, size_t expected_tasks) {
+    const auto limit = std::numeric_limits<int64_t>::max();
+    PartitionScanQueue<ChunkTask> queue(partitions, limit, workers, true, std::pmr::get_default_resource(), true);
+    ChunkTask task;
+    uint64_t id;
+    size_t tasks = 0;
+    int64_t total = 0;
+    auto prepare = [&](ChunkTask physical, uint64_t parallelism) {
+        const auto count = physical.ranges.front().second;
+        PhysicalPartition part(physical.vertex_chunk, LogicalTaskSize(count, parallelism, 2048), count,
+                               std::pmr::get_default_resource());
+        std::vector<ChunkTask> result;
+        while (auto next = part.NextFile()) result.push_back(std::move(*next));
+        return result;
+    };
+    while (queue.Next([&](int64_t) { return rows; }, prepare, task, id, [] {}) == PartitionAcquireResult::READY) {
+        total += task.ranges.front().second;
+        if (++tasks % workers == 0)
+            for (size_t i = 0; i < workers; ++i) queue.Complete();
+    }
+    for (size_t i = 0; i < tasks % workers; ++i) queue.Complete();
+    CHECK(tasks <= expected_tasks);
+    CHECK(tasks >= partitions && (partitions != 1 || workers == 1 || tasks > 1));
+    CHECK(total == static_cast<int64_t>(partitions) * rows);
+}
+
+static void CheckLateGroupGeometry() {
+    std::mt19937_64 random(0x4c41544547524f55ULL);
+    for (size_t trial = 0; trial < 10000; ++trial) {
+        RowRanges groups, ranges;
+        int64_t end = 0;
+        for (size_t n = 1 + random() % 32; n; --n) {
+            const auto start = end;
+            end += static_cast<int64_t>(random() % 12);
+            groups.emplace_back(start, end);
+        }
+        if (!end) continue;
+        for (int64_t row = 0; row < end; ++row) {
+            if (random() % 3) continue;
+            if (!ranges.empty() && ranges.back().second == row)
+                ++ranges.back().second;
+            else
+                ranges.emplace_back(row, row + 1);
+        }
+        const auto decoded_end = static_cast<int64_t>(random() % end);
+        const auto position = decoded_end + static_cast<int64_t>(random() % (end - decoded_end));
+        const auto target = std::find_if(groups.begin(), groups.end(), [&](RowRange group) {
+            return group.first <= position && position < group.second;
+        });
+        bool expected = false;
+        for (auto group = groups.begin(); group != target; ++group) {
+            if (group->first < decoded_end || group->first == group->second) continue;
+            for (const auto& range : ranges)
+                if (range.first < group->second && group->first < range.second) expected = true;
+        }
+        const auto result = SkippedCandidateGroupTarget(ranges, groups, decoded_end, position);
+        CHECK(result.has_value() == expected);
+        if (result) CHECK(*result == static_cast<size_t>(target - groups.begin()));
+    }
+    std::cout << "10000 late physical group comparisons passed\n";
 }
 
 static void CheckPartitionPlanning() {
@@ -137,6 +436,9 @@ static void CheckPartitionPlanning() {
                 CHECK(next.has_value());
                 CHECK(next->vertex_chunk == task.vertex_chunk && next->edge_chunk == task.edge_chunk);
                 CHECK(next->ranges == task.ranges);
+                if (next->file_rows) {
+                    CHECK(*next->file_rows == std::min(edge_size, offsets.back() - next->edge_chunk * edge_size));
+                }
             }
             CHECK(!partition.NextFile(pull));
             CHECK(partition.Empty());
@@ -430,7 +732,12 @@ int main() {
     CheckQueueParking();
     CheckPartitionPlanning();
     CheckSelectiveQueue();
-    // Logical tasks have no file boundaries. A heavy partition must split even if all workers have tasks.
+    CheckCsrLookahead();
+    CheckSkewedWork();
+    CheckLateGroupGeometry();
+    CheckLogicalBudget(1, 1048576, 32, 32);
+    CheckLogicalBudget(64, 33554432, 32, 64);
+    // Logical tasks are subdivided independently, without a global count pass.
     CheckLogicalBalance({6000000, 40000, 40000, 40000}, 4);
     CheckLogicalBalance({40000, 40000, 40000, 6000000}, 4);
     CheckLogicalBalance({6000000, 40000, 40000, 40000}, 1);
@@ -439,7 +746,7 @@ int main() {
     CheckLogicalBalance({}, 4);
     CheckLogicalBalance({6000000}, 32);
     CheckLogicalBalance({100, 100, 100, 100}, 4);
-    CheckLogicalBalance({std::numeric_limits<int64_t>::max() - 10, 10}, 32);
+    CheckLogicalBalance({std::numeric_limits<int64_t>::max(), 10}, 32);
     std::mt19937_64 balance_random(0x4c4f474943414cULL);
     for (int trial = 0; trial < 10000; ++trial) {
         std::vector<int64_t> rows(1 + balance_random() % 128);
@@ -703,6 +1010,15 @@ int main() {
     CHECK(partitions[3] == RowRanges({{0, 2}}));
     CHECK(SplitTask({0, 0, {{0, 1}}}, {{0, 1}}, 4).empty());
     CHECK(SplitTask({0, 0, {{0, 2}}}, {{0, 1}, {1, 2}}, 1).empty());
+    // Optional geometry may only restrict work when it covers every requested row.
+    const RowRanges prefix_groups{{0, 256}, {256, 512}};
+    for (const auto& ranges : {RowRanges{{0, 1024}}, RowRanges{{0, 1}, {1023, 1024}}}) {
+        CHECK(!RowGroupsCover(ranges, prefix_groups));
+        CHECK(!HasMultipleIntersectingRowGroups(ranges, prefix_groups));
+        auto parts = SplitOrKeep({0, 0, ranges, 1024}, prefix_groups, 4);
+        CHECK(parts.size() == 1 && parts.front().ranges == ranges && parts.front().file_rows == 1024);
+    }
+    CHECK(RowGroupsCover(RowRanges{{0, 512}}, prefix_groups));
     CHECK(!HasMultipleIntersectingRowGroups({}, {{0, 10}, {10, 20}}));
     CHECK(!HasMultipleIntersectingRowGroups({{1, 2}}, {}));
     CHECK(!HasMultipleIntersectingRowGroups({{1, 2}, {7, 9}}, {{0, 10}, {10, 20}}));

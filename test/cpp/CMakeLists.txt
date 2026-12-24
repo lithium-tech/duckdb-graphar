@@ -76,5 +76,5 @@ foreach(kernel_test IN ITEMS adjacency_ranges hop_frontier)
 endforeach()
 
 find_package(Threads REQUIRED)
-target_link_libraries(graphar_adjacency_ranges_test PRIVATE Threads::Threads)
+target_link_libraries(graphar_adjacency_ranges_test PRIVATE Threads::Threads Boost::headers)
 target_link_libraries(graphar_hop_frontier_test PRIVATE Threads::Threads Boost::headers)

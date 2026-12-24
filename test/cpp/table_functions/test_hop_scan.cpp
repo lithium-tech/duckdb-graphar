@@ -145,6 +145,11 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
                         std::string(endpoint) + " AS vid,label FROM reference_edges WHERE " + endpoint +
                         " IN (SELECT vid FROM selected_vids) AND weight >= 2) e ON b.vid=e.vid");
             }
+            check_edges("SELECT _graphArSrcIndex,_graphArDstIndex,weight,rank_value,label FROM " + edge_table +
+                            " WHERE _graphArSrcIndex IN (0,1,2,4) AND weight >= 2 AND rank_value <> 13"
+                            " AND label='eligible relationship'",
+                        "SELECT * FROM reference_edges WHERE src IN (0,1,2,4) AND weight >= 2 AND rank_value <> 13"
+                        " AND label='eligible relationship'");
             check_edges("SELECT count(*) FROM " + edge_table, "SELECT count(*) FROM reference_edges");
             check_edges("SELECT count(*) FROM " + edge_table + " WHERE _graphArSrcIndex <> _graphArDstIndex",
                         "SELECT count(*) FROM reference_edges WHERE src <> dst");
@@ -185,6 +190,36 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
             check("SELECT label FROM read_hop" + arguments, "label", "true");
             check("SELECT label FROM read_hop_filtered" + with_filter(predicate), "label", predicate);
             check("SELECT weight FROM read_hop_filtered" + with_filter("true"), "weight", "true");
+            // Independent conjuncts change first-hop reachability; the cross-group OR remains one expression.
+            for (const auto* staged :
+                 {"weight >= 2 AND rank_value <> 13", "weight >= 2 AND (rank_value <> 13 OR weight > 5)",
+                  "weight >= 2 AND rank_value <> 13 AND label='eligible relationship'"}) {
+                check("SELECT _graphArSrcIndex,_graphArDstIndex,weight,rank_value,label FROM read_hop_filtered" +
+                          with_filter(staged),
+                      "src,dst,weight,rank_value,label", staged);
+                check_edges("SELECT count(*) FROM read_hop_filtered" + with_filter(staged),
+                            "WITH eligible AS (SELECT * FROM reference_edges WHERE " + std::string(staged) +
+                                ") SELECT count(*) FROM eligible WHERE src IN (SELECT unnest([0,4]) UNION "
+                                "SELECT dst FROM eligible WHERE src IN (0,4))");
+            }
+            check_edges("SELECT _graphArSrcIndex,_graphArDstIndex,weight,rank_value FROM read_hop_filtered" +
+                            incoming.substr(0, incoming.size() - 1) + ",edge_filter='weight>=2 AND rank_value<>13')",
+                        "WITH eligible AS (SELECT * FROM reference_edges WHERE src NOT IN (1,4) AND dst NOT IN (1,4) "
+                        "AND weight>=2 AND rank_value<>13) SELECT src,dst,weight,rank_value FROM eligible WHERE "
+                        "dst IN (SELECT 7 UNION SELECT src FROM eligible WHERE dst=7)");
+            const auto all_roots = "('" + path + "',src='Person',type='knows',dst='Person',vids=[0,1,2,3,4,5,6,7,0]";
+            check_edges("SELECT count(*) FROM two_hop" + all_roots + ")", "SELECT count(*) FROM reference_edges");
+            check_edges("SELECT _graphArSrcIndex,_graphArDstIndex FROM two_hop" + all_roots + ")",
+                        "SELECT src,dst FROM reference_edges");
+            check_edges("SELECT _graphArSrcIndex,_graphArDstIndex,weight,rank_value,label FROM read_hop_filtered" +
+                            all_roots + ",edge_filter='weight>=2 AND rank_value<>13')",
+                        "SELECT * FROM reference_edges WHERE weight>=2 AND rank_value<>13");
+            check_edges("SELECT count(*) FROM read_hop_filtered" + all_roots + ",edge_filter='weight>=2')",
+                        "SELECT count(*) FROM reference_edges WHERE weight>=2");
+            check_edges("SELECT count(*) FROM two_hop('" + path +
+                            "',src='Person',type='knows',dst='Person',vids=[0,0,0,0,0,0,0,0])",
+                        "SELECT count(*) FROM reference_edges WHERE src IN (SELECT 0 UNION SELECT dst FROM "
+                        "reference_edges WHERE src=0)");
             check_edges("SELECT count(*) FROM read_hop_filtered" + with_filter("true"),
                         "SELECT count(*) FROM reference_edges WHERE src IN "
                         "(SELECT unnest([0,4]) UNION SELECT dst FROM reference_edges WHERE src IN (0,4))");
@@ -787,7 +822,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop selective ranges pre
                            .build();
         REQUIRE(fs->WriteTableToFile(table.value(), graphar::FileType::PARQUET, physical, options).ok());
     };
-    rewrite(edge->GetAdjListOffsetFilePath(0, adjacency).value(), 6);
+    rewrite(edge->GetAdjListOffsetFilePath(0, adjacency).value(), 2);
     rewrite(edge->GetAdjListFilePath(0, 0, adjacency).value(), width / 2);
     const auto weight_path = edge->GetPropertyFilePath(edge->GetPropertyGroups()[0], adjacency, 0, 0).value();
     const auto weight_group_width = width / 8;
@@ -827,9 +862,9 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop selective ranges pre
                     };
                     visit(visit, *root);
                 });
-        // Three selected ranges touch distinct groups in each data stream and share one CSR group.
+        // Three selected ranges touch distinct groups in each data stream and in CSR.
         constexpr idx_t data_streams = 3;
-        constexpr idx_t expected_groups = 3 * data_streams + 1;
+        constexpr idx_t expected_groups = 3 * data_streams + 3;
         REQUIRE(planned > 0);
         REQUIRE(planned <= expected_groups);
         REQUIRE(scanned <= expected_groups);
@@ -893,6 +928,31 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop selective ranges pre
             check(fragmented_args, fragmented_expected);
             check(dense_args, dense_expected);
             check(late_args, late_expected);
+            // Survivors in distant physical groups; the modulo expression is evaluated by DuckDB,
+            // not inferred from Parquet min/max. Check output alignment through the late gap.
+            const auto distant_filter = "weight % " + std::to_string(count - 1) + " = 0 AND marker >= 0";
+            const auto distant_args = "('" + path +
+                                      "',src='Person',type='knows',dst='Person',"
+                                      "vids=[0,1,2,3,4],edge_filter='" +
+                                      distant_filter + "')";
+            check(distant_args,
+                  "SELECT vid AS src,vid AS dst,i AS weight,repeat('x',80)||i::VARCHAR AS label "
+                  "FROM (VALUES (0::BIGINT,0::BIGINT),(4," +
+                      std::to_string(count - 1) + ")) t(vid,i)");
+            // Alternate surviving and rejected late property groups; keep two adjacent
+            // survivors per selected group to exercise repeated forward pruning.
+            const auto period = std::to_string(width / 2);
+            const auto alternating_filter = "weight % " + period + " < 2 AND marker >= 0";
+            const auto alternating_args = "('" + path +
+                                          "',src='Person',type='knows',dst='Person',"
+                                          "vids=[0,1,2,3,4],edge_filter='" +
+                                          alternating_filter + "')";
+            check(alternating_args,
+                  "SELECT vid AS src,vid AS dst,i AS weight,repeat('x',80)||i::VARCHAR AS label FROM ("
+                  "SELECT i,CASE WHEN i=0 THEN 0 WHEN i<" +
+                      std::to_string(middle) + " THEN 1 WHEN i<" + std::to_string(middle + 3) +
+                      " THEN 2 WHEN i=" + std::to_string(count - 1) + " THEN 4 ELSE 3 END AS vid FROM range(" +
+                      std::to_string(count) + ") t(i)) WHERE i % " + period + " < 2");
             auto pruned = query("WITH got AS (SELECT weight,label FROM read_edges('" + path +
                                 "',src='Person',type='knows',dst='Person') WHERE " + pruned_predicate +
                                 "), wanted AS (" + pruned_expected +
@@ -968,6 +1028,11 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "CSR endpoints and degree
         degrees.fill(-1);
         sequential.ReadDegrees(0, 4, degrees.data(), totals);
         REQUIRE(degrees == expected);
+        NativeCsrOffsetChunk suffix(context, ParquetFunction(context), offset_path, true,
+                                    std::pmr::get_default_resource());
+        std::array<int64_t, 2> tail;
+        suffix.ReadDegrees(2, 2, tail.data(), totals);
+        REQUIRE(tail == (std::array<int64_t, 2>{1, 0}));
     });
 }
 
@@ -1009,6 +1074,15 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scans preserve
         const std::array<int64_t, 4> expected{0, 5, 5, 9};
         for (idx_t row = 0; row < expected.size(); ++row) {
             REQUIRE(result->Collection().GetValue(0, row).GetValue<int64_t>() == expected[row]);
+        }
+        // This complete vertex partition has a short final edge file.
+        result = query("SELECT _graphArSrcIndex, _graphArDstIndex FROM " + edge_scan +
+                       " WHERE _graphArSrcIndex BETWEEN 4 AND 7 ORDER BY _graphArSrcIndex, _graphArDstIndex");
+        const std::array<std::pair<int64_t, int64_t>, 5> full_partition{{{4, 4}, {5, 0}, {5, 5}, {6, 6}, {7, 7}}};
+        REQUIRE(result->Collection().Count() == full_partition.size());
+        for (idx_t row = 0; row < full_partition.size(); ++row) {
+            REQUIRE(result->Collection().GetValue(0, row).GetValue<int64_t>() == full_partition[row].first);
+            REQUIRE(result->Collection().GetValue(1, row).GetValue<int64_t>() == full_partition[row].second);
         }
         result = query("SELECT _graphArVertexIndex FROM " + vertex_scan +
                        " WHERE _graphArVertexIndex IN (0,5,9) ORDER BY _graphArVertexIndex");
