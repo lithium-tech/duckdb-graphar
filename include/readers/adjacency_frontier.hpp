@@ -160,23 +160,29 @@ public:
 
         explicit RangeCursor(const ChunkVertices& vertices)
             : data(vertices.bits.get_allocator().resource()), dense(!vertices.bits.empty()) {
-            if (dense)
+            if (dense) {
                 borrowed = &vertices.bits;
-            else
+                SetDenseEnd(*borrowed);
+            } else {
                 Sort(vertices.sparse);
+            }
         }
         explicit RangeCursor(ChunkVertices&& vertices)
             : data(vertices.bits.get_allocator().resource()), dense(!vertices.bits.empty()) {
-            if (dense)
+            if (dense) {
                 data = std::move(vertices.bits);
-            else
+                SetDenseEnd(data);
+            } else {
                 Sort(vertices.sparse);
+            }
         }
+
+        bool Exhausted() const { return position == limit; }
 
         template <class Check>
         std::optional<Range> Next(Check check) {
+            if (Exhausted()) return std::nullopt;
             if (!dense) {
-                if (position == data.size()) return std::nullopt;
                 const auto begin = data[position++];
                 auto end = begin + 1;
                 while (position < data.size() && data[position] == end) {
@@ -190,7 +196,8 @@ public:
             const auto& bits = borrowed ? *borrowed : data;
             auto word_index = position / 64;
             auto shift = position % 64;
-            while (word_index < bits.size()) {
+            const auto words = (limit - 1) / 64 + 1;
+            while (word_index < words) {
                 check();
                 const auto word = bits[word_index] & (~uint64_t{0} << shift);
                 if (word) {
@@ -199,7 +206,7 @@ public:
                     const auto begin = word_index * 64 + first;
                     position = begin + length;
                     // A consecutive run may cross arbitrarily many complete words.
-                    while (position % 64 == 0 && position / 64 < bits.size()) {
+                    while (position % 64 == 0 && position / 64 < words) {
                         check();
                         const auto next = std::countr_one(bits[position / 64]);
                         position += next;
@@ -210,18 +217,26 @@ public:
                 ++word_index;
                 shift = 0;
             }
-            position = word_index * 64;
+            position = limit;
             return std::nullopt;
         }
 
     private:
+        void SetDenseEnd(const std::pmr::vector<uint64_t>& bits) {
+            // Locate the actual end once; Next and Exhausted never scan the empty suffix.
+            auto last = bits.size();
+            while (last && !bits[last - 1]) --last;
+            limit = last ? (last - 1) * uint64_t{64} + std::bit_width(bits[last - 1]) : 0;
+        }
         void Sort(const SparseSet& sparse) {
             data.assign(sparse.begin(), sparse.end());
             std::sort(data.begin(), data.end());
+            limit = data.size();
         }
         const std::pmr::vector<uint64_t>* borrowed = nullptr;
         std::pmr::vector<uint64_t> data;
         uint64_t position = 0;
+        uint64_t limit = 0;
         bool dense;
     };
 
@@ -344,6 +359,24 @@ public:
             const auto it = chunks.find(chunk);
             if (it != chunks.end() && !it->second.Exclude(vertices)) chunks.erase(it);
         }
+    }
+
+    // Only immutable, domain-bounded roots use this query. No per-Insert count
+    // maintenance is needed in the hot frontier accumulation path.
+    template <class Check>
+    bool CoversDomain(Check check) const {
+        if (!domain) return false;
+        uint64_t count = 0;
+        for (const auto& entry : chunks) {
+            check();
+            const auto& vertices = entry.second;
+            if (vertices.bits.empty()) {
+                count += vertices.sparse.size();
+            } else {
+                for (auto word : vertices.bits) count += std::popcount(word);
+            }
+        }
+        return count == *domain;
     }
 
     size_t ChunkCount() const { return chunks.size(); }

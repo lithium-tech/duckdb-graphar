@@ -100,7 +100,20 @@ Parquet reads use DuckDB's native single-file reader in the executing query
 context. Projected columns are matched by name. Physical row ranges and
 exact-type scalar statistics can exclude whole row groups; decoding within a
 selected group may extend beyond the CSR selection. Floating-point and nested
-statistics are not used for this pruning.
+statistics are not used for this pruning. For selectively materialized groups,
+the scan can tighten an optional runtime filter on `file_row_group_number`
+as the required physical rows advance. Query results do not depend on whether
+DuckDB applies this optional pruning; prefetch may already have read data.
+Physical bounds use exact counts. Without row-group geometry, data scans
+retain their requested row bounds and sequential CSR reads use native EOF.
+
+The native adapter uses internal [DuckDB C++ interfaces](https://duckdb.org/docs/stable/clients/cpp)
+for the pinned DuckDB release. Single-file partition statistics describe ordered
+physical row groups with indices matching `file_row_group_number` when available.
+Pruning and splitting require geometry covering the requested ranges. Native
+batches arrive in increasing physical row order; an empty batch denotes cursor
+exhaustion.
+
 The optional `statistics` value in GraphInfo `extra_info` is a YAML sequence
 of relation-to-column mappings. For example, the value can contain:
 
@@ -185,9 +198,11 @@ physical total replaces the estimate and provides an upper bound.
 
 DuckDB profiling reports candidate rows, the selected layout and reader, and
 native Parquet metrics. `row_groups_scanned` counts reader work, including CSR
-and repeated reads; `total_row_groups_to_scan` counts selected groups of opened
-cursors. `bytes_scanned` reports compressed Parquet column data processed by
-native readers, not total physical I/O. It excludes SDK metadata, count files
+and repeated reads; `total_row_groups_to_scan` reports the initial selected
+groups of opened cursors when covering physical geometry is available at
+cursor initialization, otherwise the native reader's reported planned count.
+`bytes_scanned` reports compressed Parquet column data processed by native
+readers, not total physical I/O. It excludes SDK metadata, count files
 and Arrow reads. Candidate rows are not decoded rows or physical bytes.
 
 #### Examples
