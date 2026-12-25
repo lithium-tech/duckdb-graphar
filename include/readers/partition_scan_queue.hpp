@@ -3,6 +3,7 @@
 #include "readers/adjacency_ranges.hpp"
 
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <exception>
@@ -30,11 +31,12 @@ template <class Task, class Partition = PhysicalPartition, class Waiter = Synchr
 class PartitionScanQueue {
 public:
     PartitionScanQueue(int64_t partitions, int64_t chunk_size, uint64_t workers, bool split_file,
-                       std::pmr::memory_resource* memory)
+                       std::pmr::memory_resource* memory, bool selective_split = false)
         : partitions(partitions),
           chunk_size(chunk_size),
           workers(workers),
-          split_file(split_file && partitions > 0 && workers / partitions > 1),
+          split_file(split_file && partitions > 0 && (selective_split ? workers > 1 : workers / partitions > 1)),
+          selective_split(selective_split && this->split_file),
           memory(memory) {}
 
     template <class Count, class Prepare, class Check>
@@ -66,6 +68,7 @@ public:
                     }
                     task = std::move((*file.tasks)[file.next++]);
                     task_id = next_task++;
+                    if (selective_split) ++active_tasks;
                     if (file.next == file.tasks->size()) files.pop_front();
                     Notify(guard);
                     return PartitionAcquireResult::READY;
@@ -93,9 +96,8 @@ public:
                             continue;
                         }
                     }
-                    const auto parallelism =
-                        split_file ? workers / std::max<uint64_t>(partitions, cursor.FileCount()) : 1;
                     auto physical = std::move(*head.ready);
+                    const auto parallelism = SplitParallelism(cursor);
                     head.ready.reset();
                     const bool partition_done = cursor.Empty();
                     if (partition_done) pending.pop_front();
@@ -103,10 +105,12 @@ public:
                     if (parallelism <= 1 && files.empty()) {
                         task = Task(std::move(physical));
                         task_id = next_task++;
+                        if (selective_split) ++active_tasks;
                         Notify(guard);
                         return PartitionAcquireResult::READY;
                     }
                     auto& file = files.emplace_back();
+                    file.reserved = parallelism;
                     if (parallelism <= 1) {
                         file.tasks.emplace();
                         file.tasks->emplace_back(std::move(physical));
@@ -167,7 +171,72 @@ public:
         }
     }
 
+    // Only the adaptive traversal queues account for issued work. Completion
+    // changes the budget for later preparations, not the publication order.
+    void Complete() {
+        if (!selective_split) return;
+        std::lock_guard<std::mutex> guard(lock);
+        --active_tasks;
+    }
+
 private:
+    uint64_t SplitParallelism(const PhysicalPartition& cursor) {
+        if (!split_file) return 1;
+        if (!selective_split) return workers / std::max<uint64_t>(partitions, cursor.FileCount());
+        // If this is the last known file, an unusually large file can outlive
+        // all issued smaller files. Publish a bounded subdivision now, even
+        // if those workers are still busy. No active reader is rescheduled.
+        const auto rows = cursor.LastRows();
+        const auto previous_peak = largest_file_rows;
+        largest_file_rows = std::max(largest_file_rows, rows);
+        const bool terminal = files.empty() && pending.size() == 1 && next_partition == partitions && cursor.Empty();
+        const auto tail_budget = terminal && active_tasks && previous_peak && rows > previous_peak
+                                     ? std::min(workers, rows / previous_peak + (rows % previous_peak != 0))
+                                     : uint64_t{1};
+        // Share the remaining worker budget across independent producers and
+        // known files. Never grant a full worker budget to each partition.
+        uint64_t occupied = active_tasks;
+        for (const auto& file : files) {
+            occupied += file.tasks ? file.tasks->size() - file.next : file.reserved;
+            if (occupied >= workers) return 1;
+        }
+        if (occupied >= workers) return 1;
+        const auto available = workers - occupied;
+        if (available == 1) return tail_budget;
+        // Unprepared partitions are independent work, not necessarily equal
+        // work. Use the ready files as the only available sample of skew.
+        long double independent = static_cast<uint64_t>(partitions - next_partition) + pending.size();
+        independent += cursor.RemainingFiles();
+        long double known_rows = cursor.LastRows();
+        uint64_t known_files = 1;
+        for (size_t i = 1; i < pending.size(); ++i) {
+            auto& peer = pending[i];
+            if (peer.loading) continue;
+            const auto& other = peer.partition->Files();
+            if (peer.ready) {
+                independent += other.RemainingFiles();
+                known_rows += other.LastRows();
+                ++known_files;
+            } else if (other.CanAdvanceInline()) {
+                if (other.Empty()) {
+                    --independent;
+                    continue;
+                }
+                independent += other.RemainingFiles() - 1;
+                known_rows += other.KnownNextRows();
+                ++known_files;
+            }
+        }
+        const auto ordinary = independent >= available ? uint64_t{1} : static_cast<uint64_t>(available / independent);
+        if (known_files == 1 || !known_rows) return std::max(ordinary, tail_budget);
+        // Estimate unseen file weights by the mean of the ready sample. A
+        // large observed file can use more slots, but never more than the
+        // shared budget. Uniform work receives no extra split for skew.
+        const auto desired = std::ceil(static_cast<long double>(cursor.LastRows()) * known_files * available /
+                                       (known_rows * independent));
+        return std::max({ordinary, tail_budget, static_cast<uint64_t>(std::min<long double>(available, desired))});
+    }
+
     bool HasPublishedFile() const { return !files.empty() && files.front().tasks.has_value(); }
     bool CanAdvancePartition() const { return !pending.empty() && !pending.front().loading && files.size() < workers; }
     bool CanReservePartition() const { return next_partition < partitions && pending.size() < workers; }
@@ -200,11 +269,13 @@ private:
     struct File {
         std::optional<std::vector<Task>> tasks;
         size_t next = 0;
+        uint64_t reserved = 1;
     };
     const int64_t partitions;
     const int64_t chunk_size;
     const uint64_t workers;
     const bool split_file;
+    const bool selective_split;
     std::pmr::memory_resource* const memory;
     std::mutex lock;
     Waiter waiter;
@@ -213,6 +284,8 @@ private:
     std::deque<File> files;
     int64_t next_partition = 0;
     uint64_t next_task = 0;
+    uint64_t active_tasks = 0;
+    uint64_t largest_file_rows = 0;
     std::exception_ptr failure;
 };
 

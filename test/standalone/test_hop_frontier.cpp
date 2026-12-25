@@ -96,7 +96,7 @@ static void CheckPhaseBarrier() {
         }
         CHECK(issued == tasks && transitions == 1);
     }
-    std::cout << "10000 randomized root/count phase barrier interleavings passed\n";
+    std::cout << "10000 randomized root phase barrier interleavings passed\n";
 }
 
 static void CheckFrontierMemory() {
@@ -225,11 +225,64 @@ static void CheckParents() {
     CHECK(memory.live == 0);
 }
 
+static void CheckRangeCompletion() {
+    // Dense ranges can finish before the end of the last bitmap word.
+    ChunkVertices dense(65);
+    for (uint64_t id = 0; id < 64; ++id) dense.Insert(id);
+    ChunkVertices::RangeCursor dense_cursor(dense);
+    CHECK(!dense_cursor.Exhausted());
+    CHECK(dense_cursor.Next([] {}) == ChunkVertices::RangeCursor::Range(0, 64));
+    CHECK(dense_cursor.Exhausted());
+    CHECK(!dense_cursor.Next([] {}));
+
+    for (uint64_t begin : {uint64_t{0}, uint64_t{32767}, uint64_t{65536 - 4096}}) {
+        ChunkVertices chunk(65536);
+        for (auto vid = begin; vid < begin + 4096; ++vid) chunk.Insert(vid);
+        {
+            ChunkVertices::RangeCursor borrowed(chunk);
+            CHECK(borrowed.Next([] {}) == ChunkVertices::RangeCursor::Range(begin, begin + 4096));
+            CHECK(borrowed.Exhausted());
+            CHECK(!borrowed.Next([] {}));
+        }
+        ChunkVertices::RangeCursor owned(std::move(chunk));
+        CHECK(owned.Next([] {}) == ChunkVertices::RangeCursor::Range(begin, begin + 4096));
+        CHECK(owned.Exhausted());
+        CHECK(!owned.Next([] {}));
+    }
+
+    ChunkVertices sparse(1 << 20);
+    sparse.Insert(1);
+    sparse.Insert(4);
+    ChunkVertices::RangeCursor sparse_cursor(std::move(sparse));
+    CHECK(!sparse_cursor.Exhausted());
+    CHECK(sparse_cursor.Next([] {}) == ChunkVertices::RangeCursor::Range(1, 2));
+    CHECK(!sparse_cursor.Exhausted());
+    CHECK(sparse_cursor.Next([] {}) == ChunkVertices::RangeCursor::Range(4, 5));
+    CHECK(sparse_cursor.Exhausted());
+}
+
+static void CheckDomainCoverage() {
+    for (uint64_t width : {uint64_t{1}, uint64_t{63}, uint64_t{64}, uint64_t{65}, uint64_t{1024}}) {
+        const auto domain = width * 2 + 1;
+        ChunkFrontier roots(width, std::pmr::get_default_resource(), domain);
+        ChunkFrontier::Inserter insert(roots);
+        for (uint64_t id = 1; id < domain; ++id) {
+            CHECK(insert.Insert(id));
+            CHECK(insert.Insert(id));
+        }
+        CHECK(!roots.CoversDomain([] {}));
+        CHECK(insert.Insert(0));
+        CHECK(roots.CoversDomain([] {}));
+    }
+}
+
 int main() {
     CheckParents();
     CheckFrontierMemory();
     CheckConcurrentMerge();
     CheckPhaseBarrier();
+    CheckDomainCoverage();
+    CheckRangeCompletion();
     std::mt19937_64 rng(0x484f505343414eULL);
     for (int trial = 0; trial < 1000; ++trial) {
         const uint64_t width = 1 + rng() % 2048;

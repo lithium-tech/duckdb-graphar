@@ -74,14 +74,14 @@ see the reading stages.
 
 | Key | What it measures |
 |---|---|
-| `execute.acquire_task` | Taking the next task from the partition queue, including waiting and mapping CSR ranges (in hop scans also the root and count phases) |
-| `execute.prepare_task` | Splitting a file into tasks at row-group boundaries |
+| `execute.acquire_task` | Taking the next task from the partition queue, including waiting and mapping CSR ranges (in hop scans also the root phase) |
+| `execute.prepare_task` | Splitting a file into tasks at row-group boundaries; in hop scans that read no data file, splitting a partition into row-count tasks |
 | `execute.prune_task` | Rejecting row groups by Parquet statistics |
 | `execute.start_task`, `execute.read_task`, `execute.reset_task` | Start, read and end of a scan task |
 | `execute.open_file` | Opening a data Parquet file (metadata), wherever it happens: pruning, splitting, probing a batch boundary or reading |
 | `execute.read_chunk` | Reading a slice of a property group, including creating the cursor (the Arrow backend reads the whole file there) |
 | `reader.fetch` | Fetching a batch from DuckDB's Parquet reader or the CSV stream |
-| `execute.filter` | Pushed-down filters, excluded vertices and the multi-column predicate |
+| `execute.filter` | Pushed-down filters, excluded vertices and the multi-column predicate (in hop scans also the parts of it applied per property group) |
 | `execute.collect_neighbors` | Collecting the next frontier of a hop scan |
 | `execute.read_degrees` | Computing degrees from CSR offsets in `degree` |
 

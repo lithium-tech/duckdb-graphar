@@ -12,8 +12,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <exception>
+#include <limits>
 #include <span>
-#include <stdexcept>
 
 namespace duckdb::graphar_scan {
 
@@ -29,8 +29,7 @@ public:
                           filter ? filter->Copy() : nullptr, true, topology_only),
           count_reader(context, counts),
           edge_chunk_size(info->GetChunkSize()),
-          workers(context.db->NumberOfThreads()),
-          logical_counts(memory.get()) {
+          workers(context.db->NumberOfThreads()) {
         if (!root_ids.empty() && !excluded_ids.empty()) {
             excluded = std::make_unique<ChunkFrontier>(vertex_chunk_size, memory.get());
             ChunkFrontier::Inserter insert(*excluded);
@@ -62,12 +61,24 @@ public:
             phase.store(Phase::SECOND, std::memory_order_relaxed);
             return;
         }
-        InitializeOffsets(context);
         max_threads = workers;
-        root_reader.emplace(*roots);
-        queue.emplace(roots->ChunkCount(), edge_chunk_size, workers, CanSplitFile(true), memory.get());
         metadata_only =
             std::none_of(groups.begin(), groups.end(), [&](const auto& group) { return GroupActive(group, false); });
+        // With all vertices already roots, no second frontier can exist. The
+        // normal output/predicate projection suffices, even for filtered hops.
+        if (!excluded && root_ids.size() >= static_cast<uint64_t>(vertex_count) &&
+            roots->CoversDomain([&] { context.InterruptCheck(); })) {
+            full_domain = true;
+            const auto partitions = roots->ChunkCount();
+            roots.reset();
+            frontier.reset();
+            queue.emplace(partitions, edge_chunk_size, workers, metadata_only || CanSplitFile(), memory.get(), true);
+            phase.store(Phase::SECOND, std::memory_order_relaxed);
+            return;
+        }
+        InitializeOffsets(context);
+        root_reader.emplace(*roots);
+        queue.emplace(roots->ChunkCount(), edge_chunk_size, workers, CanSplitFile(true), memory.get(), true);
     }
 
     //! BindData: the bind data of the hop function, which carries its planning timings.
@@ -85,7 +96,7 @@ public:
         auto& local = input.local_state->Cast<GraphScanLocal>();
         if (phase.load(std::memory_order_acquire) != Phase::SECOND) {
             try {
-                if (ExecuteFirstPhases(context, local, input, output)) return;
+                if (ExecuteRoots(context, local, input, output)) return;
             } catch (...) {
                 PhaseLock guard(waiting.lock);
                 if (!failure) failure = std::current_exception();
@@ -96,15 +107,18 @@ public:
         local.Execute(context, *this, input, output);
     }
 
+    void CompleteTask() { queue->Complete(); }
+
     // Only the second phase uses pipeline-local, resumable physical tasks.
     PartitionAcquireResult Acquire(ClientContext& context, ScanTask& task, TableFunctionInput& input, idx_t& task_id) {
         if (!queue) return PartitionAcquireResult::EXHAUSTED;
+        if (full_domain) return NextFull(context, input, task, task_id);
         return metadata_only ? NextLogical(context, input, task, task_id)
                              : NextPhysical(context, input, task, task_id, false);
     }
 
 private:
-    enum class Phase { ROOTS, COUNTS, SECOND };
+    enum class Phase { ROOTS, SECOND };
     using PhaseLock = annotated_unique_lock<annotated_mutex>;
 
     // A root cursor belongs to the scan, not to the pipeline task that emitted its previous vector.
@@ -134,8 +148,7 @@ private:
 
     // True means rows or BLOCKED; false means SECOND. An empty synchronous
     // result would retire a DuckDB source worker before the second phase.
-    bool ExecuteFirstPhases(ClientContext& context, GraphScanLocal& local, TableFunctionInput& input,
-                            DataChunk& output) {
+    bool ExecuteRoots(ClientContext& context, GraphScanLocal& local, TableFunctionInput& input, DataChunk& output) {
         context.InterruptCheck();
         PhaseLock guard(waiting.lock);
         while (true) {
@@ -154,14 +167,11 @@ private:
                 guard.unlock();
                 ScanTask task(memory.get());
                 idx_t task_id;
-                const bool roots_phase = current == Phase::ROOTS;
-                PartitionAcquireResult result;
-                {
-                    // The root and count phases plan their tasks here, outside the second-phase scan loop.
+                const auto result = [&] {
+                    // The root phase plans its tasks here, outside the second-phase scan loop.
                     GraphArTimingScope acquire_timer(GraphArPoint::AcquireTask);
-                    result = roots_phase ? NextPhysical(context, input, task, task_id, true)
-                                         : NextCount(context, input, task, task_id);
-                }
+                    return NextPhysical(context, input, task, task_id, true);
+                }();
                 guard.lock();
                 CheckFailure();
                 // A parked reservation is not evidence that the queue is exhausted.
@@ -173,8 +183,8 @@ private:
                     return true;
                 }
                 const bool acquired = result == PartitionAcquireResult::READY;
-                bool transition = barrier.Acquired(acquired);
-                if (acquired && roots_phase) {
+                const bool transition = barrier.Acquired(acquired);
+                if (acquired) {
                     std::unique_ptr<RootScan> reader;
                     if (!idle_roots.empty()) {
                         reader = std::move(idle_roots.back());
@@ -188,18 +198,6 @@ private:
                     if (ScanRoot(context, local, output, std::move(reader))) return true;
                     guard.lock();
                     continue;
-                }
-                if (acquired) {
-                    // The count queue publishes ordered IDs, even if workers acquire the phase lock out of order.
-                    if (task_id >= logical_counts.size()) logical_counts.resize(task_id + 1);
-                    const auto rows = task.ranges.front().second;
-                    try {
-                        AddLogicalRows(logical_total, rows);
-                    } catch (const std::overflow_error& e) {
-                        throw IOException("%s", e.what());
-                    }
-                    logical_counts[task_id] = {task.vertex_chunk, rows};
-                    transition = barrier.Complete();
                 }
                 if (transition) PublishNextPhase(context, guard);
                 continue;
@@ -230,7 +228,10 @@ private:
         // The outstanding task is not completed until its frontier is merged.
         // Destination chunks can merge concurrently; the phase lock is only
         // used for task publication and the barrier, not for VID processing.
-        if (done) frontier->Merge(std::move(scan.neighbors), [&] { context.InterruptCheck(); });
+        if (done) {
+            frontier->Merge(std::move(scan.neighbors), [&] { context.InterruptCheck(); });
+            queue->Complete();
+        }
         PhaseLock guard(waiting.lock);
         CheckFailure();
         if (done) {
@@ -252,9 +253,9 @@ private:
 
     struct HopPartition {
         HopPartition(int64_t chunk, int64_t size, int64_t rows, std::pmr::memory_resource* memory)
-            : files(chunk, size, rows, memory), chunk(chunk) {}
+            : files(chunk, size, rows, memory), chunk(chunk), batch(memory) {}
         HopPartition(Selection selected, int64_t size, std::pmr::memory_resource* memory)
-            : files(static_cast<int64_t>(selected.chunk), size, memory), chunk(selected.chunk) {
+            : files(static_cast<int64_t>(selected.chunk), size, memory), chunk(selected.chunk), batch(memory) {
             if (selected.borrowed)
                 vids.emplace(*selected.borrowed);
             else
@@ -265,7 +266,7 @@ private:
         PhysicalPartition files;
         uint64_t chunk;
         std::optional<ChunkVertices::RangeCursor> vids;
-        std::optional<ChunkVertices::RangeCursor::Range> next_vid;
+        CsrRangeBatch batch;
         std::optional<PlanningCsrOffsetChunk> offsets;
     };
 
@@ -281,25 +282,30 @@ private:
     template <class Check>
     bool PullRange(ClientContext& context, GraphScanLocal& local, HopPartition& part, RowRange& result, Check check) {
         if (!part.vids) return false;
-        if (!part.next_vid) part.next_vid = part.vids->Next(check);
-        if (!part.next_vid) {
+        const auto ranges = part.batch.Next(
+            [&]() -> std::optional<RowRange> {
+                const auto next = part.vids->Next(check);
+                if (!next) return std::nullopt;
+                return RowRange{static_cast<int64_t>(next->first), static_cast<int64_t>(next->second)};
+            },
+            [&](RowRange first) {
+                return part.offsets && part.offsets->NeedsLookahead(first.second) ? STANDARD_VECTOR_SIZE : 1;
+            });
+        if (ranges.empty()) {
             part.vids.reset();
             part.offsets.reset();
             return false;
         }
-        const auto [begin, end] = *part.next_vid;
         const auto width = static_cast<uint64_t>(vertex_chunk_size);
         const auto base = part.chunk * width;
         const auto available = std::min(width, static_cast<uint64_t>(vertex_count) - base);
-        result =
-            local.MapEdgeRange(context, count_reader, static_cast<int64_t>(part.chunk), static_cast<int64_t>(available),
-                               {static_cast<int64_t>(begin), static_cast<int64_t>(end)}, part.offsets);
-        // One VID-range lookahead releases the offset table and consumed frontier even if the last CSR run spans many
-        // files.
-        part.next_vid = part.vids->Next(check);
-        if (!part.next_vid) {
+        result = local.MapEdgeRange(context, count_reader, static_cast<int64_t>(part.chunk),
+                                    static_cast<int64_t>(available), ranges.front(), part.offsets, ranges);
+        if (part.batch.Done(part.vids->Exhausted())) {
+            part.files.FinishRanges(ranges.front().second == static_cast<int64_t>(available));
             part.vids.reset();
             part.offsets.reset();
+            part.batch.Release();
         }
         return true;
     }
@@ -325,10 +331,20 @@ private:
             task, task_id, [&] { context.BlockingInterruptCheck(); }, &input);
     }
 
-    // Metadata-only scans need exact global cardinality before balancing. Use the same workers and
-    // queue for a count-only pass, producing one compact count per non-empty partition, not a physical plan.
-    PartitionAcquireResult NextCount(ClientContext& context, TableFunctionInput& input, ScanTask& task,
-                                     idx_t& task_id) {
+    // A logical partition is initially one task; the same queue budget that
+    // governs physical splitting can subdivide it without an edge file size.
+    std::vector<ScanTask> PrepareLogicalTask(ChunkTask physical, uint64_t parallelism) const {
+        GraphArTimingScope timer(GraphArPoint::PrepareTask);
+        std::vector<ScanTask> result;
+        const auto rows = physical.ranges.front().second;
+        const auto size = LogicalTaskSize(rows, parallelism, STANDARD_VECTOR_SIZE);
+        PhysicalPartition part(physical.vertex_chunk, size, rows, memory.get());
+        while (auto task = part.NextFile()) result.emplace_back(std::move(*task));
+        return result;
+    }
+
+    PartitionAcquireResult NextLogical(ClientContext& context, TableFunctionInput& input, ScanTask& task,
+                                       idx_t& task_id) {
         auto& local = input.local_state->Cast<GraphScanLocal>();
         return queue->Next<true>([&](int64_t) { return Reserve(false); },
                                  [&](Selection selected) {
@@ -341,29 +357,32 @@ private:
                                      int64_t rows = 0;
                                      RowRange range;
                                      while (PullRange(context, local, part, range, check)) {
-                                         // Disjoint CSR ranges in one partition sum to at most the last offset.
+                                         // Disjoint CSR ranges in a partition sum to at most its final offset.
                                          rows += range.second - range.first;
                                      }
-                                     return HopPartition(static_cast<int64_t>(part.chunk), VidRanges::limit, rows,
-                                                         memory.get());
+                                     return HopPartition(static_cast<int64_t>(part.chunk),
+                                                         std::numeric_limits<int64_t>::max(), rows, memory.get());
                                  },
                                  [](HopPartition& part) { return part.files.NextFile(); },
                                  [&](ChunkTask physical, uint64_t parallelism) {
-                                     return PrepareTask(context, std::move(physical), parallelism);
+                                     return PrepareLogicalTask(std::move(physical), parallelism);
                                  },
                                  task, task_id, [&] { context.BlockingInterruptCheck(); }, &input);
     }
 
-    PartitionAcquireResult NextLogical(ClientContext& context, TableFunctionInput& input, ScanTask& task,
-                                       idx_t& task_id) {
-        return queue->Next<true>([&](int64_t index) { return logical_counts[index]; },
-                                 [&](RowRange count) {
+    PartitionAcquireResult NextFull(ClientContext& context, TableFunctionInput& input, ScanTask& task, idx_t& task_id) {
+        return queue->Next<true>([](int64_t chunk) { return chunk; },
+                                 [&](int64_t chunk) {
                                      context.InterruptCheck();
-                                     return HopPartition(count.first, logical_size, count.second, memory.get());
+                                     const auto rows = count_reader.EdgeCount(adjacency, chunk);
+                                     return HopPartition(
+                                         chunk, metadata_only ? std::numeric_limits<int64_t>::max() : edge_chunk_size,
+                                         rows, memory.get());
                                  },
                                  [](HopPartition& part) { return part.files.NextFile(); },
                                  [&](ChunkTask physical, uint64_t parallelism) {
-                                     return PrepareTask(context, std::move(physical), parallelism);
+                                     return metadata_only ? PrepareLogicalTask(std::move(physical), parallelism)
+                                                          : PrepareTask(context, std::move(physical), parallelism);
                                  },
                                  task, task_id, [&] { context.BlockingInterruptCheck(); }, &input);
     }
@@ -372,34 +391,21 @@ private:
         // Only the worker observing the completed barrier can enter this transition.
         // No acquisition, ready root, or executing root remains. Until phase publication,
         // other workers see an exhausted barrier and cannot access the retired readers or queue.
-        const bool roots_phase = phase.load(std::memory_order_relaxed) == Phase::ROOTS;
         guard.unlock();
         context.BlockingInterruptCheck();
         queue.reset();
-        auto next_phase = Phase::SECOND;
-        if (roots_phase) {
-            idle_roots.clear();
-            root_reader.reset();
-            frontier->Exclude(*roots, [&] { context.InterruptCheck(); });
-            roots.reset();
-            if (!frontier->Empty()) {
-                if (metadata_only) {
-                    next_phase = Phase::COUNTS;
-                    queue.emplace(frontier->ChunkCount(), VidRanges::limit, workers, false, memory.get());
-                } else {
-                    queue.emplace(frontier->ChunkCount(), edge_chunk_size, workers, CanSplitFile(), memory.get());
-                }
-            }
-        } else {
-            logical_size = LogicalTaskSize(logical_total, workers);
-            if (!logical_counts.empty())
-                queue.emplace(logical_counts.size(), logical_size, workers, false, memory.get());
+        idle_roots.clear();
+        root_reader.reset();
+        frontier->Exclude(*roots, [&] { context.InterruptCheck(); });
+        roots.reset();
+        if (!frontier->Empty()) {
+            queue.emplace(frontier->ChunkCount(), edge_chunk_size, workers, metadata_only || CanSplitFile(),
+                          memory.get(), true);
         }
         guard.lock();
         CheckFailure();
         context.BlockingInterruptCheck();
-        barrier = RootPhaseBarrier{};
-        phase.store(next_phase, std::memory_order_release);
+        phase.store(Phase::SECOND, std::memory_order_release);
         Wake(guard);
     }
 
@@ -413,6 +419,7 @@ private:
     std::atomic<Phase> phase{Phase::ROOTS};
     idx_t max_threads = 1;
     bool metadata_only = false;
+    bool full_domain = false;
     GraphArCounts::Reader count_reader;
     std::optional<ChunkFrontier> roots;
     std::optional<ChunkFrontier> frontier;
@@ -420,9 +427,6 @@ private:
     const idx_t workers;
     std::optional<ChunkFrontier::Reader> root_reader;
     std::optional<PartitionScanQueue<ScanTask, HopPartition, NativePartitionWait>> queue;
-    RowRanges logical_counts;
-    int64_t logical_size = 1;
-    int64_t logical_total = 0;
 };
 
 }  // namespace duckdb::graphar_scan

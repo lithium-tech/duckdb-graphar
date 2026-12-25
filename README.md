@@ -142,9 +142,9 @@ See [scan execution and memory](docs/functions.md#read_edges) for memory account
 and scan constraints.
 
 GraphAr data must be valid and remain unchanged for the lifetime of the bound
-or attached snapshot. The extension relies on GraphAr and DuckDB to supply
-valid data. Invalid GraphAr data may result in incorrect query results or
-process termination.
+or attached snapshot. The extension uses GraphAr format guarantees, including
+consistent chunk lengths, non-null in-domain topology IDs and non-negative,
+monotone CSR offsets. It is not a GraphAr dataset validator.
 
 **Security:** GraphAr SDK metadata and compatibility reads may bypass DuckDB's
 filesystem restrictions. Do not rely on DuckDB's external-access settings or
