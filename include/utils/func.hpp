@@ -34,4 +34,8 @@ void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& sch
 void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, idx_t column_count,
                                   ClientContext& context, const ArrowTableSchema& schema);
 
+//! Loads the graph info YAML (and the vertex/edge YAMLs it points to), timed as
+//! bind.load_graph_info. Throws IOException on failure.
+std::shared_ptr<graphar::GraphInfo> LoadGraphInfo(const std::string& path, ClientContext& context);
+
 }  // namespace duckdb

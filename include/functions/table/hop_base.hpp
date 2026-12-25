@@ -103,6 +103,7 @@ public:
 
     static void SetBindDataByEdgeTable(ClientContext& context, TableFunctionBindInput& input,
                                        HopBaseBindData& bind_data) {
+        GraphArTimingScope lookup_timer(GraphArPoint::CatalogLookup);
         bind_data.table_name = StringValue::Get(input.inputs[0]);
 
         std::string catalog_name;
@@ -158,6 +159,7 @@ public:
         }
         bind_data.graph_path = file_path;
 
+        GraphArLibraryScope load_timer(GraphArPoint::LoadEdgeInfo);
         std::string yaml_content;
         {
             std::string no_url_path;
@@ -242,11 +244,7 @@ public:
         }
         const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
 
-        auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
-        if (maybe_graph_info.has_error()) {
-            throw IOException("Failed to load graph info from path: %s", file_path);
-        }
-        bind_data.graph_info = std::move(maybe_graph_info).value();
+        bind_data.graph_info = LoadGraphInfo(file_path, context);
 
         bind_data.edge_info = GetExactEdgeInfo(*bind_data.graph_info, src_type, e_type, dst_type);
         if (!bind_data.edge_info) {

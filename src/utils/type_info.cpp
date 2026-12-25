@@ -2,6 +2,7 @@
 
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <duckdb/common/exception.hpp>
 #include <duckdb/common/file_system.hpp>
@@ -40,10 +41,13 @@ bool UseArrowCounts(ClientContext& context, const TypeInfoPtr& info) {
 int64_t ReadCountFile(ClientContext& context, const std::string& path, graphar::FileSystem* arrow_fs = nullptr) {
     int64_t count = 0;
     if (arrow_fs) {
+        GraphArLibraryScope timer(GraphArPoint::ReadCountFile);
         auto result = arrow_fs->ReadFileToValue<graphar::IdType>(path);
         if (result.has_error()) throw IOException(result.status().message());
         count = result.value();
     } else {
+        // DuckDB's own file system reads the count: not a call into the library.
+        GraphArTimingScope timer(GraphArPoint::ReadCountFile);
         auto& filesystem = FileSystem::GetFileSystem(context);
         auto handle = filesystem.OpenFile(path, FileFlags::FILE_FLAGS_READ);
         handle->Read(&count, sizeof(count), 0);
@@ -110,7 +114,9 @@ int64_t GraphArCounts::Reader::ReadCount(graphar::Result<std::string> relative) 
         std::lock_guard<std::mutex> guard(filesystem_lock);
         if (!arrow_fs) {
             std::string resolved_prefix;
-            auto fs = graphar::FileSystemFromUriOrPath(counts.prefix, &resolved_prefix);
+            auto fs = GraphArLibraryCall(GraphArPoint::OpenFileSystem, [&] {
+                return graphar::FileSystemFromUriOrPath(counts.prefix, &resolved_prefix);
+            });
             if (fs.has_error()) throw IOException(fs.status().message());
             arrow_prefix = std::move(resolved_prefix);
             arrow_fs = std::move(fs).value();
@@ -131,7 +137,8 @@ int64_t GraphArCounts::ReadVertexCount(ClientContext& context, const std::shared
     if (!use_arrow) return ReadCountFile(context, prefix + relative.value());
 
     std::string resolved_prefix;
-    auto fs = graphar::FileSystemFromUriOrPath(prefix, &resolved_prefix);
+    auto fs = GraphArLibraryCall(GraphArPoint::OpenFileSystem,
+                                 [&] { return graphar::FileSystemFromUriOrPath(prefix, &resolved_prefix); });
     if (fs.has_error()) throw IOException(fs.status().message());
     return ReadCountFile(context, resolved_prefix + relative.value(), fs.value().get());
 }

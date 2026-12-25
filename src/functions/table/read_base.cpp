@@ -1,5 +1,7 @@
 #include "functions/table/read_base.hpp"
 
+#include "utils/profile_metrics.hpp"
+
 #include <charconv>
 #include <mini-yaml/yaml/Yaml.hpp>
 
@@ -69,6 +71,8 @@ void ReadBindData::LoadStatistics() {
 void ReadBindData::LoadStatistics(const std::string& yaml,
                                   const std::unordered_map<std::string, ReadBindData*>& bindings) {
     if (bindings.empty()) return;
+    // One parse serves the tables of an attached graph, so the point lives here.
+    GraphArTimingScope timer(GraphArPoint::ParseStatistics);
     Yaml::Node parsed;
     try {
         Yaml::Parse(parsed, yaml);

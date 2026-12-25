@@ -1,8 +1,8 @@
 #include "functions/table/read_edges.hpp"
 
 #include "readers/edge_table_scan.hpp"
-#include "utils/benchmark.hpp"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <duckdb/storage/statistics/node_statistics.hpp>
 
@@ -24,20 +24,14 @@ void ReadEdges::SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info,
 //-------------------------------------------------------------------
 unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBindInput& input,
                                          vector<LogicalType>& return_types, vector<Identifier>& names) {
-    std::optional<ScopedTimer> timer;
-    if (GraphArSettings::is_time_logging(context)) timer.emplace("Bind");
-
     const auto file_path = StringValue::Get(input.inputs[0]);
     const std::string src_type = StringValue::Get(input.named_parameters.at("src"));
     const std::string dst_type = StringValue::Get(input.named_parameters.at("dst"));
     const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
 
     auto bind_data = make_uniq<ReadBindData>(context);
-    auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
-    if (maybe_graph_info.has_error()) {
-        throw IOException("Failed to load graph info from path: %s", file_path);
-    }
-    auto graph_info = std::move(maybe_graph_info).value();
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    auto graph_info = LoadGraphInfo(file_path, context);
 
     auto edge_info = GetExactEdgeInfo(*graph_info, src_type, e_type, dst_type);
     if (!edge_info) {
@@ -51,8 +45,6 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
     names = StringsToIdentifiers(bind_data->flatten_prop_names);
     return_types.insert(return_types.end(), bind_data->flatten_prop_types.begin(), bind_data->flatten_prop_types.end());
 
-    if (timer) timer->print();
-
     return bind_data;
 }
 //-------------------------------------------------------------------
@@ -60,6 +52,7 @@ unique_ptr<FunctionData> ReadEdges::Bind(ClientContext& context, TableFunctionBi
 //-------------------------------------------------------------------
 unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const FunctionData* bind_data) {
     auto& bd = bind_data->Cast<ReadBindData>();
+    GraphArPlanStageScope stage(bd.timings, GraphArPoint::Cardinality, context);
     auto& counts = bd.GetCounts();
     const auto [count, verified] = counts.EdgeTotal(context);
     if (!count) return make_uniq<NodeStatistics>();
@@ -73,21 +66,30 @@ unique_ptr<NodeStatistics> ReadEdges::Cardinality(ClientContext& context, const 
 unique_ptr<GlobalTableFunctionState> ReadEdges::InitScan(ClientContext& context, TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<ReadBindData>();
     const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(bind.type_info);
-    EmitScanEvent(context, bind);
+    GraphArInitScope init(context);
+    {
+        GraphArTimingScope analytics_timer(GraphArPoint::InitUsageAnalytics);
+        EmitScanEvent(context, bind);
+    }
     auto spec = graphar_scan::BuildEdgeScanSpec(context, *edge, input);
-    return make_uniq<graphar_scan::EdgeTableScanGlobal>(context, edge, bind.graph_info->GetPrefix(),
-                                                        bind.flatten_prop_types, bind.flatten_prop_names, bind.counts,
-                                                        std::move(spec));
+    auto global = make_uniq<graphar_scan::EdgeTableScanGlobal>(context, edge, bind.graph_info->GetPrefix(),
+                                                               bind.flatten_prop_types, bind.flatten_prop_names,
+                                                               bind.counts, std::move(spec));
+    init.CopyTo(global->timings);
+    return global;
 }
 
 unique_ptr<LocalTableFunctionState> ReadEdges::InitScanLocal(ExecutionContext& context, TableFunctionInitInput&,
                                                              GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::EdgeTableScanGlobal>());
+    auto& scan = global->Cast<graphar_scan::EdgeTableScanGlobal>();
+    GraphArStageScope stage(scan.timings, GraphArPoint::InitLocal, context.client);
+    return make_uniq<graphar_scan::GraphScanLocal>(context, scan);
 }
 
 void ReadEdges::ExecuteScan(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(
-        context, input.global_state->Cast<graphar_scan::EdgeTableScanGlobal>(), input, output);
+    auto& global = input.global_state->Cast<graphar_scan::EdgeTableScanGlobal>();
+    GraphArStageScope stage(global.timings, GraphArPoint::Execute, context);
+    input.local_state->Cast<graphar_scan::GraphScanLocal>().Execute(context, global, input, output);
 }
 
 OperatorPartitionData ReadEdges::GetScanPartitionData(ClientContext&, TableFunctionGetPartitionInput& input) {
@@ -103,7 +105,8 @@ static void InitFunction(TableFunction& read_edges) {
     read_edges.statistics = ReadEdges::GetStatistics;
     read_edges.cardinality = ReadEdges::Cardinality;
     read_edges.get_partition_data = ReadEdges::GetScanPartitionData;
-    read_edges.get_metrics = graphar_scan::GraphScanLocal::GetMetrics;
+    read_edges.get_metrics =
+        graphar_scan::GraphScanLocal::GetScanMetrics<ReadBindData, graphar_scan::EdgeTableScanGlobal>;
     read_edges.get_virtual_columns = graphar_scan::ScanVirtualColumns;
 }
 //-------------------------------------------------------------------

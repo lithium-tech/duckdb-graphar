@@ -3,6 +3,7 @@
 #include "readers/adjacency_scan.hpp"
 #include "readers/scan_spec.hpp"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 #include "utils/pua_init.hpp"
 
 namespace duckdb {
@@ -12,6 +13,7 @@ namespace duckdb {
 unique_ptr<FunctionData> TwoHop::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                vector<LogicalType>& return_types, vector<Identifier>& names) {
     auto bind_data = make_uniq<TwoHopBindData>(context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -19,6 +21,7 @@ unique_ptr<FunctionData> TwoHop::BindGraphPath(ClientContext& context, TableFunc
 unique_ptr<FunctionData> TwoHop::BindEdgePath(ClientContext& context, TableFunctionBindInput& input,
                                               vector<LogicalType>& return_types, vector<Identifier>& names) {
     auto bind_data = make_uniq<TwoHopBindData>(context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     HopBase::SetBindDataByEdgePath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -26,6 +29,7 @@ unique_ptr<FunctionData> TwoHop::BindEdgePath(ClientContext& context, TableFunct
 unique_ptr<FunctionData> TwoHop::BindEdgeCatalog(ClientContext& context, TableFunctionBindInput& input,
                                                  vector<LogicalType>& return_types, vector<Identifier>& names) {
     auto bind_data = make_uniq<TwoHopBindData>(context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -47,26 +51,36 @@ unique_ptr<FunctionData> TwoHop::FinishBind(ClientContext& context, TableFunctio
 //-------------------------------------------------------------------
 unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<TwoHopBindData>();
-    usage_analytics::EmitGraphOperationEvent(context, GetFunctionName(), [&] { return bind.GetTableName(); });
-    return make_uniq<graphar_scan::HopScanGlobal>(
+    GraphArInitScope init(context);
+    {
+        GraphArTimingScope analytics_timer(GraphArPoint::InitUsageAnalytics);
+        usage_analytics::EmitGraphOperationEvent(context, GetFunctionName(), [&] { return bind.GetTableName(); });
+    }
+    auto state = make_uniq<graphar_scan::HopScanGlobal>(
         context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.GetCounts(), bind.GetVids(),
         bind.GetExcludedVids(), vector<LogicalType>{LogicalType::BIGINT, LogicalType::BIGINT},
         vector<std::string>{SRC_GID_COLUMN, DST_GID_COLUMN}, input.column_ids, vector<column_t>{}, nullptr, true);
+    init.CopyTo(state->timings);
+    return state;
 }
 
 unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext& context, TableFunctionInitInput&,
                                                       GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
+    auto& scan = global->Cast<graphar_scan::HopScanGlobal>();
+    GraphArStageScope stage(scan.timings, GraphArPoint::InitLocal, context.client);
+    return make_uniq<graphar_scan::GraphScanLocal>(context, scan);
 }
 
 void TwoHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.global_state->Cast<graphar_scan::HopScanGlobal>().Execute(context, input, output);
+    auto& global = input.global_state->Cast<graphar_scan::HopScanGlobal>();
+    GraphArStageScope stage(global.timings, GraphArPoint::Execute, context);
+    global.Execute(context, input, output);
 }
 
 void TwoHop::SetTableFunctionParamsCommon(TableFunction& fun) {
     fun.init_global = Init;
     fun.init_local = InitLocal;
-    graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+    graphar_scan::HopScanGlobal::SetCommonParameters<TwoHopBindData>(fun);
 }
 
 //-------------------------------------------------------------------

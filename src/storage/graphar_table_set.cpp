@@ -6,6 +6,7 @@
 #include "storage/graphar_schema_entry.hpp"
 #include "storage/graphar_transaction.hpp"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <duckdb/catalog/catalog_transaction.hpp>
 #include <duckdb/catalog/entry_lookup_info.hpp>
@@ -25,11 +26,13 @@ std::string GetNameFromInfo(const std::shared_ptr<graphar::EdgeInfo>& info) { re
 
 GraphArTableSet::GraphArTableSet(GraphArSchemaEntry& schema) : schema(schema) {}
 
-void GraphArTableSet::Scan(ClientContext&, const std::function<void(CatalogEntry&)>& callback) {
+void GraphArTableSet::Scan(ClientContext& context, const std::function<void(CatalogEntry&)>& callback) {
     vector<CatalogEntry*> entries;
     {
+        // The callbacks below are DuckDB's work, not the catalog's.
+        GraphArQueryTimer timer(context, GraphArMetrics::CATALOG_METRIC);
         std::lock_guard<std::mutex> guard(entry_lock);
-        LoadEntries();
+        LoadEntries(context);
         entries.reserve(table_entries.size() + view_entries.size());
         // Tables and committed views cannot be replaced or removed from this catalog.
         for (auto& entry : table_entries) entries.push_back(entry.second.get());
@@ -42,7 +45,7 @@ void GraphArTableSet::Scan(ClientContext&, const std::function<void(CatalogEntry
 
 optional_ptr<CatalogEntry> GraphArTableSet::CreateNewEntry(CatalogTransaction transaction, CreateViewInfo& info) {
     std::lock_guard<std::mutex> guard(entry_lock);
-    LoadEntries();
+    LoadEntries(transaction.GetContext());
     const auto& view_name = info.GetViewName().GetIdentifierName();
     const auto existing = view_entries.find(view_name);
     // A concurrent creation reserves the name until commit or rollback. It is not a visible view yet.
@@ -114,8 +117,14 @@ void GraphArTableSet::CreateTables(GraphArCatalog& catalog, const InfoVector& in
     }
 }
 
-void GraphArTableSet::LoadEntries() {
+void GraphArTableSet::LoadEntries(ClientContext& context) {
     if (loaded) return;
+    GraphArQueryTimer timer(context, GraphArMetrics::LOAD_TABLES_METRIC);
+    // Goes to the bind of the scan that triggered it, if any. The tables are
+    // built once per catalog, so the points of their bind data below are not
+    // part of that scan.
+    GraphArTimingScope load_timer(GraphArPoint::LoadTables);
+    GraphArTimingTarget no_target(nullptr, context);
     auto& catalog = schema.ParentCatalog().Cast<GraphArCatalog>();
     // Publish only after all tables have been successfully bound, including an empty graph.
     TableEntries entries;
@@ -132,9 +141,10 @@ void GraphArTableSet::LoadEntries() {
     loaded = true;
 }
 
-optional_ptr<CatalogEntry> GraphArTableSet::GetEntry(ClientContext&, const EntryLookupInfo& lookup) {
+optional_ptr<CatalogEntry> GraphArTableSet::GetEntry(ClientContext& context, const EntryLookupInfo& lookup) {
+    GraphArQueryTimer timer(context, GraphArMetrics::CATALOG_METRIC);
     std::lock_guard<std::mutex> guard(entry_lock);
-    LoadEntries();
+    LoadEntries(context);
     const auto& name = lookup.GetEntryName();
     auto table = table_entries.find(name);
     if (table != table_entries.end()) return table->second.get();

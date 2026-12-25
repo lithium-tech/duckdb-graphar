@@ -5,27 +5,11 @@
 #include <duckdb/common/types/value.hpp>
 #include <duckdb/main/client_context.hpp>
 
-#include <chrono>
 #include <string>
 
 namespace duckdb {
 
-class ScopedTimer {
-    std::chrono::steady_clock::time_point start;
-    const char* name;
-
-public:
-    explicit ScopedTimer(const char* name);
-    void print() const;
-};
-
 struct GraphArSettings {
-    static bool is_time_logging(const ClientContext& context) {
-        Value result;
-        (void)context.TryGetCurrentSetting(Identifier("graphar_time_logging"), result);
-        return !result.IsNull() && result.GetValue<bool>();
-    }
-
     // Whether duckdb-graphar should read data files with DuckDB's own parquet
     // reader, or with Arrow's reader. "auto" (default) uses DuckDB for parquet
     // and Arrow for everything else. "duckdb" forces DuckDB (errors on non-parquet).

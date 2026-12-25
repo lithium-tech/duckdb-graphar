@@ -1,5 +1,7 @@
 #include "utils/func.hpp"
 
+#include "utils/profile_metrics.hpp"
+
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
 
@@ -7,6 +9,8 @@
 #include <duckdb/function/table/arrow.hpp>
 #include <duckdb/function/table/arrow/arrow_type_info.hpp>
 #include <duckdb/function/table/arrow/enum/arrow_type_info_type.hpp>
+
+#include <graphar/graph_info.h>
 
 #include <algorithm>
 
@@ -57,8 +61,18 @@ void InitializeArrowTableSchema(const arrow::Table& table, ArrowTableSchema& sch
     ArrowTableFunction::PopulateArrowTableSchema(context, schema, c_schema.arrow_schema);
 }
 
+std::shared_ptr<graphar::GraphInfo> LoadGraphInfo(const std::string& path, ClientContext& context) {
+    GraphArLibraryScope timer(GraphArPoint::LoadGraphInfo);
+    auto maybe_graph_info = graphar::GraphInfo::Load(path);
+    if (maybe_graph_info.has_error()) {
+        throw IOException("Failed to load graph info from path: %s", path);
+    }
+    return maybe_graph_info.value();
+}
+
 void ConvertArrowTableToDataChunk(const arrow::Table& table, DataChunk& output, idx_t column_count,
                                   ClientContext& context, const ArrowTableSchema& schema) {
+    GraphArTimingScope timer(GraphArPoint::ArrowToDuck);
     if (output.ColumnCount() == 0) {
         vector<LogicalType> types;
         types.reserve(column_count);

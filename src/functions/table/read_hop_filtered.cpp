@@ -3,6 +3,7 @@
 #include "readers/adjacency_scan.hpp"
 #include "readers/scan_spec.hpp"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <duckdb/parser/parser.hpp>
 #include <duckdb/planner/binder.hpp>
@@ -62,6 +63,7 @@ static void BindHopPredicate(ClientContext& context, TableFunctionBindInput& inp
 unique_ptr<FunctionData> ReadHopFiltered::BindGraphPath(ClientContext& context, TableFunctionBindInput& input,
                                                         vector<LogicalType>& return_types, vector<Identifier>& names) {
     auto bind_data = make_uniq<ReadHopFilteredBindData>(context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
 
     HopBase::SetBindDataByGraphPath(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
@@ -71,6 +73,7 @@ unique_ptr<FunctionData> ReadHopFiltered::BindEdgeCatalog(ClientContext& context
                                                           vector<LogicalType>& return_types,
                                                           vector<Identifier>& names) {
     auto bind_data = make_uniq<ReadHopFilteredBindData>(context);
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
     HopBase::SetBindDataByEdgeTable(context, input, *bind_data);
     return FinishBind(context, input, std::move(bind_data), return_types, names);
 }
@@ -98,7 +101,7 @@ unique_ptr<FunctionData> ReadHopFiltered::FinishBind(ClientContext& context, Tab
 void ReadHopFiltered::SetTableFunctionParamsCommon(TableFunction& fun) {
     fun.init_global = InitWrapper;
     fun.init_local = InitLocal;
-    graphar_scan::HopScanGlobal::SetCommonParameters(fun);
+    graphar_scan::HopScanGlobal::SetCommonParameters<ReadHopFilteredBindData>(fun);
     fun.filter_pushdown = false;
     fun.GetSignature().AddKeywordOnly("edge_filter", LogicalType::VARCHAR, Value());
 }
@@ -120,20 +123,30 @@ TableFunctionSet ReadHopFiltered::GetFunctions() {
 unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext& context,
                                                                   TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<ReadHopFilteredBindData>();
-    EmitScanEvent(context, bind);
-    return make_uniq<graphar_scan::HopScanGlobal>(
+    GraphArInitScope init(context);
+    {
+        GraphArTimingScope analytics_timer(GraphArPoint::InitUsageAnalytics);
+        EmitScanEvent(context, bind);
+    }
+    auto state = make_uniq<graphar_scan::HopScanGlobal>(
         context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.GetCounts(), bind.GetVids(),
         bind.GetExcludedVids(), bind.GetFlattenPropTypes(), bind.GetFlattenPropNames(), input.column_ids,
         bind.predicate_columns, bind.predicate.get());
+    init.CopyTo(state->timings);
+    return state;
 }
 
 unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext& context, TableFunctionInitInput&,
                                                                GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
+    auto& scan = global->Cast<graphar_scan::HopScanGlobal>();
+    GraphArStageScope stage(scan.timings, GraphArPoint::InitLocal, context.client);
+    return make_uniq<graphar_scan::GraphScanLocal>(context, scan);
 }
 
 void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
-    input.global_state->Cast<graphar_scan::HopScanGlobal>().Execute(context, input, output);
+    auto& global = input.global_state->Cast<graphar_scan::HopScanGlobal>();
+    GraphArStageScope stage(global.timings, GraphArPoint::Execute, context);
+    global.Execute(context, input, output);
 }
 
 }  // namespace duckdb

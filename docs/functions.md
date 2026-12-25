@@ -205,6 +205,10 @@ cursor initialization, otherwise the native reader's reported planned count.
 readers, not total physical I/O. It excludes SDK metadata, count files
 and Arrow reads. Candidate rows are not decoded rows or physical bytes.
 
+The extension's own timing points (`stage.*`, `bind.*`, `execute.*`, `reader.*`,
+`counts.*`, `library.total`, and the query-level `graphar.*` metrics) are
+documented in the [profiling metrics guide](metrics.md).
+
 #### Examples
 
 ```sql

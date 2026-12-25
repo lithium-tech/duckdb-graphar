@@ -2,8 +2,8 @@
 
 #include "readers/offset_reader.hpp"
 #include "readers/scan_spec.hpp"
-#include "utils/benchmark.hpp"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 #include "utils/pua_init.hpp"
 #include "utils/type_info.hpp"
 
@@ -29,6 +29,8 @@ struct DegreeBindData final : TableFunctionData {
     int64_t vertex_count = 0;
     bool has_src = false;
     bool has_dst = false;
+    //! Timed points of bind and cardinality, which get a const bind data.
+    mutable GraphArTimings timings;
 
     unique_ptr<FunctionData> Copy() const override { return make_uniq<DegreeBindData>(*this); }
     bool Equals(const FunctionData& other_p) const override {
@@ -56,10 +58,11 @@ struct DegreeScanState final : GlobalTableFunctionState {
     std::optional<shared_ptr<const TableFunction>> reader_functions[2];
     std::vector<graphar_scan::NativeFilter> native_filters;
     unique_ptr<Expression> predicate;
-    bool time_logging = false;
     int64_t vertex_count = 0;
     bool runtime_membership = false;
     std::atomic<idx_t> reported_groups{0};
+    //! Timed points of init and execute, shared by every worker.
+    GraphArTimings timings;
 };
 
 struct DegreeScanLocal final : LocalTableFunctionState {
@@ -95,6 +98,7 @@ bool SelectiveChunk(const DegreeScanState& state, const OffsetReader& reader, in
 
 void ReadDegrees(ClientContext& context, const DegreeScanState& global, DegreeScanLocal& state, OffsetReader& reader,
                  int64_t start, idx_t count, int64_t* output) {
+    GraphArTimingScope timer(GraphArPoint::ReadDegrees);
     while (count) {
         reader.OpenTable(context, start, [&] { return SelectiveChunk(global, reader, start); });
         const auto local = start % reader.vertex_chunk_size;
@@ -141,8 +145,10 @@ void ApplyFilters(DegreeScanLocal& state, const vector<std::pair<idx_t, unique_p
     }
 }
 
-unique_ptr<NodeStatistics> DegreeCardinality(ClientContext&, const FunctionData* bind_data) {
-    const auto count = bind_data->Cast<DegreeBindData>().vertex_count;
+unique_ptr<NodeStatistics> DegreeCardinality(ClientContext& context, const FunctionData* bind_data) {
+    auto& bind = bind_data->Cast<DegreeBindData>();
+    GraphArPlanStageScope stage(bind.timings, GraphArPoint::Cardinality, context);
+    const auto count = bind.vertex_count;
     return make_uniq<NodeStatistics>(count, count);
 }
 
@@ -150,20 +156,14 @@ unique_ptr<NodeStatistics> DegreeCardinality(ClientContext&, const FunctionData*
 
 unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindInput& input,
                                       vector<LogicalType>& return_types, vector<Identifier>& names) {
-    std::optional<ScopedTimer> timer;
-    if (GraphArSettings::is_time_logging(context)) timer.emplace("Bind");
-
     const auto file_path = StringValue::Get(input.inputs[0]);
     const std::string src_type = StringValue::Get(input.named_parameters.at("src"));
     const std::string dst_type = StringValue::Get(input.named_parameters.at("dst"));
     const std::string e_type = StringValue::Get(input.named_parameters.at("type"));
 
     auto bind_data = make_uniq<DegreeBindData>();
-    auto maybe_graph_info = graphar::GraphInfo::Load(file_path);
-    if (maybe_graph_info.has_error()) {
-        throw IOException("Failed to load graph info from path: %s", file_path);
-    }
-    bind_data->graph_info = std::move(maybe_graph_info).value();
+    GraphArPlanStageScope stage(bind_data->timings, GraphArPoint::Bind, context);
+    bind_data->graph_info = LoadGraphInfo(file_path, context);
 
     auto& edge_info = bind_data->edge_info;
     edge_info = GetExactEdgeInfo(*bind_data->graph_info, src_type, e_type, dst_type);
@@ -190,9 +190,10 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
     return_types.push_back(LogicalType::BIGINT);
     names.push_back("in_degree");
 
-    usage_analytics::EmitGraphOperationEvent(context, "degree", [&]() -> const auto& { return file_path; });
-
-    if (timer) timer->print();
+    {
+        GraphArTimingScope analytics_timer(GraphArPoint::BindUsageAnalytics);
+        usage_analytics::EmitGraphOperationEvent(context, "degree", [&]() -> const auto& { return file_path; });
+    }
 
     return bind_data;
 }
@@ -201,7 +202,7 @@ unique_ptr<GlobalTableFunctionState> Degree::InitGlobal(ClientContext& context, 
     const auto& bind = input.bind_data->Cast<DegreeBindData>();
     auto spec = graphar_scan::BuildScanSpec(context, input, 1);
     auto state = make_uniq<DegreeScanState>(spec.memory);
-    state->time_logging = GraphArSettings::is_time_logging(context);
+    GraphArStageScope stage(state->timings, GraphArPoint::Init, context);
     state->vertex_count = bind.vertex_count;
     state->runtime_membership = !spec.membership[0].empty();
     auto domain = std::move(spec.domains[0]);
@@ -259,16 +260,17 @@ unique_ptr<GlobalTableFunctionState> Degree::InitGlobal(ClientContext& context, 
     return state;
 }
 
-unique_ptr<LocalTableFunctionState> Degree::InitLocal(ExecutionContext&, TableFunctionInitInput&,
+unique_ptr<LocalTableFunctionState> Degree::InitLocal(ExecutionContext& context, TableFunctionInitInput&,
                                                       GlobalTableFunctionState* global) {
-    return make_uniq<DegreeScanLocal>(global->Cast<DegreeScanState>());
+    auto& scan = global->Cast<DegreeScanState>();
+    GraphArStageScope stage(scan.timings, GraphArPoint::InitLocal, context.client);
+    return make_uniq<DegreeScanLocal>(scan);
 }
 
 void Degree::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {
     auto& global = input.global_state->Cast<DegreeScanState>();
     auto& state = input.local_state->Cast<DegreeScanLocal>();
-    std::optional<ScopedTimer> timer;
-    if (global.time_logging) timer.emplace("Execute");
+    GraphArStageScope stage(global.timings, GraphArPoint::Execute, context);
     while (global.partitions) {
         context.InterruptCheck();
         if (!state.partition || (state.position == state.end && state.partition->first == state.partition->last)) {
@@ -279,6 +281,8 @@ void Degree::Execute(ClientContext& context, TableFunctionInput& input, DataChun
             state.position = state.end = 0;
         }
         if (!state.initialized) {
+            // Each worker creates its readers on its first call.
+            GraphArTimingScope readers_timer(GraphArPoint::CreateReaders);
             const auto& bind = input.bind_data->Cast<DegreeBindData>();
             for (idx_t i = 0; i < 2; ++i) {
                 if (!global.reader_functions[i]) continue;
@@ -352,13 +356,11 @@ void Degree::Execute(ClientContext& context, TableFunctionInput& input, DataChun
             output.data[i].Reference(state.scan.data[global.output_mapping[i]]);
         }
         output.SetChildCardinality(selected);
-        if (timer) timer->print();
         return;
     }
     // Degree values are copied into the output vectors. No result borrows CSR storage.
     for (auto& reader : state.readers) reader.reset();
     output.SetChildCardinality(0);
-    if (timer) timer->print();
 }
 
 TableFunction Degree::GetFunction() {
@@ -368,6 +370,7 @@ TableFunction Degree::GetFunction() {
     degree.get_partition_data = [](ClientContext&, TableFunctionGetPartitionInput& input) {
         return OperatorPartitionData(input.local_state->Cast<DegreeScanLocal>().task_id);
     };
+    // The DuckDB metrics of the offset files first, then the timings.
     degree.get_metrics = [](TableFunctionGetMetricsInput& input) {
         if (!input.local_state || !input.global_state) return;
         auto& state = input.local_state->Cast<DegreeScanLocal>();
@@ -379,6 +382,7 @@ TableFunction Degree::GetFunction() {
         const auto groups = state.metrics.total_row_groups_to_scan;
         result.total_row_groups_to_scan = global.reported_groups.fetch_add(groups, std::memory_order_relaxed) + groups;
         state.metrics.ResetMetrics();
+        GraphArReportTimings(input, &input.bind_data->Cast<DegreeBindData>().timings, &global.timings);
     };
     degree.filter_pushdown = true;
     degree.filter_prune = true;

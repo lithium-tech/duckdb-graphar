@@ -11,6 +11,7 @@
 #include "functions/table/shortest_path.hpp"
 #include "functions/table/two_hop.hpp"
 #include "storage/graphar_storage.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <arrow/filesystem/filesystem.h>
 #include <arrow/filesystem/s3fs.h>
@@ -89,9 +90,6 @@ static void LoadInternal(ExtensionLoader& loader) {
 
     auto& config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 
-    config.AddExtensionOption("graphar_time_logging", "Enable time logging for GraphAr requests.", LogicalType::BOOLEAN,
-                              Value::BOOLEAN(false));
-
     config.AddExtensionOption("graphar_internal_reader_type",
                               "Internal reader to use for reading graph data files: 'auto' (default, DuckDB for "
                               "Parquet, Arrow otherwise), 'duckdb' (Parquet and CSV topology in two_hop), "
@@ -123,6 +121,7 @@ static void LoadInternal(ExtensionLoader& loader) {
     ReadHopFiltered::Register(loader);
     GraphArInfo::Register(loader);
     ShortestPath::Register(loader);
+    GraphArRegisterMetrics(loader);
 
     StorageExtension::Register(config, "duckdb_graphar", make_shared_ptr<GraphArStorageExtension>());
 }

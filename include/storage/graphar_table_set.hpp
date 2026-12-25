@@ -34,7 +34,7 @@ private:
     };
 
     void FinishTransaction(GraphArTransaction& transaction, bool commit);
-    void LoadEntries();
+    void LoadEntries(ClientContext& context);
     template <typename InfoVector>
     void CreateTables(GraphArCatalog& catalog, const InfoVector& infos, TableEntries& entries,
                       std::unordered_map<std::string, ReadBindData*>* statistics_bindings);

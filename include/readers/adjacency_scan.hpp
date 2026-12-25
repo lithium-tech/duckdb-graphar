@@ -81,9 +81,11 @@ public:
         queue.emplace(roots->ChunkCount(), edge_chunk_size, workers, CanSplitFile(true), memory.get(), true);
     }
 
+    //! BindData: the bind data of the hop function, which carries its planning timings.
+    template <class BindData>
     static void SetCommonParameters(TableFunction& fun) {
         fun.projection_pushdown = true;
-        fun.get_metrics = GraphScanLocal::GetMetrics;
+        fun.get_metrics = GraphScanLocal::GetScanMetrics<BindData, HopScanGlobal>;
         fun.get_virtual_columns = ScanVirtualColumns;
     }
 
@@ -165,7 +167,11 @@ private:
                 guard.unlock();
                 ScanTask task(memory.get());
                 idx_t task_id;
-                const auto result = NextPhysical(context, input, task, task_id, true);
+                const auto result = [&] {
+                    // The root phase plans its tasks here, outside the second-phase scan loop.
+                    GraphArTimingScope acquire_timer(GraphArPoint::AcquireTask);
+                    return NextPhysical(context, input, task, task_id, true);
+                }();
                 guard.lock();
                 CheckFailure();
                 // A parked reservation is not evidence that the queue is exhausted.
@@ -328,6 +334,7 @@ private:
     // A logical partition is initially one task; the same queue budget that
     // governs physical splitting can subdivide it without an edge file size.
     std::vector<ScanTask> PrepareLogicalTask(ChunkTask physical, uint64_t parallelism) const {
+        GraphArTimingScope timer(GraphArPoint::PrepareTask);
         std::vector<ScanTask> result;
         const auto rows = physical.ranges.front().second;
         const auto size = LogicalTaskSize(rows, parallelism, STANDARD_VECTOR_SIZE);

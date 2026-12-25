@@ -8,6 +8,7 @@
 #include "readers/scan_spec.hpp"
 #include "utils/benchmark.hpp"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 #include "utils/type_info.hpp"
 
 #include <arrow/api.h>
@@ -143,6 +144,8 @@ public:
 
     std::shared_ptr<NativeParquetFile> OpenParquet(ClientContext& context, const GroupProjection& group,
                                                    const ChunkTask& task, bool need_geometry) const {
+        // Timed wherever it is triggered: pruning, splitting, probing a batch boundary or reading.
+        GraphArTimingScope timer(GraphArPoint::OpenFile);
         auto path = GetGroupPath(group, task);
         if (path.has_error()) throw IOException(path.status().message());
         return std::make_shared<NativeParquetFile>(context, parquet_function, prefix + path.value(), group.names,
@@ -177,6 +180,7 @@ public:
     // Prune before sharing Parquet metadata between split tasks.
     void PruneTask(ClientContext& context, ScanTask& task, bool root_task) const {
         if (task.pruned) return;
+        GraphArTimingScope timer(GraphArPoint::PruneTask);
         task.pruned = true;
         for (idx_t i = 0; i < groups.size() && !task.ranges.empty(); ++i) {
             const auto& group = groups[i];
@@ -201,6 +205,7 @@ public:
 
     std::vector<ScanTask> PrepareTask(ClientContext& context, ChunkTask physical, idx_t parallelism,
                                       bool root_task = false) const {
+        GraphArTimingScope timer(GraphArPoint::PrepareTask);
         std::vector<ScanTask> result;
         context.InterruptCheck();
         ScanTask task(std::move(physical));
@@ -285,6 +290,8 @@ public:
     std::vector<NativeFilter> native_filters;
     std::vector<idx_t> generated_filters;
     std::atomic<idx_t> profiled_row_groups_to_scan{0};
+    //! Timed points of init and execute, shared by every worker of the scan.
+    GraphArTimings timings;
 
 private:
     std::optional<idx_t> frontier_column;
@@ -474,14 +481,18 @@ public:
             stream = make_uniq<QueryResultStream<>>(std::move(submitted));
         } else {
             if (!filesystem) {
-                auto fs = graphar::FileSystemFromUriOrPath(global.prefix, &fs_prefix);
+                auto fs = GraphArLibraryCall(GraphArPoint::OpenFileSystem, [&] {
+                    return graphar::FileSystemFromUriOrPath(global.prefix, &fs_prefix);
+                });
                 if (fs.has_error()) throw IOException(fs.status().message());
                 filesystem = std::move(fs).value();
             }
             graphar::util::FilterOptions options;
             auto names = group.names;
             options.columns = std::ref(names);
-            auto table = filesystem->ReadFileToTable(fs_prefix + relative_path.value(), group.file_type, options);
+            auto table = GraphArLibraryCall(GraphArPoint::ReadFile, [&] {
+                return filesystem->ReadFileToTable(fs_prefix + relative_path.value(), group.file_type, options);
+            });
             context.InterruptCheck();
             if (table.has_error()) throw IOException(table.status().message());
             arrow_table = std::move(table).value();
@@ -629,12 +640,15 @@ private:
                position - stream_position >= static_cast<int64_t>(current->size() - current_offset)) {
             if (current) stream_position += current->size() - current_offset;
             context.InterruptCheck();
-            if (native) {
-                const auto first = native->Fetch(context, *current);
-                if (current->size()) stream_position = first;
-            } else {
-                current = stream->Fetch();
-                if (stream->HasError()) throw IOException(stream->GetError());
+            {
+                GraphArTimingScope fetch_timer(GraphArPoint::Fetch);
+                if (native) {
+                    const auto first = native->Fetch(context, *current);
+                    if (current->size()) stream_position = first;
+                } else {
+                    current = stream->Fetch();
+                    if (stream->HasError()) throw IOException(stream->GetError());
+                }
             }
             context.InterruptCheck();
             current_offset = 0;
@@ -700,7 +714,11 @@ public:
         while (true) {
             if (!has_task) {
                 context.InterruptCheck();
-                const auto result = global.Acquire(context, task, input, task_id);
+                PartitionAcquireResult result;
+                {
+                    GraphArTimingScope acquire_timer(GraphArPoint::AcquireTask);
+                    result = global.Acquire(context, task, input, task_id);
+                }
                 if (result != PartitionAcquireResult::READY) {
                     if (result == PartitionAcquireResult::BLOCKED) input.async_result = AsyncResultType::BLOCKED;
                     output.SetChildCardinality(0);
@@ -729,6 +747,7 @@ private:
     };
 
     void StartTask(ClientContext& context, GraphScanLayout& global) {
+        GraphArTimingScope timer(GraphArPoint::StartTask);
         global.PruneTask(context, task, root_task);
         range_index = 0;
         has_task = true;
@@ -780,6 +799,7 @@ private:
 
     template <bool detached_output>
     bool ReadTask(ClientContext& context, GraphScanLayout& global, DataChunk& output) {
+        GraphArTimingScope timer(GraphArPoint::ReadTask);
         while (!TaskDone()) {
             // Rejected batches do not return control to DuckDB for cancellation.
             context.InterruptCheck();
@@ -858,6 +878,8 @@ private:
             metrics.rows_scanned += candidates;
             auto read_group = [&](idx_t i, const SelectionVector* selection, idx_t size) {
                 const auto first = selection ? position + selection->get_index(0) : position;
+                // Includes creating the cursor: the Arrow backend reads its whole file there.
+                GraphArTimingScope read_timer(GraphArPoint::ReadChunk);
                 get_cursor(i, first).Read(context, scan, position, count, selection, size);
             };
             idx_t selected = candidates;
@@ -925,6 +947,7 @@ private:
             if (has_filters) {
                 if (global.vid_index || global.empty_index) remember(generated);
                 auto apply_filter = [&](idx_t j) {
+                    GraphArTimingScope filter_timer(GraphArPoint::ApplyFilters);
                     ColumnSegment::FilterSelection(native_selection, scan.data[global.native_filters[j].column],
                                                    *native_states[j], candidates, selected);
                 };
@@ -947,9 +970,12 @@ private:
                         // Previous stages have compacted the candidates. This group
                         // was read in that coordinate space, before its own filters.
                         idx_t kept = 0;
-                        for (idx_t j = 0; j < selected; ++j) {
-                            const auto index = endpoints.sel->get_index(j);
-                            if (!membership.Contains(values[index])) mask_selection.set_index(kept++, j);
+                        {
+                            GraphArTimingScope filter_timer(GraphArPoint::ApplyFilters);
+                            for (idx_t j = 0; j < selected; ++j) {
+                                const auto index = endpoints.sel->get_index(j);
+                                if (!membership.Contains(values[index])) mask_selection.set_index(kept++, j);
+                            }
                         }
                         selected = kept;
                         native_selection.Initialize(mask_selection);
@@ -963,9 +989,12 @@ private:
                         for (idx_t j = 0; j < group.destinations.size(); ++j)
                             stage->input.data[j].Reference(scan.data[group.destinations[j]]);
                         stage->input.SetChildCardinality(candidates);
-                        selected = stage->executor->SelectExpression(
-                            stage->input, filter_selection, selected == candidates ? nullptr : &native_selection,
-                            selected);
+                        {
+                            GraphArTimingScope filter_timer(GraphArPoint::ApplyFilters);
+                            selected = stage->executor->SelectExpression(
+                                stage->input, filter_selection, selected == candidates ? nullptr : &native_selection,
+                                selected);
+                        }
                         // The executor's input is a view, not another owner of decoder buffers.
                         for (auto& col : stage->input.data) col.SetBuffer({});
                         compact(filter_selection);
@@ -976,7 +1005,10 @@ private:
                 if (selected && executor) {
                     align_loaded();
                     scan.SetChildCardinality(candidates);
-                    selected = executor->SelectExpression(scan, filter_selection, nullptr, candidates);
+                    {
+                        GraphArTimingScope filter_timer(GraphArPoint::ApplyFilters);
+                        selected = executor->SelectExpression(scan, filter_selection, nullptr, candidates);
+                    }
                     compact(filter_selection);
                 }
                 if (selected) align_loaded();
@@ -995,6 +1027,7 @@ private:
             if (!selected) continue;
 
             if (root_task) {
+                GraphArTimingScope collect_timer(GraphArPoint::CollectNeighbors);
                 UnifiedVectorFormat dst;
                 scan.data[global.next_vertex_index].ToUnifiedFormat(dst);
                 const auto* values = UnifiedVectorFormat::GetData<int64_t>(dst);
@@ -1060,6 +1093,16 @@ public:
         state.metrics.ResetMetrics();
     }
 
+    //! get_metrics of a function on this scanner: the reader metrics above, then
+    //! the timings of its bind data and of its scan.
+    template <class BindData, class Global>
+    static void GetScanMetrics(TableFunctionGetMetricsInput& input) {
+        GetMetrics(input);
+        auto* bind = input.bind_data ? &input.bind_data->Cast<BindData>().timings : nullptr;
+        auto* run = input.global_state ? &input.global_state->Cast<Global>().timings : nullptr;
+        GraphArReportTimings(input, bind, run);
+    }
+
 private:
     void CollectMetrics(ClientContext& context) {
         for (auto& cursor : cursors) {
@@ -1078,6 +1121,7 @@ private:
     }
 
     void ResetTask(ClientContext& context) {
+        GraphArTimingScope timer(GraphArPoint::ResetTask);
         CollectMetrics(context);
         if (initialized) scan.Reset();
         for (auto& loaded : loaded_rows) loaded = LoadedRows{};

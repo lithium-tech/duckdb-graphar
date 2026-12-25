@@ -1,6 +1,7 @@
 #include "functions/table/graphar_info.hpp"
 
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 #include "utils/pua_init.hpp"
 
 namespace duckdb {
@@ -15,12 +16,16 @@ unique_ptr<FunctionData> GraphArInfo::Bind(ClientContext& context, TableFunction
 }
 
 unique_ptr<GlobalTableFunctionState> GraphArInfo::Init(ClientContext& context, TableFunctionInitInput& input) {
+    auto data = make_uniq<GraphArVersionData>();
+    GraphArStageScope stage(data->timings, GraphArPoint::Init, context);
+    GraphArTimingScope analytics_timer(GraphArPoint::InitUsageAnalytics);
     usage_analytics::EmitGraphOperationEvent(context, "graphar_info", [] { return std::string_view{}; });
-    return make_uniq<GraphArVersionData>();
+    return data;
 }
 
 void GraphArInfo::Execute(ClientContext& context, TableFunctionInput& data_p, DataChunk& output) {
     auto& data = data_p.global_state->Cast<GraphArVersionData>();
+    GraphArStageScope stage(data.timings, GraphArPoint::Execute, context);
     if (data.finished.exchange(true, std::memory_order_relaxed)) {
         return;
     }
@@ -41,6 +46,10 @@ void GraphArInfo::Execute(ClientContext& context, TableFunctionInput& data_p, Da
 
 TableFunctionSet GraphArInfo::GetFunctions() {
     TableFunction information_f = TableFunction("graphar_info", {}, Execute, Bind, Init);
+    information_f.get_metrics = [](TableFunctionGetMetricsInput& input) {
+        if (!input.global_state) return;
+        GraphArReportTimings(input, nullptr, &input.global_state->Cast<GraphArVersionData>().timings);
+    };
     return TableFunctionSet(information_f);
 }
 

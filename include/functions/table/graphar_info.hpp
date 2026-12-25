@@ -1,5 +1,7 @@
 #pragma once
 
+#include "utils/profile_metrics.hpp"
+
 #include <duckdb/function/function_set.hpp>
 #include <duckdb/function/table_function.hpp>
 #include <duckdb/main/extension/extension_loader.hpp>
@@ -13,6 +15,8 @@ public:
     GraphArVersionData() = default;
 
     std::atomic<bool> finished{false};
+    //! Timed points of init and execute; the function has no bind data.
+    GraphArTimings timings;
 };
 
 class GraphArInfo : public TableFunction {

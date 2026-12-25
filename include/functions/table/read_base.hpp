@@ -3,6 +3,7 @@
 #include "usage_analytics/system_info.h"
 #include "usage_analytics/usage_analytics.h"
 #include "utils/func.hpp"
+#include "utils/profile_metrics.hpp"
 #include "utils/pua_init.hpp"
 #include "utils/type_info.hpp"
 
@@ -82,6 +83,9 @@ public:
     void LoadStatistics();
     static void LoadStatistics(const std::string& yaml, const std::unordered_map<std::string, ReadBindData*>& bindings);
 
+    //! Timed points of the planning callbacks, which get a const bind data.
+    mutable GraphArTimings timings;
+
     virtual std::string GetTableName() const { return table_name_; }
     void SetTableName(std::string table_name) { this->table_name_ = std::move(table_name); }
 
@@ -115,6 +119,7 @@ public:
     static void SetBindData(std::shared_ptr<graphar::GraphInfo> graph_info, TypeInfoPtr type_info,
                             ReadBindData& bind_data, string function_name, vector<string> id_columns,
                             const GraphArCounts::EdgeTotals* totals = nullptr) {
+        GraphArTimingScope timer(GraphArPoint::SetBindData);
         const auto& prefix = graph_info->GetPrefix();
         if (!prefix.starts_with("s3://") && std::filesystem::path(prefix).is_relative()) {
             throw IOException(
@@ -152,9 +157,11 @@ public:
         bind_data.graph_info = std::move(graph_info);
     }
 
-    static unique_ptr<BaseStatistics> GetStatistics(ClientContext&, const FunctionData* bind_data,
+    static unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, const FunctionData* bind_data,
                                                     column_t column_index) {
-        return bind_data->Cast<ReadBindData>().GetStatistics(column_index);
+        auto& read_bind_data = bind_data->Cast<ReadBindData>();
+        GraphArPlanStageScope stage(read_bind_data.timings, GraphArPoint::Statistics, context);
+        return read_bind_data.GetStatistics(column_index);
     }
 
     static void EmitScanEvent(ClientContext& context, const ReadBindData& bind_data) noexcept {

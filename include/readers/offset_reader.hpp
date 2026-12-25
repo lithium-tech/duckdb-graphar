@@ -2,6 +2,7 @@
 
 #include "readers/native_parquet_scan.hpp"
 #include "utils/benchmark.hpp"
+#include "utils/profile_metrics.hpp"
 
 #include <arrow/api.h>
 #include <arrow/chunk_resolver.h>
@@ -86,11 +87,7 @@ public:
                          const std::string& path, bool sequential, std::pmr::memory_resource* memory)
         : thread(context),
           execution(context, thread, nullptr),
-          file(std::make_shared<graphar_scan::NativeParquetFile>(
-              context, definition, path, std::vector<std::string>{},
-              sequential ? graphar_scan::NativeParquetFile::Purpose::CSR_SEQUENTIAL
-                         : graphar_scan::NativeParquetFile::Purpose::CSR_SELECTIVE,
-              memory)) {}
+          file(OpenFile(context, definition, path, sequential, memory)) {}
 
     std::pair<int64_t, int64_t> GetRange(int64_t start, int64_t count, OperatorMetrics& metrics,
                                          std::span<const graphar_scan::RowRange> upcoming = {}) {
@@ -126,6 +123,19 @@ public:
     }
 
 private:
+    // The metadata of the offset file: bind and, for selective reads, row groups.
+    static std::shared_ptr<graphar_scan::NativeParquetFile> OpenFile(ClientContext& context,
+                                                                     const shared_ptr<const TableFunction>& definition,
+                                                                     const std::string& path, bool sequential,
+                                                                     std::pmr::memory_resource* memory) {
+        GraphArTimingScope timer(GraphArPoint::OpenOffsets);
+        return std::make_shared<graphar_scan::NativeParquetFile>(
+            context, definition, path, std::vector<std::string>{},
+            sequential ? graphar_scan::NativeParquetFile::Purpose::CSR_SEQUENTIAL
+                       : graphar_scan::NativeParquetFile::Purpose::CSR_SELECTIVE,
+            memory);
+    }
+
     int64_t ValueAt(int64_t row, OperatorMetrics& metrics, std::span<const graphar_scan::RowRange> upcoming = {}) {
         EnsureRow(row, metrics, upcoming);
         return FlatVector::GetData<int64_t>(batch.data[0])[row - first_row];
@@ -133,6 +143,7 @@ private:
 
     void EnsureRow(int64_t row, OperatorMetrics& metrics, std::span<const graphar_scan::RowRange> upcoming = {}) {
         if (cursor && row >= first_row && row - first_row < static_cast<int64_t>(batch.size())) return;
+        GraphArTimingScope timer(GraphArPoint::FetchOffsets);
         auto& context = execution.client;
         context.BlockingInterruptCheck();
         // The planning producer maps disjoint VID runs monotonically. A cursor can
@@ -308,8 +319,10 @@ public:
 
 private:
     CsrOffsetChunk ReadChunk(graphar::IdType vid) {
+        GraphArLibraryScope timer(GraphArPoint::ReadOffsets);
         if (!fs) {
-            auto filesystem = graphar::FileSystemFromUriOrPath(prefix, &out_prefix);
+            auto filesystem = GraphArLibraryCall(GraphArPoint::OpenFileSystem,
+                                                 [&] { return graphar::FileSystemFromUriOrPath(prefix, &out_prefix); });
             if (filesystem.has_error()) throw IOException(filesystem.status().message());
             fs = std::move(filesystem).value();
         }
