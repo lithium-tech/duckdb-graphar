@@ -85,11 +85,14 @@ public:
     PhysicalPartition(int64_t chunk, int64_t chunk_size, std::pmr::memory_resource* memory)
         : chunk(chunk), chunk_size(chunk_size), memory(memory) {}
     PhysicalPartition(int64_t chunk, int64_t chunk_size, int64_t rows, std::pmr::memory_resource* memory)
+        : PhysicalPartition(chunk, chunk_size, RowRange{0, rows}, true, memory) {}
+    PhysicalPartition(int64_t chunk, int64_t chunk_size, RowRange range, bool exact_partition_end,
+                      std::pmr::memory_resource* memory)
         : chunk(chunk),
           chunk_size(chunk_size),
-          current{0, rows},
+          current(range),
           exhausted(true),
-          known_partition_end(true),
+          known_partition_end(exact_partition_end),
           memory(memory) {}
 
     bool Empty() const { return exhausted && current.first == current.second; }

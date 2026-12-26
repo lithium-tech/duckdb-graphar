@@ -18,8 +18,8 @@ GraphArTableEntry::~GraphArTableEntry() = default;
 
 const ColumnList& GraphArTableEntry::GetColumns() const { return columns; }
 
-unique_ptr<BaseStatistics> GraphArTableEntry::GetStatistics(ClientContext&, column_t column_id) {
-    return read_bind_data->GetStatistics(column_id);
+unique_ptr<BaseStatistics> GraphArTableEntry::GetStatistics(ClientContext& context, column_t column_id) {
+    return read_bind_data->GetStatistics(context, column_id);
 }
 
 TableFunction GraphArTableEntry::GetScanFunction(ClientContext& context, unique_ptr<FunctionData>& bind_data) {

@@ -46,6 +46,44 @@ std::optional<std::pair<int64_t, int64_t>> ValidateStats(const std::string& min_
 
 }  // namespace
 
+unique_ptr<BaseStatistics> ReadBindData::GetStatistics(ClientContext& context, column_t column_index) const {
+    if (column_index >= column_stats.size()) return nullptr;
+    const auto is_vertex = std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info);
+    const auto& type = flatten_prop_types[column_index];
+    auto column = column_stats[column_index];
+    const auto generated = column_index < (is_vertex ? 1U : 2U);
+    if (!generated && primary_key != column_index) return column.ToStatistics(type);
+
+    std::optional<int64_t> count;
+    if (is_vertex) {
+        count = counts->VertexCount(context);
+    } else if (counts->KnownTotal(true) == 0) {
+        count = 0;
+    } else {
+        count = counts->VertexCount(context, *graph_info, column_index == 0);
+    }
+    if (!count) return column.ToStatistics(type);
+    if (*count == 0) {
+        column.min_max.reset();
+        column.distinct_count = 0;
+        auto stats = column.ToStatistics(type);
+        stats->Set(StatsInfo::CANNOT_HAVE_VALID_VALUES);
+        return stats;
+    }
+    // Primary-key NDV follows the vertex count, but its values do not follow the VID domain.
+    if (generated) {
+        auto lower = int64_t{0};
+        auto upper = *count - 1;
+        if (!is_vertex && column.min_max && column.min_max->second >= lower && column.min_max->first <= upper) {
+            lower = std::max(lower, column.min_max->first);
+            upper = std::min(upper, column.min_max->second);
+        }
+        column.min_max = std::pair{lower, upper};
+    }
+    if (is_vertex) column.distinct_count = static_cast<idx_t>(*count);
+    return column.ToStatistics(type);
+}
+
 void ReadBindData::LoadStatistics() {
     const auto& extra_info = graph_info->GetExtraInfo();
     const auto statistics = extra_info.find("statistics");
@@ -94,6 +132,8 @@ void ReadBindData::LoadStatistics(const std::string& yaml,
                 const auto it = std::find(bind.flatten_prop_names.begin(), bind.flatten_prop_names.end(), column_name);
                 if (it == bind.flatten_prop_names.end()) continue;
 
+                const auto col_idx = it - bind.flatten_prop_names.begin();
+                auto& column = bind.column_stats[col_idx];
                 std::string min_val, max_val;
                 for (auto stat_it = column_node.Begin(), stat_end = column_node.End(); stat_it != stat_end; stat_it++) {
                     const auto& [key, value] = *stat_it;
@@ -102,12 +142,16 @@ void ReadBindData::LoadStatistics(const std::string& yaml,
                         min_val = value.As<std::string>();
                     } else if (key == "max") {
                         max_val = value.As<std::string>();
+                    } else if (key == "distinct_count") {
+                        int64_t count;
+                        if (TryParseInteger(value.As<std::string>(), count) && count > 0) {
+                            column.distinct_count = static_cast<idx_t>(count);
+                        }
                     }
                 }
                 if (min_val.empty() || max_val.empty()) continue;
-                const auto col_idx = it - bind.flatten_prop_names.begin();
                 if (auto bounds = ValidateStats(min_val, max_val, bind.flatten_prop_types[col_idx])) {
-                    bind.column_stats[col_idx].min_max = bounds;
+                    column.min_max = bounds;
                 }
             }
         }

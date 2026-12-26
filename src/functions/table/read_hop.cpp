@@ -55,7 +55,6 @@ void ReadHop::SetTableFunctionParamsCommon(TableFunction& fun) {
     fun.init_global = InitWrapper;
     fun.init_local = InitLocalWrapper;
     graphar_scan::HopScanGlobal::SetCommonParameters(fun);
-    fun.filter_pushdown = false;
 }
 
 TableFunctionSet ReadHop::GetFunctions() {
@@ -85,15 +84,15 @@ TableFunctionSet ReadHop::GetFunctions() {
 unique_ptr<GlobalTableFunctionState> ReadHop::InitWrapper(ClientContext& context, TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<ReadHopBindData>();
     EmitScanEvent(context, bind);
-    return make_uniq<graphar_scan::HopScanGlobal>(
-        context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.GetCounts(), bind.GetVids(),
-        bind.GetExcludedVids(), bind.GetFlattenPropTypes(), bind.GetFlattenPropNames(), input.column_ids,
-        vector<column_t>{}, nullptr);
+    return make_uniq<graphar_scan::HopScanGlobal>(context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(),
+                                                  bind.Adjacency(), bind.GetCounts(), bind.GetVids(),
+                                                  bind.GetExcludedVids(), bind.GetFlattenPropTypes(),
+                                                  bind.GetFlattenPropNames(), input, vector<column_t>{}, nullptr);
 }
 
 unique_ptr<LocalTableFunctionState> ReadHop::InitLocalWrapper(ExecutionContext& context, TableFunctionInitInput&,
                                                               GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
+    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>().Layout());
 }
 
 void ReadHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {

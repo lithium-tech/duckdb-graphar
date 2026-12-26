@@ -199,7 +199,7 @@ unique_ptr<FunctionData> Degree::Bind(ClientContext& context, TableFunctionBindI
 
 unique_ptr<GlobalTableFunctionState> Degree::InitGlobal(ClientContext& context, TableFunctionInitInput& input) {
     const auto& bind = input.bind_data->Cast<DegreeBindData>();
-    auto spec = graphar_scan::BuildScanSpec(context, input, 1);
+    auto spec = graphar_scan::BuildScanSpec(context, input, 1, nullptr, false);
     auto state = make_uniq<DegreeScanState>(spec.memory);
     state->time_logging = GraphArSettings::is_time_logging(context);
     state->vertex_count = bind.vertex_count;
@@ -207,6 +207,7 @@ unique_ptr<GlobalTableFunctionState> Degree::InitGlobal(ClientContext& context, 
     auto domain = std::move(spec.domains[0]);
     domain.Intersect(graphar_scan::VidRanges(graphar_scan::RowRanges({{0, bind.vertex_count}}, state->memory.get())));
     if (domain.Empty()) return state;
+    spec.ConsumeVidFilters(0);
     state->columns = std::move(spec.predicate_columns);
     state->predicate_count = state->columns.size();
     for (auto col : spec.output_columns) {

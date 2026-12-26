@@ -1,5 +1,6 @@
 #pragma once
 
+#include "readers/adjacency_ranges.hpp"
 #include "readers/sparse_growth.hpp"
 
 #include <boost/unordered/unordered_flat_set.hpp>
@@ -377,6 +378,54 @@ public:
             }
         }
         return count == *domain;
+    }
+
+    // Count only stored members in the requested bounded domain. Dense
+    // chunks use word-level population counts; sparse chunks visit stored
+    // keys once, not every possible VID. Roots/exclusions are immutable here.
+    template <class Check>
+    uint64_t CountInRanges(std::span<const RowRange> ranges, int64_t bound, Check check) const {
+        if (ranges.empty() || bound <= 0) return 0;
+        uint64_t count = 0;
+        const auto limit = static_cast<uint64_t>(bound);
+        for (const auto& [chunk, vertices] : chunks) {
+            check();
+            if (chunk > (limit - 1) / chunk_size) break;
+            const auto base = chunk * chunk_size;
+            const auto end = base + std::min(chunk_size, limit - base);
+            const auto first = std::upper_bound(ranges.begin(), ranges.end(), static_cast<int64_t>(base),
+                                                [](int64_t vid, const RowRange& range) { return vid < range.second; });
+            if (first == ranges.end()) break;
+            if (static_cast<uint64_t>(first->first) >= end) continue;
+            if (vertices.bits.empty()) {
+                if (first->first <= static_cast<int64_t>(base) && first->second >= static_cast<int64_t>(end) &&
+                    (end - base == chunk_size || (domain && *domain <= limit))) {
+                    count += vertices.sparse.size();
+                    continue;
+                }
+                for (auto index : vertices.sparse) {
+                    check();
+                    const auto vid = base + index;
+                    if (vid >= end) continue;
+                    const auto range = std::upper_bound(first, ranges.end(), static_cast<int64_t>(vid),
+                                                        [](int64_t id, const RowRange& r) { return id < r.second; });
+                    count += range != ranges.end() && range->first <= static_cast<int64_t>(vid);
+                }
+            } else {
+                for (auto it = first; it != ranges.end() && static_cast<uint64_t>(it->first) < end; ++it) {
+                    const auto lo = std::max(base, static_cast<uint64_t>(it->first)) - base;
+                    const auto hi = std::min(end, static_cast<uint64_t>(it->second)) - base;
+                    for (auto word = lo / 64; word <= (hi - 1) / 64; ++word) {
+                        check();
+                        const auto low = word == lo / 64 ? (~uint64_t{0} << (lo % 64)) : ~uint64_t{0};
+                        const auto high =
+                            word == (hi - 1) / 64 && hi % 64 ? ((uint64_t{1} << (hi % 64)) - 1) : ~uint64_t{0};
+                        count += std::popcount(vertices.bits[word] & low & high);
+                    }
+                }
+            }
+        }
+        return count;
     }
 
     size_t ChunkCount() const { return chunks.size(); }

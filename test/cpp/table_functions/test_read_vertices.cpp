@@ -7,6 +7,7 @@
 #include <duckdb/execution/execution_context.hpp>
 #include <duckdb/parallel/thread_context.hpp>
 
+#include <algorithm>
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 
@@ -17,7 +18,8 @@ using namespace graphar;
 
 TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadVertices Bind and Execute functions vertex without properties",
                           "[read_vertices]", FILE_TYPES_FOR_TEST) {
-    vector<Value> inputs({Value(TestFixture::path_trial_graph)});
+    const auto graph_path = this->CreateTrialGraph();
+    vector<Value> inputs({Value(graph_path)});
     named_parameter_map_t named_parameters({{"type", Value("Person")}});
     vector<LogicalType> input_table_types({});
     MockTableFunctionBindInput input(inputs, named_parameters, input_table_types);
@@ -65,8 +67,19 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadVertices Bind and Execute 
     }
 
     INFO("Checking results");
-    REQUIRE(res.size() == 5);
+    REQUIRE(res.size() == 6);
     REQUIRE(res.ColumnCount() == 2);
+    std::vector<std::pair<int64_t, int32_t>> actual;
+    for (idx_t row = 0; row < res.size(); ++row) {
+        const auto vid = res.GetValue(0, row);
+        const auto property = res.GetValue(1, row);
+        REQUIRE_FALSE(vid.IsNull());
+        REQUIRE_FALSE(property.IsNull());
+        actual.emplace_back(vid.GetValue<int64_t>(), property.GetValue<int32_t>());
+    }
+    std::sort(actual.begin(), actual.end());
+    const std::vector<std::pair<int64_t, int32_t>> expected{{0, 0}, {1, 10}, {2, 20}, {3, 30}, {4, 40}, {5, 50}};
+    REQUIRE(actual == expected);
     lstate.reset();
     gstate.reset();
     TestFixture::conn.Commit();
@@ -74,7 +87,8 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadVertices Bind and Execute 
 
 TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadVertices GetStatistics test", "[read_vertices]",
                           FILE_TYPES_FOR_TEST) {
-    vector<Value> inputs({Value(TestFixture::path_trial_graph)});
+    const auto graph_path = this->CreateTrialGraph();
+    vector<Value> inputs({Value(graph_path)});
     named_parameter_map_t named_parameters({{"type", Value("Person")}});
     vector<LogicalType> input_table_types({});
     MockTableFunctionBindInput input(inputs, named_parameters, input_table_types);
@@ -100,6 +114,14 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadVertices GetStatistics tes
         const auto& column_name = read_bind_data.GetFlattenPropNames()[col_idx];
         if (column_name == GID_COLUMN_INTERNAL) {
             REQUIRE_FALSE(stats->CanHaveNull());
+            REQUIRE(NumericStats::HasMinMax(*stats));
+            REQUIRE(NumericStats::Min(*stats).GetValue<int64_t>() == 0);
+            REQUIRE(NumericStats::Max(*stats).GetValue<int64_t>() == 5);
+            REQUIRE(stats->GetDistinctCount() == 6);
+        } else if (column_name == "hash_phone_no") {
+            REQUIRE_FALSE(stats->CanHaveNull());
+            REQUIRE(stats->GetDistinctCount() == 6);
+            REQUIRE_FALSE(NumericStats::HasMinMax(*stats));
         }
     }
 }

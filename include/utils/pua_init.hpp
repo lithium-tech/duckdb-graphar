@@ -8,7 +8,6 @@
 #include <duckdb/common/types/uuid.hpp>
 #include <duckdb/main/client_context.hpp>
 
-#include <mutex>
 #include <string_view>
 
 namespace duckdb {
@@ -56,48 +55,45 @@ private:
 
 namespace usage_analytics {
 
-// DuckDB query numbers are database-local. Namespace them by a connection-lifetime
-// identity kept in DuckDB's registered state, not by a reusable object address.
-struct QueryIdentity final : ClientContextState {
+// A connection owns its analytics tracker and query namespace. The existing
+// sink registry is used only as a source of factories, never initialized or
+// reconfigured by SQL execution. Each tracker owns its sink instances.
+struct AnalyticsState final : ClientContextState {
+    explicit AnalyticsState(ClientContext& context) {
+        DuckDBPuaConfig analytics_config(context);
+        tracker.register_sinks_from(analytics::usage_analytics::Tracker::GetInstance());
+        tracker.set_module("duckdb_graphar");
+        tracker.init(std::cref(analytics_config));
+        // The extension registers only this sink. Failed initialization removes
+        // it from the tracker; do not prepare events that cannot be emitted.
+        if (!tracker.find_sink("jsonl_file")) tracker.disable();
+    }
+
     const std::string id = UUID::ToString(UUID::GenerateRandomUUID());
+    analytics::usage_analytics::Tracker tracker;
 };
 
-inline std::string GetActiveQueryId(ClientContext& context) {
+inline std::string GetActiveQueryId(ClientContext& context, const AnalyticsState& state) {
     if (context.transaction.HasActiveTransaction()) {
         const auto query = context.transaction.GetActiveQuery();
         if (query != MAXIMUM_QUERY_ID) {
-            auto identity = context.registered_state->GetOrCreate<QueryIdentity>("duckdb_graphar.query_identity");
-            return identity->id + ":" + std::to_string(query);
+            return state.id + ":" + std::to_string(query);
         }
     }
     return UUID::ToString(UUID::GenerateRandomUUID());
 }
 
-// Initializes the tracker lazily on first use, reading the current config from
-// the ClientContext at that moment. This allows users to SET the analytics
-// options before the first event (e.g. before attaching a graph), while changes
-// made later in the session are ignored.
-inline void EnsureInitialized(ClientContext& context) {
-    static std::once_flag initialized;
-    std::call_once(initialized, [&] {
-        DuckDBPuaConfig analytics_config(context);
-        auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
-        tracker.set_module("duckdb_graphar");
-        tracker.init(std::cref(analytics_config));
-    });
-}
-
 template <class Fill>
 inline void EmitEvent(ClientContext& context, analytics::usage_analytics::EventCode code, Fill&& fill) noexcept {
     try {
-        EnsureInitialized(context);
-        auto& tracker = analytics::usage_analytics::Tracker::GetInstance();
+        auto state = context.registered_state->GetOrCreate<AnalyticsState>("duckdb_graphar.analytics", context);
+        auto& tracker = state->tracker;
         if (tracker.disabled()) return;
         boost::json::object payload;
         fill(payload);
         const auto process_id = std::string(tracker.common_fields().at("process_id").as_string());
         if (code != analytics::usage_analytics::EventCode::End) analytics::usage_analytics::AddSystemInfo(payload);
-        tracker.emit(analytics::usage_analytics::MakeQuerySession(process_id, GetActiveQueryId(context)), code,
+        tracker.emit(analytics::usage_analytics::MakeQuerySession(process_id, GetActiveQueryId(context, *state)), code,
                      std::move(payload));
     } catch (...) {
         // Do not propagate analytics exceptions to SQL execution.

@@ -113,16 +113,21 @@ public:
         if (!keep_statistics || row_groups.empty()) partition_stats = vector<PartitionStatistics>();
     }
 
-    void PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
-                     const ExpressionFilter& filter, RowRanges& ranges) const {
+    // Return a proof only for the surviving ranges, using the same statistics
+    // pass that establishes rejection. The caller decides proof stability.
+    bool PruneRanges(ClientContext& context, idx_t projection, const LogicalType& logical_type,
+                     const ExpressionFilter& filter, RowRanges& ranges, bool prove) const {
         // Parquet min/max alone do not describe NaN or a conversion to another logical type.
         const auto& type = types[projection];
         if (partition_stats.empty() || !RowGroupsCover(ranges, row_groups) || type != logical_type || type.IsNested() ||
             type.InternalType() == PhysicalType::FLOAT || type.InternalType() == PhysicalType::DOUBLE)
-            return;
-        if (filter.expr->IsVolatile() || filter.expr->CanThrow()) return;
+            return false;
+        // A stable truth-proof candidate has already passed these checks
+        // during scan planning. Other filters still need the pruning guard.
+        if (!prove && (filter.expr->IsVolatile() || filter.expr->CanThrow())) return false;
         RowRanges kept(ranges.get_allocator().resource());
-        bool rejected = false;
+        std::optional<int64_t> rejected_end;
+        bool all_true = prove;
         VisitIntersectingRowGroups(ranges, row_groups, 0, [&](size_t index) {
             const auto& part = partition_stats[index];
             auto stats = part.partition_row_group
@@ -132,19 +137,27 @@ public:
                 const auto check = filter.CheckStatistics(context, *stats);
                 if (check == FilterPropagateResult::FILTER_ALWAYS_FALSE ||
                     check == FilterPropagateResult::FILTER_FALSE_OR_NULL) {
-                    rejected = true;
+                    const auto& group = row_groups[index];
+                    const auto begin = rejected_end.value_or(ranges.front().first);
+                    // Gaps in the candidates need not split kept intervals:
+                    // the final intersection restores the original selection.
+                    if (begin < group.first) kept.emplace_back(begin, group.first);
+                    rejected_end = group.second;
                     return true;
                 }
+                all_true &= check == FilterPropagateResult::FILTER_ALWAYS_TRUE;
+            } else {
+                all_true = false;
             }
-            const auto& group = row_groups[index];
-            if (!kept.empty() && kept.back().second == group.first)
-                kept.back().second = group.second;
-            else
-                kept.push_back(group);
             return true;
         });
-        if (!rejected) return;
-        ranges = IntersectRanges(ranges, kept);
+        // Without a rejected group, retain the original ranges without any
+        // temporary allocations. Otherwise append the surviving suffix.
+        if (rejected_end) {
+            if (*rejected_end < ranges.back().second) kept.emplace_back(*rejected_end, ranges.back().second);
+            ranges = IntersectRanges(ranges, kept);
+        }
+        return all_true;
     }
 
     // The single-file bind retains its metadata reader and synchronizes the one-time
@@ -168,16 +181,27 @@ private:
 class NativeParquetCursor {
 public:
     NativeParquetCursor(ExecutionContext& execution, std::shared_ptr<NativeParquetFile> file,
-                        std::span<const RowRange> ranges, int64_t start, bool forward_pruning = false)
-        : file(std::move(file)), types(this->file->types) {
+                        std::span<const RowRange> ranges, int64_t start, bool forward_pruning = false,
+                        const std::vector<idx_t>* projection = nullptr)
+        : file(std::move(file)) {
         auto& context = execution.client;
-        auto columns = this->file->columns;
+        vector<column_t> columns;
+        if (projection) {
+            for (auto index : *projection) {
+                columns.push_back(this->file->columns[index]);
+                types.push_back(this->file->types[index]);
+            }
+        } else {
+            columns = this->file->columns;
+            types = this->file->types;
+        }
+        data_columns = columns.size();
         columns.push_back(this->file->row_number);
         types.push_back(LogicalType::BIGINT);
 
         TableFilterSet filters;
         vector<MultiFileGlobalIndex> filter_indices;
-        const auto row_index = ProjectionIndex(this->file->columns.size());
+        const auto row_index = ProjectionIndex(data_columns);
         if (start > 0) {
             filters.PushFilter(row_index, ExpressionFilter::CreateComparisonFilter(
                                               ExpressionType::COMPARE_GREATERTHANOREQUALTO, Value::BIGINT(start)));
@@ -307,8 +331,8 @@ public:
         // A graph group cursor represents a contiguous run in a physical file. Only physical
         // row/row-group predicates are passed down; arbitrary property filters are evaluated above.
         if (!output.size()) return -1;
-        const auto first = BigIntValue::Get(output.GetValue(file->columns.size(), 0));
-        const auto last = BigIntValue::Get(output.GetValue(file->columns.size(), output.size() - 1));
+        const auto first = BigIntValue::Get(output.GetValue(data_columns, 0));
+        const auto last = BigIntValue::Get(output.GetValue(data_columns, output.size() - 1));
         if (first < 0 || last < first || static_cast<uint64_t>(last - first) != output.size() - 1) {
             throw IOException("Non-contiguous GraphAr physical Parquet batch");
         }
@@ -336,6 +360,7 @@ public:
     vector<LogicalType> types;
 
 private:
+    idx_t data_columns = 0;
     shared_ptr<DynamicFilterData> forward_floor;
     std::optional<idx_t> planned_groups;
     idx_t reported_groups = 0;
@@ -347,6 +372,11 @@ struct ScanTask : ChunkTask {
     explicit ScanTask(std::pmr::memory_resource* memory) : ChunkTask{0, 0, RowRanges(memory)} {}
     explicit ScanTask(ChunkTask task) : ChunkTask(std::move(task)) {}
     std::vector<std::shared_ptr<NativeParquetFile>> parquet_files;
+    // Allocated only for tasks with a stable truth proof. The optional
+    // projections index the original group/Parquet metadata columns.
+    std::vector<uint8_t> proven_filters;
+    std::vector<std::vector<idx_t>> projections;
+    bool Proven(idx_t index) const { return !proven_filters.empty() && proven_filters[index]; }
     bool pruned = false;
 };
 

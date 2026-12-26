@@ -17,72 +17,185 @@
 
 namespace duckdb::graphar_scan {
 
-class HopScanGlobal final : public GlobalTableFunctionState, public GraphScanLayout {
+class HopScanGlobal final : public GlobalTableFunctionState {
 public:
     HopScanGlobal(ClientContext& context, const std::shared_ptr<graphar::EdgeInfo>& info,
                   const std::string& graph_prefix, graphar::AdjListType adjacency, GraphArCounts& counts,
                   std::span<const graphar::IdType> root_ids, std::span<const graphar::IdType> excluded_ids,
                   const vector<LogicalType>& types, const vector<std::string>& names,
-                  const vector<column_t>& output_columns, const vector<column_t>& predicate_columns,
+                  const TableFunctionInitInput& input, const vector<column_t>& predicate_columns,
                   const Expression* filter, bool topology_only = false)
-        : GraphScanLayout(context, info, graph_prefix, adjacency, types, names, output_columns, predicate_columns,
-                          filter ? filter->Copy() : nullptr, true, topology_only),
+        : memory(std::make_shared<ScanMemoryResource>(context)),
+          adjacency(adjacency),
+          vertex_chunk_size(adjacency == graphar::AdjListType::ordered_by_source ? info->GetSrcChunkSize()
+                                                                                 : info->GetDstChunkSize()),
           count_reader(context, counts),
+          root_domain(VidRanges::Full(memory.get())),
+          second_domain(VidRanges::Full(memory.get())),
           edge_chunk_size(info->GetChunkSize()),
           workers(context.db->NumberOfThreads()) {
+        const column_t anchor = adjacency == graphar::AdjListType::ordered_by_source ? 0 : 1;
+        // Unlike an edge table scan, traversal has a fixed physical anchor.
+        auto spec = BuildScanSpec(context, input, 2, memory, true, anchor);
+        bool empty = false;
+        root_domain = AddTraversalPredicate(context, spec, anchor, predicate_columns, filter, empty);
+        const bool safe = spec.traversal_safe;
+        second_domain = root_domain.Copy(memory.get());
+        // Output restrictions cannot suppress evaluations of a potentially
+        // throwing or volatile traversal expression, even in the final phase.
+        if (safe) {
+            second_domain.Intersect(std::move(spec.domains[anchor]));
+            membership_expressions = std::move(spec.membership[anchor]);
+        }
+
+        std::shared_ptr<ChunkFrontier> excluded;
         if (!root_ids.empty() && !excluded_ids.empty()) {
-            excluded = std::make_unique<ChunkFrontier>(vertex_chunk_size, memory.get());
+            excluded = std::make_shared<ChunkFrontier>(vertex_chunk_size, memory.get());
             ChunkFrontier::Inserter insert(*excluded);
             idx_t checked = 0;
             for (auto vid : excluded_ids) {
                 if (checked++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
                 insert.Insert(vid);  // The exclusion mask has no domain bound.
             }
-            // Topology must be filtered before opening output property groups.
-            for (auto& group : groups) {
-                if (!group.property_group) group.predicate_group = true;
-            }
         }
-        // Validate non-excluded roots before inserting them, even if LIMIT never reads their partitions.
-        std::optional<ChunkFrontier::Inserter> insert;
-        idx_t checked = 0;
-        for (auto vid : root_ids) {
-            if (checked++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
-            if (excluded && excluded->Contains(vid)) continue;
-            if (!roots) {
-                vertex_count = count_reader.VertexCount(adjacency);
-                roots.emplace(vertex_chunk_size, memory.get(), vertex_count);
-                frontier.emplace(vertex_chunk_size, memory.get(), vertex_count);
-                insert.emplace(*roots);
-            }
-            if (!insert->Insert(vid)) throw IOException("Invalid GraphAr vertex index " + std::to_string(vid));
-        }
-        if (!roots) {
-            phase.store(Phase::SECOND, std::memory_order_relaxed);
-            return;
-        }
-        max_threads = workers;
-        metadata_only =
-            std::none_of(groups.begin(), groups.end(), [&](const auto& group) { return GroupActive(group, false); });
-        // With all vertices already roots, no second frontier can exist. The
-        // normal output/predicate projection suffices, even for filtered hops.
-        if (!excluded && root_ids.size() >= static_cast<uint64_t>(vertex_count) &&
-            roots->CoversDomain([&] { context.InterruptCheck(); })) {
-            full_domain = true;
-            const auto partitions = roots->ChunkCount();
+        // A proven empty scan still validates every non-excluded input VID,
+        // but needs neither root membership nor physical projections.
+        auto finish_empty = [&] {
             roots.reset();
-            frontier.reset();
-            queue.emplace(partitions, edge_chunk_size, workers, metadata_only || CanSplitFile(), memory.get(), true);
+            root_domain = VidRanges::Full(memory.get());
+            second_domain = VidRanges::Full(memory.get());
+            membership_expressions = std::vector<const Expression*>{};
+            layout = std::make_unique<GraphScanLayout>(memory, adjacency, vertex_chunk_size);
             phase.store(Phase::SECOND, std::memory_order_relaxed);
+        };
+        idx_t checked = 0;
+        auto check = [&] {
+            if (checked++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
+        };
+        size_t first = 0;
+        for (; first < root_ids.size(); ++first) {
+            check();
+            if (!excluded || !excluded->Contains(root_ids[first])) break;
+        }
+        if (first == root_ids.size()) {
+            finish_empty();
             return;
         }
-        InitializeOffsets(context);
+        vertex_count = count_reader.VertexCount(adjacency);
+        // second_domain is a subset of root_domain, including when output
+        // restrictions cannot be applied to traversal.
+        const auto second_singleton = second_domain.Singleton();
+        // An excluded singleton cannot be emitted by either phase. Reuse
+        // validation-only execution before allocating any root membership.
+        const auto required = empty || (second_singleton && excluded && excluded->Contains(*second_singleton))
+                                  ? uint64_t{0}
+                                  : second_domain.CountWithin(vertex_count);
+        if (!required) {
+            for (auto vid : root_ids.subspan(first)) {
+                check();
+                if (excluded && excluded->Contains(vid)) continue;
+                if (vid < 0 || vid >= vertex_count)
+                    throw IOException("Invalid GraphAr vertex index " + std::to_string(vid));
+            }
+            finish_empty();
+            return;
+        }
+        roots = std::make_unique<ChunkFrontier>(vertex_chunk_size, memory.get(), vertex_count);
+        std::optional<int64_t> root_anchor = root_ids[first];
+        {
+            ChunkFrontier::Inserter insert(*roots);
+            if (!insert.Insert(*root_anchor))
+                throw IOException("Invalid GraphAr vertex index " + std::to_string(*root_anchor));
+            for (auto vid : root_ids.subspan(first + 1)) {
+                check();
+                if (excluded && excluded->Contains(vid)) continue;
+                if (root_anchor && *root_anchor != vid) root_anchor.reset();
+                if (!insert.Insert(vid)) throw IOException("Invalid GraphAr vertex index " + std::to_string(vid));
+            }
+        }
+        const auto root_singleton = root_domain.Singleton();
+        if ((root_anchor && !root_domain.IsFull() && !root_domain.Intersects(*root_anchor, *root_anchor + 1)) ||
+            (root_singleton && !roots->Contains(*root_singleton))) {
+            finish_empty();
+            return;
+        }
+        // R and X are disjoint in the vertex domain. If they cover every
+        // eligible second-hop anchor, no second-phase output is possible.
+        // The input lengths give a cheap necessary bound; count only the
+        // existing sparse members or bitmap words when coverage is possible.
+        bool single_phase = false;
+        const auto input_bound = std::min<uint64_t>(root_ids.size(), vertex_count);
+        const auto exclusion_bound = std::min<uint64_t>(excluded_ids.size(), vertex_count);
+        if (required <= input_bound + exclusion_bound) {
+            if (second_domain.IsFull() && !excluded) {
+                single_phase = roots->CoversDomain(check);
+                // A published output membership still needs physical selection.
+                // Reuse the final-phase producer rather than scanning every
+                // partition on the unconditional count-based path.
+                full_domain = single_phase && membership_expressions.empty();
+            } else if (second_singleton) {
+                // An excluded singleton was handled before building roots.
+                // All remaining input roots have now been validated.
+                single_phase = roots->Contains(*second_singleton);
+                if (single_phase && !root_anchor) {
+                    // No second frontier needs the original membership now.
+                    // Reserve only the selected root, not every root partition.
+                    roots = std::make_unique<ChunkFrontier>(vertex_chunk_size, memory.get(), vertex_count);
+                    ChunkFrontier::Inserter(*roots).Insert(*second_singleton);
+                }
+            } else {
+                const auto covered = roots->CountInRanges(second_domain.Ranges(), vertex_count, check);
+                single_phase = covered == required ||
+                               (excluded && required - covered ==
+                                                excluded->CountInRanges(second_domain.Ranges(), vertex_count, check));
+            }
+        }
+
+        // Singleton roots are already established by validation and
+        // deduplication; no CSR lookup is needed to reconstruct their anchor.
+        const auto known_root = root_singleton ? root_singleton : root_anchor;
+        const auto known_second = second_singleton ? second_singleton : single_phase ? root_anchor : std::nullopt;
+        if (!single_phase) {
+            auto root_spec = spec.CopyProjection();
+            root_spec.ConsumeVidFilters(anchor, false);
+            root_layout =
+                std::make_unique<GraphScanLayout>(context, info, graph_prefix, adjacency, types, names, root_spec, true,
+                                                  topology_only, true, false, excluded, known_root);
+        }
+        // Exact output VID terms can only be consumed by a phase that used
+        // the output restriction in its physical selection.
+        spec.ConsumeVidFilters(anchor, safe);
+        layout = std::make_unique<GraphScanLayout>(context, info, graph_prefix, adjacency, types, names, spec, false,
+                                                   topology_only, true, safe, excluded, known_second);
+        max_threads = workers;
+        metadata_only = layout->groups.empty();
+        if (single_phase) {
+            phase.store(Phase::SECOND, std::memory_order_relaxed);
+            const auto partitions = roots->ChunkCount();
+            if (full_domain)
+                roots.reset();
+            else {
+                // A single-phase traversal consumes the selected roots just
+                // like the ordinary final phase; no detached root reader.
+                frontier = std::move(roots);
+                layout->InitializeOffsets(context);
+            }
+            queue.emplace(partitions, edge_chunk_size, workers, metadata_only || layout->CanSplitFile(), memory.get(),
+                          true);
+            return;
+        }
+        layout->InitializeOffsets(context);
+        frontier = std::make_unique<ChunkFrontier>(vertex_chunk_size, memory.get(), vertex_count);
         root_reader.emplace(*roots);
-        queue.emplace(roots->ChunkCount(), edge_chunk_size, workers, CanSplitFile(true), memory.get(), true);
+        queue.emplace(roots->ChunkCount(), edge_chunk_size, workers, root_layout->CanSplitFile(), memory.get(), true);
     }
+
+    GraphScanLayout& Layout() const { return *layout; }
 
     static void SetCommonParameters(TableFunction& fun) {
         fun.projection_pushdown = true;
+        fun.filter_pushdown = true;
+        fun.filter_prune = true;
         fun.get_metrics = GraphScanLocal::GetMetrics;
         fun.get_virtual_columns = ScanVirtualColumns;
     }
@@ -185,10 +298,10 @@ private:
                         idle_roots.pop_back();
                     }
                     guard.unlock();
-                    if (!reader) reader = std::make_unique<RootScan>(context, *this, vertex_count);
+                    if (!reader) reader = std::make_unique<RootScan>(context, *root_layout, vertex_count);
                     reader->scan.task = std::move(task);
                     reader->scan.root_task = true;
-                    reader->scan.StartTask(context, *this);
+                    reader->scan.StartTask(context, *root_layout);
                     if (ScanRoot(context, local, output, std::move(reader))) return true;
                     guard.lock();
                     continue;
@@ -215,7 +328,7 @@ private:
 
     bool ScanRoot(ClientContext& context, GraphScanLocal& local, DataChunk& output, std::unique_ptr<RootScan> reader) {
         auto& scan = reader->scan;
-        const bool emitted = scan.ReadTask<true>(context, *this, output);
+        const bool emitted = scan.ReadTask<true>(context, *root_layout, output);
         const bool done = scan.TaskDone();
         if (done) scan.ResetTask(context);
         scan.TransferMetrics(context, local);
@@ -248,8 +361,9 @@ private:
     struct HopPartition {
         HopPartition(int64_t chunk, int64_t size, int64_t rows, std::pmr::memory_resource* memory)
             : files(chunk, size, rows, memory), chunk(chunk), batch(memory) {}
-        HopPartition(Selection selected, int64_t size, std::pmr::memory_resource* memory)
+        HopPartition(Selection selected, int64_t size, std::pmr::memory_resource* memory, bool intersects)
             : files(static_cast<int64_t>(selected.chunk), size, memory), chunk(selected.chunk), batch(memory) {
+            if (!intersects) return;
             if (selected.borrowed)
                 vids.emplace(*selected.borrowed);
             else
@@ -261,7 +375,10 @@ private:
         uint64_t chunk;
         std::optional<ChunkVertices::RangeCursor> vids;
         CsrRangeBatch batch;
+        VidRangeIntersection intersection;
         std::optional<PlanningCsrOffsetChunk> offsets;
+        std::optional<VidMembershipRanges> membership_ranges;
+        std::optional<int64_t> full_count;
     };
 
     Selection Reserve(bool root_phase) {
@@ -273,29 +390,61 @@ private:
         return {chunk, nullptr, std::move(vertices)};
     }
 
+    bool IntersectsPartition(uint64_t chunk, const VidRanges& domain) const {
+        if (domain.IsFull()) return true;
+        const auto base = static_cast<int64_t>(chunk * static_cast<uint64_t>(vertex_chunk_size));
+        return domain.Intersects(base, base + std::min(vertex_chunk_size, vertex_count - base));
+    }
+
     template <class Check>
-    bool PullRange(ClientContext& context, GraphScanLocal& local, HopPartition& part, RowRange& result, Check check) {
+    bool PullRange(ClientContext& context, GraphScanLocal& local, HopPartition& part, RowRange& result, Check check,
+                   const VidRanges& domain, bool root_phase) {
         if (!part.vids) return false;
-        const auto ranges = part.batch.Next(
-            [&]() -> std::optional<RowRange> {
-                const auto next = part.vids->Next(check);
-                if (!next) return std::nullopt;
-                return RowRange{static_cast<int64_t>(next->first), static_cast<int64_t>(next->second)};
-            },
-            [&](RowRange first) {
-                return part.offsets && part.offsets->NeedsLookahead(first.second) ? STANDARD_VECTOR_SIZE : 1;
-            });
+        const auto width = static_cast<uint64_t>(vertex_chunk_size);
+        const auto base = part.chunk * width;
+        const auto available = std::min(width, static_cast<uint64_t>(vertex_count) - base);
+        auto pull = [&]() -> std::optional<RowRange> {
+            return part.intersection.Next(
+                [&]() -> std::optional<RowRange> {
+                    const auto next = part.vids->Next(check);
+                    if (!next) return std::nullopt;
+                    return RowRange{static_cast<int64_t>(next->first), static_cast<int64_t>(next->second)};
+                },
+                static_cast<int64_t>(base), domain, check);
+        };
+        // Never let an output membership filter determine root neighbors.
+        if (!root_phase && !membership_expressions.empty()) {
+            if (!part.membership_ranges) part.membership_ranges.emplace(memory.get());
+            const auto next = local.NextMembershipEdgeRange(
+                context, count_reader, static_cast<int64_t>(part.chunk), static_cast<int64_t>(available),
+                static_cast<int64_t>(base), membership_expressions, *part.membership_ranges, part.offsets,
+                part.full_count, pull, [&] { context.InterruptCheck(); });
+            if (!next) {
+                part.vids.reset();
+                part.offsets.reset();
+                part.membership_ranges.reset();
+                return false;
+            }
+            result = *next;
+            if (part.membership_ranges->Exhausted(part.intersection.Exhausted(part.vids->Exhausted()))) {
+                part.files.FinishRanges(part.membership_ranges->EndsAt(static_cast<int64_t>(available)));
+                part.vids.reset();
+                part.offsets.reset();
+                part.membership_ranges.reset();
+            }
+            return true;
+        }
+        const auto ranges = part.batch.Next(pull, [&](RowRange first) {
+            return part.offsets && part.offsets->NeedsLookahead(first.second) ? STANDARD_VECTOR_SIZE : 1;
+        });
         if (ranges.empty()) {
             part.vids.reset();
             part.offsets.reset();
             return false;
         }
-        const auto width = static_cast<uint64_t>(vertex_chunk_size);
-        const auto base = part.chunk * width;
-        const auto available = std::min(width, static_cast<uint64_t>(vertex_count) - base);
         result = local.MapEdgeRange(context, count_reader, static_cast<int64_t>(part.chunk),
                                     static_cast<int64_t>(available), ranges.front(), part.offsets, ranges);
-        if (part.batch.Done(part.vids->Exhausted())) {
+        if (part.batch.Done(part.intersection.Exhausted(part.vids->Exhausted()))) {
             part.files.FinishRanges(ranges.front().second == static_cast<int64_t>(available));
             part.vids.reset();
             part.offsets.reset();
@@ -309,18 +458,23 @@ private:
         auto& local = input.local_state->Cast<GraphScanLocal>();
         return queue->Next(
             [&](int64_t) { return Reserve(root_phase); },
-            [&](Selection selected) { return HopPartition(std::move(selected), edge_chunk_size, memory.get()); },
+            [&](Selection selected) {
+                const bool intersects = IntersectsPartition(selected.chunk, root_phase ? root_domain : second_domain);
+                return HopPartition(std::move(selected), edge_chunk_size, memory.get(), intersects);
+            },
             [&](HopPartition& part) {
                 context.InterruptCheck();
                 idx_t work = 0;
                 auto check = [&] {
                     if (work++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
                 };
-                return part.files.NextFile(
-                    [&](RowRange& range) { return PullRange(context, local, part, range, check); });
+                return part.files.NextFile([&](RowRange& range) {
+                    return PullRange(context, local, part, range, check, root_phase ? root_domain : second_domain,
+                                     root_phase);
+                });
             },
             [&](ChunkTask physical, uint64_t parallelism) {
-                return PrepareTask(context, std::move(physical), parallelism, root_phase);
+                return (root_phase ? *root_layout : *layout).PrepareTask(context, std::move(physical), parallelism);
             },
             task, task_id, [&] { context.BlockingInterruptCheck(); }, &input);
     }
@@ -342,14 +496,15 @@ private:
         return queue->Next<true>([&](int64_t) { return Reserve(false); },
                                  [&](Selection selected) {
                                      context.InterruptCheck();
-                                     HopPartition part(std::move(selected), edge_chunk_size, memory.get());
+                                     const bool intersects = IntersectsPartition(selected.chunk, second_domain);
+                                     HopPartition part(std::move(selected), edge_chunk_size, memory.get(), intersects);
                                      idx_t work = 0;
                                      auto check = [&] {
                                          if (work++ % STANDARD_VECTOR_SIZE == 0) context.InterruptCheck();
                                      };
                                      int64_t rows = 0;
                                      RowRange range;
-                                     while (PullRange(context, local, part, range, check)) {
+                                     while (PullRange(context, local, part, range, check, second_domain, false)) {
                                          // Disjoint CSR ranges in a partition sum to at most its final offset.
                                          rows += range.second - range.first;
                                      }
@@ -364,20 +519,20 @@ private:
     }
 
     PartitionAcquireResult NextFull(ClientContext& context, TableFunctionInput& input, ScanTask& task, idx_t& task_id) {
-        return queue->Next<true>([](int64_t chunk) { return chunk; },
-                                 [&](int64_t chunk) {
-                                     context.InterruptCheck();
-                                     const auto rows = count_reader.EdgeCount(adjacency, chunk);
-                                     return HopPartition(
-                                         chunk, metadata_only ? std::numeric_limits<int64_t>::max() : edge_chunk_size,
-                                         rows, memory.get());
-                                 },
-                                 [](HopPartition& part) { return part.files.NextFile(); },
-                                 [&](ChunkTask physical, uint64_t parallelism) {
-                                     return metadata_only ? PrepareLogicalTask(std::move(physical), parallelism)
-                                                          : PrepareTask(context, std::move(physical), parallelism);
-                                 },
-                                 task, task_id, [&] { context.BlockingInterruptCheck(); }, &input);
+        return queue->Next<true>(
+            [](int64_t chunk) { return chunk; },
+            [&](int64_t chunk) {
+                context.InterruptCheck();
+                const auto rows = count_reader.EdgeCount(adjacency, chunk);
+                return HopPartition(chunk, metadata_only ? std::numeric_limits<int64_t>::max() : edge_chunk_size, rows,
+                                    memory.get());
+            },
+            [](HopPartition& part) { return part.files.NextFile(); },
+            [&](ChunkTask physical, uint64_t parallelism) {
+                return metadata_only ? PrepareLogicalTask(std::move(physical), parallelism)
+                                     : layout->PrepareTask(context, std::move(physical), parallelism);
+            },
+            task, task_id, [&] { context.BlockingInterruptCheck(); }, &input);
     }
 
     void PublishNextPhase(ClientContext& context, PhaseLock& guard) {
@@ -388,11 +543,12 @@ private:
         context.BlockingInterruptCheck();
         queue.reset();
         idle_roots.clear();
+        root_layout.reset();
         root_reader.reset();
         frontier->Exclude(*roots, [&] { context.InterruptCheck(); });
         roots.reset();
         if (!frontier->Empty()) {
-            queue.emplace(frontier->ChunkCount(), edge_chunk_size, workers, metadata_only || CanSplitFile(),
+            queue.emplace(frontier->ChunkCount(), edge_chunk_size, workers, metadata_only || layout->CanSplitFile(),
                           memory.get(), true);
         }
         guard.lock();
@@ -402,6 +558,11 @@ private:
         Wake(guard);
     }
 
+    const std::shared_ptr<ScanMemoryResource> memory;
+    const graphar::AdjListType adjacency;
+    const int64_t vertex_chunk_size;
+    std::unique_ptr<GraphScanLayout> layout;
+    std::unique_ptr<GraphScanLayout> root_layout;
     StateWithBlockableTasks waiting;
     std::condition_variable_any phase_changed;
     std::exception_ptr failure;
@@ -414,8 +575,11 @@ private:
     bool metadata_only = false;
     bool full_domain = false;
     GraphArCounts::Reader count_reader;
-    std::optional<ChunkFrontier> roots;
-    std::optional<ChunkFrontier> frontier;
+    std::unique_ptr<ChunkFrontier> roots;
+    std::unique_ptr<ChunkFrontier> frontier;
+    VidRanges root_domain;
+    VidRanges second_domain;
+    std::vector<const Expression*> membership_expressions;
     const int64_t edge_chunk_size;
     const idx_t workers;
     std::optional<ChunkFrontier::Reader> root_reader;

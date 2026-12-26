@@ -36,6 +36,7 @@ class ReadHopFiltered;
 
 struct ColumnStats {
     std::optional<std::pair<int64_t, int64_t>> min_max;
+    idx_t distinct_count = 0;
     bool is_nullable = true;
 
     unique_ptr<BaseStatistics> ToStatistics(const LogicalType& type) const {
@@ -45,6 +46,7 @@ struct ColumnStats {
             NumericStats::SetMax(stats, Value::Numeric(type, min_max->second));
         }
         if (!is_nullable) stats.Set(StatsInfo::CANNOT_HAVE_NULL_VALUES);
+        stats.SetDistinctCount(distinct_count);
         return stats.ToUnique();
     }
 };
@@ -74,10 +76,7 @@ public:
     GraphArCounts& GetCounts() const { return *counts; }
     const TypeInfoPtr& GetTypeInfo() const { return type_info; }
 
-    unique_ptr<BaseStatistics> GetStatistics(column_t column_index) const {
-        if (column_index >= column_stats.size()) return nullptr;
-        return column_stats[column_index].ToStatistics(flatten_prop_types[column_index]);
-    }
+    unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, column_t column_index) const;
 
     void LoadStatistics();
     static void LoadStatistics(const std::string& yaml, const std::unordered_map<std::string, ReadBindData*>& bindings);
@@ -98,6 +97,7 @@ private:
     shared_ptr<DatabaseInstance> database;
     std::shared_ptr<GraphArCounts> counts;
     std::vector<ColumnStats> column_stats;
+    std::optional<column_t> primary_key;
 
     template <typename ReadFinal>
     friend class ReadBase;
@@ -126,10 +126,12 @@ public:
         bind_data.flatten_prop_types.assign(names.size(), LogicalType::BIGINT);
         constexpr bool has_statistics = std::is_same_v<ReadFinal, ReadVertices> || std::is_same_v<ReadFinal, ReadEdges>;
         if constexpr (has_statistics) {
+            bind_data.primary_key.reset();
             bind_data.column_stats.clear();
             bind_data.column_stats.resize(names.size());
             for (auto& stats : bind_data.column_stats) stats.is_nullable = false;
         }
+        idx_t primary_count = 0;
         for (const auto& group : groups) {
             for (const auto& property : group->GetProperties()) {
                 names.push_back(property.name);
@@ -138,6 +140,16 @@ public:
                 bind_data.flatten_prop_types.push_back(std::move(type));
                 if constexpr (has_statistics) {
                     bind_data.column_stats.emplace_back().is_nullable = property.is_nullable;
+                }
+                if constexpr (std::is_same_v<ReadFinal, ReadVertices>) {
+                    // Only a sole scalar primary key identifies individual vertex values.
+                    if (property.is_primary) {
+                        if (primary_count++ == 0 && bind_data.flatten_prop_types.back().id() != LogicalTypeId::LIST) {
+                            bind_data.primary_key = names.size() - 1;
+                        } else {
+                            bind_data.primary_key.reset();
+                        }
+                    }
                 }
             }
         }
@@ -152,9 +164,9 @@ public:
         bind_data.graph_info = std::move(graph_info);
     }
 
-    static unique_ptr<BaseStatistics> GetStatistics(ClientContext&, const FunctionData* bind_data,
+    static unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, const FunctionData* bind_data,
                                                     column_t column_index) {
-        return bind_data->Cast<ReadBindData>().GetStatistics(column_index);
+        return bind_data->Cast<ReadBindData>().GetStatistics(context, column_index);
     }
 
     static void EmitScanEvent(ClientContext& context, const ReadBindData& bind_data) noexcept {

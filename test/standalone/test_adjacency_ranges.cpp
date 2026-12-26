@@ -70,6 +70,38 @@ static void CheckLogicalBalance(const std::vector<int64_t>& rows, size_t workers
     }
 }
 
+static void CheckKnownPhysicalRange() {
+    // The singleton metadata-only fallback retains the original file
+    // coordinates when coalescing cannot reduce task count.
+    constexpr int64_t width = 17;
+    for (bool exact_end : {false, true}) {
+        for (RowRange range :
+             {RowRange{0, 0}, RowRange{1, 2}, RowRange{17, 18}, RowRange{13, 69}, RowRange{16, 68}, RowRange{51, 51}}) {
+            PhysicalPartition lazy(2, width, std::pmr::get_default_resource());
+            PhysicalPartition known(2, width, range, exact_end, std::pmr::get_default_resource());
+            bool supplied = false;
+            auto pull = [&](RowRange& result) {
+                if (supplied) return false;
+                supplied = true;
+                result = range;
+                lazy.FinishRanges(exact_end);
+                return true;
+            };
+            while (true) {
+                auto expected = lazy.NextFile(pull);
+                auto actual = known.NextFile();
+                CHECK(bool(expected) == bool(actual));
+                if (!expected) break;
+                CHECK(expected->vertex_chunk == actual->vertex_chunk);
+                CHECK(expected->edge_chunk == actual->edge_chunk);
+                CHECK(expected->ranges == actual->ranges);
+                CHECK(expected->file_rows == actual->file_rows);
+            }
+            CHECK(known.Empty());
+        }
+    }
+}
+
 static void CheckCsrLookahead() {
     std::mt19937_64 random(0x4353524241544348ULL);
     for (int trial = 0; trial < 4000; ++trial) {
@@ -694,7 +726,7 @@ static void CheckPlanningMemory() {
         CHECK(std::ranges::equal(domain.Ranges(), RowRanges({{0, 5}, {10, 14}})));
         const auto allocations = memory.allocations.load();
         auto full = VidRanges::Full(&memory);
-        CHECK(full.IsFull() && !full.Empty() && full.Count() == VidRanges::limit);
+        CHECK(full.IsFull() && !full.Empty() && full.CountWithin(VidRanges::limit) == VidRanges::limit);
         CHECK(memory.allocations == allocations);
         full.Intersect(std::move(domain));
         CHECK(std::ranges::equal(full.Ranges(), RowRanges({{0, 5}, {10, 14}})));
@@ -727,12 +759,440 @@ static void CheckPlanningMemory() {
     std::cout << "Planning resource propagation and release passed\n";
 }
 
+// Simulated published filter masks include false positives. Check the
+// extension's resumable VID selection and CSR task preparation, not DuckDB.
+static void CheckRuntimeMembership() {
+    std::mt19937_64 random(0x4a4f494e564944ULL);
+    for (int trial = 0; trial < 4000; ++trial) {
+        const int64_t width = 64 + random() % 960;
+        const int64_t batch_size = 8 + random() % 57;
+        const int64_t file_size = 17 + random() % 31;
+        std::vector<int64_t> offsets(width + 1);
+        std::vector<bool> prefix(width), bloom(width), candidates(width), selected(width);
+        const bool has_prefix = trial % 3 != 0, has_bloom = trial % 4 != 0;
+        for (int64_t vid = 0; vid < width; ++vid) {
+            offsets[vid + 1] = offsets[vid] + random() % (trial % 3 ? 9 : 97);
+            prefix[vid] = !has_prefix || random() % (trial % 2 ? 3 : 23) == 0;
+            bloom[vid] = !has_bloom || random() % (trial % 3 ? 31 : 2) == 0;
+            candidates[vid] = prefix[vid] && bloom[vid];
+        }
+        RowRanges original;
+        for (int64_t pos = random() % 12; pos < width;) {
+            auto end = std::min(width, pos + 1 + static_cast<int64_t>(random() % 150));
+            original.emplace_back(pos, end);
+            for (auto v = pos; v < end; ++v) selected[v] = true;
+            pos = end + 1 + random() % 19;
+        }
+        auto classify = [&](RowRange r, VidMembershipProof proof) {
+            if (trial % 5 == 0) return VidMembershipMatch::UNKNOWN;
+            const bool check_prefix = proof != VidMembershipProof::BLOOM;
+            const bool check_bloom = proof != VidMembershipProof::PREFIX;
+            const auto width = r.second - r.first;
+            const auto prefix_matches =
+                check_prefix ? std::count(prefix.begin() + r.first, prefix.begin() + r.second, true) : width;
+            const auto bloom_matches =
+                check_bloom ? std::count(bloom.begin() + r.first, bloom.begin() + r.second, true) : width;
+            if (!prefix_matches || !bloom_matches) return VidMembershipMatch::NONE;
+            const bool complete = (check_prefix || !has_prefix) && (check_bloom || !has_bloom);
+            return complete && prefix_matches == width && bloom_matches == width ? VidMembershipMatch::ALL
+                                                                                 : VidMembershipMatch::UNKNOWN;
+        };
+        size_t index = 0, probes = 0;
+        int64_t mapped_end = 0;
+        VidMembershipRanges cursor(std::pmr::get_default_resource());
+        auto pull = [&]() -> std::optional<RowRange> {
+            if (index == original.size()) return std::nullopt;
+            return original[index++];
+        };
+        auto probe = [&](RowRange r, RowRanges& out, bool) {
+            ++probes;
+            auto count = std::count(candidates.begin() + r.first, candidates.begin() + r.second, true);
+            if (count == r.second - r.first) return false;
+            for (auto v = r.first; v < r.second; ++v)
+                if (candidates[v]) {
+                    if (!out.empty() && out.back().second == v)
+                        ++out.back().second;
+                    else
+                        out.emplace_back(v, v + 1);
+                }
+            return true;
+        };
+        auto next = [&]() {
+            return cursor.Next(
+                pull, classify,
+                [&](RowRange r) {
+                    return NarrowVidRange(
+                        r, 2 * batch_size,
+                        [&](RowRange half) {
+                            return classify(half, VidMembershipProof::PREFIX) == VidMembershipMatch::NONE;
+                        },
+                        [] {});
+                },
+                probe, [&](RowRange) { return trial % 7 != 0; }, [] {}, batch_size, file_size,
+                [&](RowRange r, std::span<const RowRange> upcoming) {
+                    // No speculative CSR replay, including when a block is
+                    // rejected for excessive physical fragmentation.
+                    CHECK(r.first >= mapped_end && r.first <= r.second && r.second <= width);
+                    for (auto v = r.first; v < r.second; ++v) CHECK(selected[v]);
+                    CHECK(std::is_sorted(upcoming.begin(), upcoming.end()));
+                    mapped_end = r.second;
+                    return RowRange{offsets[r.first], offsets[r.second]};
+                },
+                [&](RowRange) { return random() % 2 == 0; });
+        };
+        PhysicalPartition files(0, file_size, std::pmr::get_default_resource());
+        std::vector<bool> actual(offsets.back());
+        int64_t previous = 0;
+        while (auto task = files.NextFile([&](RowRange& out) {
+            const auto r = next();
+            if (!r) return false;
+            CHECK(r->first >= previous && r->first <= r->second && r->second <= offsets.back());
+            previous = r->second;
+            out = *r;
+            if (cursor.Exhausted(index == original.size())) {
+                if (cursor.EndsAt(width)) CHECK(r->second == offsets.back());
+                files.FinishRanges(cursor.EndsAt(width));
+            }
+            return true;
+        })) {
+            if (task->file_rows)
+                CHECK(*task->file_rows == std::min(file_size, offsets.back() - task->edge_chunk * file_size));
+            for (auto r : task->ranges)
+                for (auto row = r.first; row < r.second; ++row) {
+                    const auto global = task->edge_chunk * file_size + row;
+                    CHECK(global < offsets.back() && !actual[global]);
+                    actual[global] = true;
+                }
+        }
+        for (int64_t v = 0; v < width; ++v)
+            for (auto row = offsets[v]; row < offsets[v + 1]; ++row) {
+                CHECK(!actual[row] || selected[v]);
+                CHECK(!selected[v] || !candidates[v] || actual[row]);
+            }
+        CHECK(cursor.Exhausted(index == original.size()));
+        if (trial % 7 == 0) CHECK(probes == 0);
+    }
+
+    // Layout planning must compare physical partition coverage for unordered
+    // scans, not just the number of individual VID candidates.
+    VidRanges fragmented(RowRanges{{0, 1}, {100, 101}, {200, 201}, {299, 300}});
+    CHECK(fragmented.CountWithin(300) == 4);
+    CHECK(fragmented.PartitionCoverage(300, 100) == 300);
+    CHECK(fragmented.PartitionCoverage(250, 100) == 250);
+    CHECK(fragmented.PartitionCoverage(0, 100) == 0);
+    CHECK(!fragmented.SampleWindows(300, 8));
+    const auto sample = VidRanges::Full().SampleWindows(1048576, 2048);
+    CHECK(sample && sample->front() == (RowRange{0, 2048}) && sample->back() == (RowRange{1046528, 1048576}));
+    int64_t sample_matches = 0;
+    for (const auto& range : *sample) {
+        CHECK(range.second - range.first == 2048);
+        for (auto v = range.first; v < range.second; ++v) sample_matches += v % 32 == 0;
+    }
+    CHECK(sample_matches == 192);
+    // Coarse prefix narrowing is independent of fine admission. A low-degree
+    // partition should not read its entire edge relation after a proof.
+    {
+        VidMembershipRanges cursor(std::pmr::get_default_resource());
+        bool pulled = false;
+        auto classify = [](RowRange r) {
+            return r.first >= 4096    ? VidMembershipMatch::NONE
+                   : r.second <= 4096 ? VidMembershipMatch::ALL
+                                      : VidMembershipMatch::UNKNOWN;
+        };
+        auto next = cursor.Next(
+            [&]() -> std::optional<RowRange> {
+                if (pulled) return std::nullopt;
+                pulled = true;
+                return RowRange{0, 1048576};
+            },
+            [&](RowRange r, VidMembershipProof) { return classify(r); },
+            [&](RowRange r) {
+                return NarrowVidRange(
+                    r, 4096, [&](RowRange half) { return classify(half) == VidMembershipMatch::NONE; }, [] {});
+            },
+            [](RowRange, RowRanges&, bool) {
+                throw std::runtime_error("unexpected fine probe");
+                return false;
+            },
+            [](RowRange) { return false; }, [] {}, 2048, 65536, [](RowRange r, std::span<const RowRange>) { return r; },
+            [](RowRange) { return false; });
+        CHECK(next == (RowRange{0, 4096}));
+        CHECK(cursor.Exhausted(true));
+    }
+    // In a degree-skewed block, 50% rejected VID can mean almost no rejected
+    // edges. Keep one physical interval instead of 1024 fragmented runs.
+    {
+        constexpr int64_t width = 2048;
+        RowRanges candidates, rows;
+        std::vector<int64_t> offsets(width + 1);
+        for (int64_t v = 0; v < width; ++v) {
+            offsets[v + 1] = offsets[v] + (v % 2 == 0 ? 1000 : 1);
+            if (v % 2 == 0) candidates.emplace_back(v, v + 1);
+        }
+        int64_t previous = 0;
+        const auto result =
+            MapMembershipBlock({0, width}, candidates, rows, 65536, [&](RowRange r, std::span<const RowRange>) {
+                CHECK(r.first >= previous);
+                previous = r.second;
+                return RowRange{offsets[r.first], offsets[r.second]};
+            });
+        CHECK(!result.refined && result.includes_end && rows.size() == 1 && rows.front() == (RowRange{0, 1025024}));
+    }
+    // A useful file-skipping gap must not pay for unrelated small gaps.
+    {
+        constexpr int64_t width = 2048, file_size = 65536;
+        RowRanges candidates, rows;
+        std::vector<int64_t> offsets(width + 1);
+        for (int64_t vid = 0; vid < width; ++vid) {
+            offsets[vid + 1] = offsets[vid] + (vid == 0 ? file_size : vid % 2 ? 1000 : 3);
+            if (vid % 2) candidates.emplace_back(vid, vid + 1);
+        }
+        int64_t previous = 0;
+        const auto result =
+            MapMembershipBlock({0, width}, candidates, rows, file_size, [&](RowRange range, std::span<const RowRange>) {
+                CHECK(range.first >= previous);
+                previous = range.second;
+                return RowRange{offsets[range.first], offsets[range.second]};
+            });
+        CHECK(result.refined && result.includes_end && rows.size() == 1);
+        CHECK(rows.front() == (RowRange{file_size, offsets.back()}));
+    }
+    // Coarse CSR mapping must expose its own two endpoints even when no
+    // subsequent coarse interval can be buffered (cold reader, EOF or fine).
+    for (bool lookahead : {false, true})
+        for (bool fine : {false, true}) {
+            VidMembershipRanges cursor(std::pmr::get_default_resource());
+            int pulled = 0;
+            const RowRange first{100, 8000};
+            const auto next = cursor.Next(
+                [&]() -> std::optional<RowRange> {
+                    if (pulled++ == 0) return first;
+                    if (fine && pulled == 2) return RowRange{9000, 12000};
+                    return std::nullopt;
+                },
+                [&](RowRange range, VidMembershipProof proof) {
+                    CHECK(proof == VidMembershipProof::PREFIX);
+                    return range == first ? VidMembershipMatch::ALL : VidMembershipMatch::UNKNOWN;
+                },
+                [](RowRange range) { return range; },
+                [](RowRange range, RowRanges& out, bool) {
+                    out.emplace_back(range.first, range.first + 1);
+                    return true;
+                },
+                [](RowRange) { return true; }, [] {}, 2048, 65536,
+                [&](RowRange range, std::span<const RowRange> upcoming) {
+                    CHECK(range == first && upcoming.size() == 1 && upcoming.front() == first);
+                    return range;
+                },
+                [&](RowRange) { return lookahead; });
+            CHECK(next == first);
+        }
+    // A single excluded high-degree vertex can justify refinement even when
+    // almost all VIDs match. The physical decision uses the actual CSR span.
+    {
+        constexpr int64_t width = 2048, excluded = width / 2;
+        RowRanges candidates{{0, excluded}, {excluded + 1, width}}, rows;
+        auto offset = [](int64_t vid) { return vid * 4 + (vid > excluded ? 1000000 - 4 : 0); };
+        const auto result =
+            MapMembershipBlock({0, width}, candidates, rows, 65536, [&](RowRange range, std::span<const RowRange>) {
+                return RowRange{offset(range.first), offset(range.second)};
+            });
+        CHECK(result.refined && result.includes_end && rows.size() == 2);
+        CHECK(rows.front() == (RowRange{0, offset(excluded)}));
+        CHECK(rows.back() == (RowRange{offset(excluded + 1), offset(width)}));
+    }
+    // Coarse short static intervals do not invoke the vector executor, even
+    // if their membership is uncertain. Maintain lookahead and coordinates.
+    {
+        VidMembershipRanges cursor(std::pmr::get_default_resource());
+        int64_t i = 0, rows = 0;
+        auto next = [&] {
+            return cursor.Next(
+                [&]() -> std::optional<RowRange> {
+                    if (i == 100000) return std::nullopt;
+                    const auto start = 3 * i++;
+                    return RowRange{start, start + 2};
+                },
+                [](RowRange, VidMembershipProof) { return VidMembershipMatch::UNKNOWN; }, [](RowRange r) { return r; },
+                [](RowRange, RowRanges&, bool) {
+                    throw std::runtime_error("short interval probed");
+                    return false;
+                },
+                [](RowRange) { return true; }, [] {}, 2048, 65536,
+                [](RowRange r, std::span<const RowRange>) { return r; }, [](RowRange) { return true; });
+        };
+        while (auto range = next()) rows += range->second - range->first;
+        CHECK(rows == 200000 && cursor.Exhausted(true));
+    }
+    // The initial short range can use a complete membership statistics
+    // proof. Ranges that may be vector-probed must not enumerate Bloom keys
+    // through statistics first, including the retained tail after backoff.
+    {
+        VidMembershipRanges cursor(std::pmr::get_default_resource());
+        size_t index = 0, full_checks = 0, probes = 0;
+        const std::array<RowRange, 2> input{{{0, 2}, {100, 4200}}};
+        auto next = [&] {
+            return cursor.Next(
+                [&]() -> std::optional<RowRange> {
+                    if (index == input.size()) return std::nullopt;
+                    return input[index++];
+                },
+                [&](RowRange range, VidMembershipProof proof) {
+                    if (proof != VidMembershipProof::PREFIX) {
+                        CHECK(range == input[0]);
+                        ++full_checks;
+                        return VidMembershipMatch::NONE;
+                    }
+                    return VidMembershipMatch::UNKNOWN;
+                },
+                [](RowRange range) { return range; },
+                [&](RowRange, RowRanges&, bool) {
+                    ++probes;
+                    return false;
+                },
+                [](RowRange) { return true; }, [] {}, 2048, 65536,
+                [](RowRange range, std::span<const RowRange>) { return range; }, [](RowRange) { return false; });
+        };
+        CHECK(next() == input[1]);
+        CHECK(!next());
+        CHECK(full_checks == 1 && probes > 0);
+    }
+    // When fine admission fails, bounded Bloom proof must not be lost.
+    // Never repeat prefix evaluation or run Bloom statistics before a probe.
+    for (const int64_t width : {2047, 2048, 2049, 65536})
+        for (bool admit : {false, true}) {
+            constexpr int64_t batch = 2048;
+            VidMembershipRanges cursor(std::pmr::get_default_resource());
+            bool pulled = false;
+            size_t prefix_checks = 0, bloom_checks = 0, full_checks = 0, probes = 0, maps = 0;
+            const auto next = cursor.Next(
+                [&]() -> std::optional<RowRange> {
+                    if (pulled) return std::nullopt;
+                    pulled = true;
+                    return RowRange{0, width};
+                },
+                [&](RowRange range, VidMembershipProof proof) {
+                    CHECK(range == (RowRange{0, width}));
+                    switch (proof) {
+                        case VidMembershipProof::PREFIX:
+                            ++prefix_checks;
+                            return VidMembershipMatch::UNKNOWN;
+                        case VidMembershipProof::BLOOM:
+                            ++bloom_checks;
+                            return VidMembershipMatch::NONE;
+                        case VidMembershipProof::ALL:
+                            ++full_checks;
+                            return VidMembershipMatch::NONE;
+                    }
+                    throw std::runtime_error("unexpected membership proof");
+                },
+                [](RowRange range) { return range; },
+                [&](RowRange, RowRanges&, bool) {
+                    ++probes;
+                    return true;  // no surviving VID, so no CSR mapping
+                },
+                [&](RowRange) { return admit; }, [] {}, batch, 65536,
+                [&](RowRange range, std::span<const RowRange>) {
+                    ++maps;
+                    return range;  // one edge per VID
+                },
+                [](RowRange) { return false; });
+            if (width < batch) {
+                CHECK(!next && full_checks == 1 && !prefix_checks && !bloom_checks && !probes && !maps);
+            } else if (admit) {
+                CHECK(!next && prefix_checks == 1 && !full_checks && !bloom_checks && probes && !maps);
+            } else if (width == batch) {
+                CHECK(!next && prefix_checks == 1 && bloom_checks == 1 && !full_checks && !probes && !maps);
+            } else {
+                CHECK(next == (RowRange{0, width}) && prefix_checks == 1 && !full_checks && !bloom_checks && !probes &&
+                      maps == 1);
+            }
+            CHECK(cursor.Exhausted(true));
+        }
+    // Prefix narrowing can make a previously broad range eligible for a
+    // bounded Bloom proof even though no vector probe will run.
+    {
+        VidMembershipRanges cursor(std::pmr::get_default_resource());
+        bool pulled = false;
+        size_t prefix_checks = 0, bloom_checks = 0;
+        const auto next = cursor.Next(
+            [&]() -> std::optional<RowRange> {
+                if (pulled) return std::nullopt;
+                pulled = true;
+                return RowRange{0, 4097};
+            },
+            [&](RowRange range, VidMembershipProof proof) {
+                if (proof == VidMembershipProof::PREFIX) {
+                    CHECK(range == (RowRange{0, 4097}));
+                    ++prefix_checks;
+                    return VidMembershipMatch::UNKNOWN;
+                }
+                CHECK(proof == VidMembershipProof::BLOOM && range == (RowRange{0, 2048}));
+                ++bloom_checks;
+                return VidMembershipMatch::NONE;
+            },
+            [](RowRange) { return RowRange{0, 2048}; },
+            [](RowRange, RowRanges&, bool) -> bool { throw std::runtime_error("unexpected probe"); },
+            [](RowRange) { return false; }, [] {}, 2048, 65536,
+            [](RowRange, std::span<const RowRange>) -> RowRange { throw std::runtime_error("unexpected CSR mapping"); },
+            [](RowRange) { return false; });
+        CHECK(!next && prefix_checks == 1 && bloom_checks == 1 && cursor.Exhausted(true));
+    }
+    // A dense first block must not disable later refinement. A completely
+    // dense Bloom-like range, conversely, must remain one count-based range
+    // with a bounded number of probes rather than a CSR range per block.
+    for (bool dense : {false, true}) {
+        constexpr int64_t width = 65536, batch = 2048;
+        VidMembershipRanges cursor(std::pmr::get_default_resource());
+        bool pulled = false;
+        size_t probes = 0, maps = 0;
+        int64_t rows = 0, previous = 0;
+        auto next = [&] {
+            return cursor.Next(
+                [&]() -> std::optional<RowRange> {
+                    if (pulled) return std::nullopt;
+                    pulled = true;
+                    return RowRange{0, width};
+                },
+                [](RowRange, VidMembershipProof) { return VidMembershipMatch::UNKNOWN; }, [](RowRange r) { return r; },
+                [&](RowRange r, RowRanges& out, bool) {
+                    ++probes;
+                    if (dense || r.first < batch) return false;
+                    for (auto v = r.first; v < r.second; ++v)
+                        if (v % 32 == 0) out.emplace_back(v, v + 1);
+                    return true;
+                },
+                [](RowRange) { return true; }, [] {}, batch, 65536,
+                [&](RowRange r, std::span<const RowRange>) {
+                    CHECK(r.first >= previous);
+                    previous = r.second;
+                    ++maps;
+                    return RowRange{r.first * 4, r.second * 4};
+                },
+                [](RowRange) { return true; });
+        };
+        while (auto range = next()) rows += range->second - range->first;
+        CHECK(cursor.Exhausted(true));
+        if (dense) {
+            CHECK(rows == width * 4 && maps == 1 && probes < 10);
+        } else {
+            CHECK(rows == 16128 && probes == 32);
+        }
+    }
+    CHECK(NarrowVidRange(
+              {0, 4096}, 64, [](RowRange r) { return r.second <= 4000 || r.first > 4000; }, [] {}) ==
+          (RowRange{3968, 4032}));
+    std::cout << "4000 runtime membership / CSR physical task comparisons and targeted work bounds passed\n";
+}
+
 int main() {
+    CheckRuntimeMembership();
     CheckPlanningMemory();
     CheckQueueParking();
     CheckPartitionPlanning();
     CheckSelectiveQueue();
     CheckCsrLookahead();
+    CheckKnownPhysicalRange();
     CheckSkewedWork();
     CheckLateGroupGeometry();
     CheckLogicalBudget(1, 1048576, 32, 32);

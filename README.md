@@ -175,8 +175,12 @@ SET graphar_pua_sink_jsonl_file_path = '/path/to/analytics';
 
 These options are read lazily at the first telemetry event (the first graph
 attach or read), so you can `SET` them any time before performing the first
-graph operation. After the first event the settings are fixed for the rest of
-the process; changing them later has no effect.
+graph operation in that connection. Each connection owns its analytics
+tracker and its sink instances. Its effective settings are fixed at its first
+telemetry event. Session-local overrides do not affect other connections;
+database-global defaults follow DuckDB's normal settings scope. The existing JSONL
+protocol and rotation settings are used, with a separate tracker identifier
+and spool stream for each connection.
 
 ## Running tests
 

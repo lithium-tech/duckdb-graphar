@@ -82,16 +82,39 @@ attached GraphAr catalog.
   unordered layouts allow whole vertex partitions to be skipped.
 - Static and runtime JOIN filters supplied by DuckDB are considered at scan
   initialization. Published Bloom and prefix-range filters can further restrict
-  candidate VIDs when applicable. These are conservative restrictions, not a
-  substitute for the JOIN. DuckDB's execution plan determines whether a usable
-  runtime filter is available; `IN (SELECT ...)` does not guarantee exact VID
-  selection at the storage layer.
+  candidate VIDs when applicable. Coarse prefix-range proofs are used independently
+  of fine refinement. On ordered edge scans, sufficiently long uncertain anchor
+  intervals can be probed in vector-sized blocks using DuckDB's native membership
+  filter executor. The planner uses actual CSR lengths and edge-file boundaries
+  within each probed block to decide whether to retain a fragmented selection;
+  complete-file gaps and the remaining fragmentation are assessed separately.
+  Unproductive gaps are filled using already mapped physical coordinates.
+  Small ranges and metadata-only paths avoid fine probes. Coarse prefix proofs
+  do not repeat per-key Bloom statistics evaluation before vector probes.
+  A bounded range that will not be vector-probed can still be rejected by
+  a Bloom statistics proof.
+  Probe spacing increases on unproductive stretches without disabling subsequent coarse pruning or all
+  later probes. Unordered edges use whole-partition pruning. Vertex scans can
+  trim contiguous excluded prefix-range spans before scheduling; the generated
+  VID is already filtered before property data is read. These restrictions are
+  conservative, not a substitute for the JOIN. DuckDB's execution plan determines
+  whether a usable runtime filter is available; `IN (SELECT ...)` does not guarantee
+  exact VID selection at the storage layer.
 - Native pushed-down predicates are evaluated by DuckDB's vectorized filtering
-  machinery. Output-only property data cursors are opened lazily after a window
-  has surviving rows.
+  machinery. Mandatory VID predicates that are exactly satisfied by ordered CSR
+  selection (or vertex range selection) need no residual evaluation. A known
+  singleton anchor in an ordered layout is returned as a constant vector, without
+  decoding that topology column. Output-only property data cursors are opened
+  lazily after a window has surviving rows.
 
-Layout selection uses the VID domain to estimate selectivity, then runtime
-membership and whether the layout is ordered.
+Layout selection considers the candidate VID domains and available adjacency
+layouts. When comparing runtime restrictions, selective unordered layouts or
+competing static constraints, physical coverage is normalized using the actual
+vertex counts (including a common bound for identical vertex types), provably
+excluded spans and the touched whole partitions for unordered layouts. Bounded native membership probes may distinguish
+competing ordered constraints even when their conservative coverage differs;
+unknown selectivity is not treated as a measured density. These comparisons
+are ranking heuristics, not edge cardinality estimates; they do not pre-scan CSR or materialize the JOIN keys.
 With `preserve_insertion_order=true`, batches follow partition, file and
 physical row order within the chosen layout. Use `ORDER BY` to guarantee a
 specific result order across layouts or plans.
@@ -99,7 +122,12 @@ specific result order across layouts or plans.
 Parquet reads use DuckDB's native single-file reader in the executing query
 context. Projected columns are matched by name. Physical row ranges and
 exact-type scalar statistics can exclude whole row groups; decoding within a
-selected group may extend beyond the CSR selection. Floating-point and nested
+selected group may extend beyond the CSR selection. A stable mandatory predicate
+proved `FILTER_ALWAYS_TRUE` over every surviving row group of a physical task
+needs no residual evaluation; columns and groups used only by such predicates
+are omitted from data-reader projections. A `FILTER_TRUE_OR_NULL` result alone
+is not sufficient. Proofs apply only to the same file and task ranges, including
+subdivisions of that task. Floating-point and nested
 statistics are not used for this pruning. For selectively materialized groups,
 the scan can tighten an optional runtime filter on `file_row_group_number`
 as the required physical rows advance. Query results do not depend on whether
@@ -112,7 +140,12 @@ for the pinned DuckDB release. Single-file partition statistics describe ordered
 physical row groups with indices matching `file_row_group_number` when available.
 Pruning and splitting require geometry covering the requested ranges. Native
 batches arrive in increasing physical row order; an empty batch denotes cursor
-exhaustion.
+exhaustion. Published membership expressions are borrowed during the scan;
+planning copies the expressions referencing initialized prefix-range and
+sealed Bloom filter payloads and uses the native conjunctive scan filter
+executor (ordered selections).
+Vector scratch belongs to the executing worker, while a suspended physical
+partition retains only coordinates of the current membership block.
 
 The optional `statistics` value in GraphInfo `extra_info` is a YAML sequence
 of relation-to-column mappings. For example, the value can contain:
@@ -122,19 +155,42 @@ of relation-to-column mappings. For example, the value can contain:
     age:
       min: 0
       max: 120
+      distinct_count: 110
 ```
 
 Integer min/max statistics must conservatively bound all non-NULL values.
-Floating-point YAML bounds are not exported. Files can be split at row-group
+Floating-point YAML bounds are not exported. Optional `distinct_count` is a
+positive signed 64-bit estimate of the number of distinct non-NULL SQL values
+in the full snapshot relation. It can be supplied without min/max. Missing,
+zero or malformed values provide no metadata estimate and do not affect
+nullability or bounds. Keep metadata consistent with the completed snapshot. Schema
+nullability is preserved; for a vertex relation with exactly one scalar
+primary key, its NDV is the vertex count, overriding any metadata estimate.
+Multiple primary flags, list-valued keys and edge primary flags do not imply
+individual column uniqueness. Generated vertex IDs have the
+exact domain `0..N-1` and distinct count `N` for a nonempty vertex relation.
+Generated edge endpoint IDs have conservative bounds from the corresponding
+vertex type; these do not imply that every VID occurs in the edge relation.
+Compatible, narrower YAML endpoint bounds are retained. No endpoint distinct
+count is inferred without explicit metadata. Empty proven domains have no min/max.
+Generated IDs and a sole scalar vertex primary key may initiate vertex-count
+reads using the existing snapshot cache; other property statistics do not read
+count or property files. Endpoint counts reuse the relation's snapshot count
+cache, including ordered/unordered layouts of the same endpoint. For a
+heterogeneous edge with no layout on one side, its vertex-table count provides
+the opposite endpoint bound if that vertex type is present in GraphInfo.
+Files can be split at row-group
 boundaries shared by projected groups when more parallelism is needed; this
 may open output-group metadata before reading their data.
 Arrow reads materialize a projected file table. The explicit CSV topology path
 in `two_hop` uses a streaming DuckDB query with file-level parallelism owned by the outer scan.
 
 Full and selective scans prepare data incrementally. Unfiltered `COUNT(*)` and
-queries without physical projected or predicate columns can use count metadata
-without reading topology or property files. Conservative pruning may read more
-data than exact membership selection.
+queries without physical projected or predicate columns can use counts or CSR
+offsets without reading topology or property files. A metadata-only scan of a
+single anchor can use logical tasks instead of edge-file tasks when fewer tasks
+suffice without reducing available parallelism. Conservative pruning may read
+more data than exact membership selection.
 
 Extension-owned scalable graph state and scan chunks use DuckDB's buffer
 allocator but are not independently spillable. GraphAr SDK and Arrow allocations
@@ -158,12 +214,33 @@ provide MVCC for view DDL. Replacement, alteration and dropping are not supporte
 For transactional view DDL, create views in a regular DuckDB catalog over the
 attached GraphAr tables.
 
-Without edge-count metadata, planning reads the vertex count of the first
-available adjacency layout and its edge count if it has exactly one partition.
-An empty layout has zero edges. For a multi-partition layout, cardinality stays
-unknown until a full layout is counted during execution. DuckDB uses its own
-fallback estimate in that case. Publish declared totals for large graphs to
-give the optimizer an estimate without count-file I/O.
+Without edge-count metadata, planning prefers a layout with fewer vertex
+partitions, reusing available count geometry. An empty layout has zero edges.
+Planning reads at most four edge partition counts per estimation call: a layout
+with at most four unread counts gives an exact physical total, including a layout
+partially populated by earlier scans. Otherwise, sample up to four disjoint
+partition strata from their then-unread vertex coverage. Published counts
+contribute exactly once; only remaining coverage in a stratum is extrapolated
+using that stratum's selected sample and the actual partition width. A fully
+known stratum contributes no extrapolation. Small strata use a weighted draw
+from unread coverage. Larger strata use at most 16 rejection probes; after a
+failed attempt, a bounded walk examines up to 16 further partition indices per
+callback, resuming where it stopped. This fallback selects an unread partition,
+not a uniform random sample. Until a sample is found, the unread contribution
+of that stratum remains unestimated. Selected samples are reused across planning
+calls. A selective scan may change
+the remaining coverage and one sample need not represent a skewed stratum.
+This is a heuristic, not a measured or proven total. A sample with no edges
+and no positive published count leaves
+cardinality unknown, not zero. Estimates are used only for planning; they do
+not provide upper bounds or replace a verified total. Count reads are reused
+by execution and repeated planning for the same snapshot; a later planning call
+can complete the total when the remaining counts fit the read budget. Declared totals
+remain a zero-count-I/O cardinality estimate (generated VID statistics may
+independently require endpoint count metadata). The four-read budget applies
+to one cardinality callback, not to all callbacks of a SQL statement. Completing
+a nearly full layout may still inspect cached partition indices in incomplete
+strata; fully known strata can be skipped without per-partition metadata.
 Catalog storage information (`duckdb_tables().estimated_size`) reports a
 declared or computed total, or NULL when unknown, without initiating reads.
 Counts are emitted through metadata-only scan tasks, preserving pushed predicate
@@ -352,8 +429,11 @@ vertices as roots does not compute all two-hop paths: the second frontier is
 empty after excluding the roots. To compute per-root paths, use an edge
 self-join (see below).
 
-An outer `WHERE` filters the returned edges; it does not change this traversal.
-Use [read_hop_filtered](#read_hop_filtered) for constraints that must affect
+An outer `WHERE` and applicable JOIN filters restrict the returned edges, not
+which root edges contribute neighbors. Output predicates can restrict final-phase
+CSR ranges and avoid materializing rejected rows. If no eligible second-phase
+anchor can lie outside the roots and exclusions, the scan executes one phase
+without constructing a second frontier. Use [read_hop_filtered](#read_hop_filtered) for constraints that must affect
 which neighbors are expanded.
 
 #### Examples
@@ -431,11 +511,17 @@ scalar SQL boolean expression over edge columns, bound once during function
 binding. Subqueries, parameter placeholders, aggregate/window expressions and
 correlated references are not supported inside this expression.
 
-The predicate is evaluated on candidate edges of **both** hops. Only
-qualifying first-hop edges contribute opposite endpoints to the second frontier;
-roots are excluded from that frontier as in `two_hop`.
-An outer `WHERE` is an ordinary result filter and does not
-change which vertices are expanded, independently of optimizer pushdown.
+The predicate applies to candidate edges of **both** hops. Only qualifying
+first-hop edges contribute opposite endpoints to the second frontier; roots are
+excluded from that frontier as in `two_hop`. Safe anchor VID restrictions narrow
+the frontier before CSR mapping; conservative restrictions retain their residual
+predicates. A constant TRUE uses unfiltered traversal; constant FALSE or SQL NULL
+returns no edges after root validation.
+An outer `WHERE` is an ordinary result filter and does not change which vertices
+are expanded. Root neighbors are recorded before output filtering and before
+reading output-only properties. Final-phase output pruning and phase elimination
+do not suppress evaluations of a potentially throwing or volatile traversal
+predicate.
 
 Omitting `edge_filter` or setting it to `NULL` is a binding error. Use
 `read_hop` for an unfiltered traversal.

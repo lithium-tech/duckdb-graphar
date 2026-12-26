@@ -12,18 +12,12 @@
 #include "functions/table/two_hop.hpp"
 #include "storage/graphar_storage.hpp"
 
-#include <arrow/filesystem/filesystem.h>
 #include <arrow/filesystem/s3fs.h>
 
-#include <duckdb/common/exception.hpp>
 #include <duckdb/function/scalar_function.hpp>
 #include <duckdb/main/config.hpp>
 
 #include <graphar/filesystem.h>
-
-#include <cstdlib>
-#include <filesystem>
-#include <mutex>
 
 namespace duckdb {
 
@@ -31,45 +25,6 @@ inline void QuackScalarFun(DataChunk& args, ExpressionState& state, Vector& resu
     auto& name_vector = args.data[0];
     UnaryExecutor::Execute<string_t, string_t>(name_vector, result, args.size(), [&](string_t name) {
         return StringVector::AddString(result, "DuckDB_Graphar " + name.GetString() + " 🐥");
-    });
-}
-
-static void ConfigureArrowFileSystemCaCertificates() {
-    static std::once_flag once;
-
-    std::call_once(once, [] {
-        arrow::fs::FileSystemGlobalOptions options;
-        for (const char* name : {"AWS_CA_BUNDLE", "SSL_CERT_FILE", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE"}) {
-            const char* value = std::getenv(name);
-            if (!value || !*value) {
-                continue;
-            }
-            std::error_code ec;
-            if (std::filesystem::is_directory(value, ec)) {
-                options.tls_ca_dir_path = value;
-            } else {
-                options.tls_ca_file_path = value;
-            }
-            break;
-        }
-
-        if (options.tls_ca_dir_path.empty()) {
-            if (const char* dir = std::getenv("SSL_CERT_DIR"); dir && *dir) {
-                std::error_code ec;
-                if (std::filesystem::is_directory(dir, ec)) {
-                    options.tls_ca_dir_path = dir;
-                }
-            }
-        }
-
-        if (options.tls_ca_file_path.empty() && options.tls_ca_dir_path.empty()) {
-            return;
-        }
-
-        const auto status = arrow::fs::Initialize(options);
-        if (!status.ok()) {
-            throw IOException("Failed to configure Arrow TLS: %s", status.ToString());
-        }
     });
 }
 
@@ -85,8 +40,6 @@ static void FinalizeGrapharS3(DataChunk& args, ExpressionState& state, Vector& r
 }
 
 static void LoadInternal(ExtensionLoader& loader) {
-    ConfigureArrowFileSystemCaCertificates();
-
     auto& config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 
     config.AddExtensionOption("graphar_time_logging", "Enable time logging for GraphAr requests.", LogicalType::BOOLEAN,
