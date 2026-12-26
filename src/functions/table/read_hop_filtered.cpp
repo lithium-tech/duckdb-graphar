@@ -99,7 +99,6 @@ void ReadHopFiltered::SetTableFunctionParamsCommon(TableFunction& fun) {
     fun.init_global = InitWrapper;
     fun.init_local = InitLocal;
     graphar_scan::HopScanGlobal::SetCommonParameters(fun);
-    fun.filter_pushdown = false;
     fun.GetSignature().AddKeywordOnly("edge_filter", LogicalType::VARCHAR, Value());
 }
 
@@ -123,13 +122,13 @@ unique_ptr<GlobalTableFunctionState> ReadHopFiltered::InitWrapper(ClientContext&
     EmitScanEvent(context, bind);
     return make_uniq<graphar_scan::HopScanGlobal>(
         context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.GetCounts(), bind.GetVids(),
-        bind.GetExcludedVids(), bind.GetFlattenPropTypes(), bind.GetFlattenPropNames(), input.column_ids,
-        bind.predicate_columns, bind.predicate.get());
+        bind.GetExcludedVids(), bind.GetFlattenPropTypes(), bind.GetFlattenPropNames(), input, bind.predicate_columns,
+        bind.predicate.get());
 }
 
 unique_ptr<LocalTableFunctionState> ReadHopFiltered::InitLocal(ExecutionContext& context, TableFunctionInitInput&,
                                                                GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
+    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>().Layout());
 }
 
 void ReadHopFiltered::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {

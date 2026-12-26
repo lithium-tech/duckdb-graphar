@@ -46,6 +46,42 @@ std::optional<std::pair<int64_t, int64_t>> ValidateStats(const std::string& min_
 
 }  // namespace
 
+unique_ptr<BaseStatistics> ReadBindData::GetStatistics(ClientContext& context, column_t column_index) const {
+    if (column_index >= column_stats.size()) return nullptr;
+    const auto is_vertex = std::holds_alternative<std::shared_ptr<graphar::VertexInfo>>(type_info);
+    const auto& type = flatten_prop_types[column_index];
+    auto column = column_stats[column_index];
+    if (column_index >= (is_vertex ? 1U : 2U)) return column.ToStatistics(type);
+
+    // Only generated VID columns have a format-defined domain. Property
+    // statistics must not initiate vertex-count I/O or inherit VID uniqueness.
+    std::optional<int64_t> count;
+    if (is_vertex) {
+        count = counts->VertexCount(context);
+    } else if (counts->KnownTotal(true) == 0) {
+        count = 0;
+    } else {
+        count = counts->VertexCount(context, *graph_info, column_index == 0);
+    }
+    if (!count) return column.ToStatistics(type);
+    if (*count == 0) {
+        column.min_max.reset();
+        auto stats = column.ToStatistics(type);
+        stats->Set(StatsInfo::CANNOT_HAVE_VALID_VALUES);
+        return stats;
+    }
+    auto lower = int64_t{0};
+    auto upper = *count - 1;
+    if (!is_vertex && column.min_max && column.min_max->second >= lower && column.min_max->first <= upper) {
+        lower = std::max(lower, column.min_max->first);
+        upper = std::min(upper, column.min_max->second);
+    }
+    column.min_max = std::pair{lower, upper};
+    auto stats = column.ToStatistics(type);
+    if (is_vertex) stats->SetDistinctCount(static_cast<idx_t>(*count));
+    return stats;
+}
+
 void ReadBindData::LoadStatistics() {
     const auto& extra_info = graph_info->GetExtraInfo();
     const auto statistics = extra_info.find("statistics");

@@ -74,7 +74,7 @@ unique_ptr<GlobalTableFunctionState> ReadEdges::InitScan(ClientContext& context,
     const auto& bind = input.bind_data->Cast<ReadBindData>();
     const auto& edge = std::get<std::shared_ptr<graphar::EdgeInfo>>(bind.type_info);
     EmitScanEvent(context, bind);
-    auto spec = graphar_scan::BuildEdgeScanSpec(context, *edge, input);
+    auto spec = graphar_scan::BuildEdgeScanSpec(context, *edge, *bind.counts, input);
     return make_uniq<graphar_scan::EdgeTableScanGlobal>(context, edge, bind.graph_info->GetPrefix(),
                                                         bind.flatten_prop_types, bind.flatten_prop_names, bind.counts,
                                                         std::move(spec));

@@ -35,7 +35,7 @@ struct MockTableFunctionBindInput {
 template <typename FileTypeTag> 
 class TableFunctionsFixture: public BasicGrapharFixture<FileTypeTag> {
 protected:
-    // Trial graph: single connected component (vertices 1-5)
+    // Trial graph: component on vertices 1-5 and isolated vertex 0
     std::string path_trial_graph;
     std::string path_edges_trial_graph;
     std::string folder_trial_graph;
@@ -65,6 +65,7 @@ public:
                         VERTEX_LABEL, 1024, 
                         { PropertySchema("hash_phone_no", "int32", false, true) }, 
                         {
+                            {0, {{"hash_phone_no", int32_t{0}}}},
                             {1, {{"hash_phone_no", int32_t{10}}}}, 
                             {2, {{"hash_phone_no", int32_t{20}}}}, 
                             {3, {{"hash_phone_no", int32_t{30}}}}, 
@@ -86,7 +87,7 @@ public:
                             {3, 5}, 
                             {4, 5}
                         },
-                        5
+                        6
                     )
                 }
             )
@@ -108,6 +109,7 @@ public:
                             PropertySchema("last_name", "string", false, false)
                         }, 
                         {
+                            {0, {{"hash_phone_no", int32_t{0}}, {"first_name", std::string{"Isolated"}}, {"last_name", std::string{"Vertex"}}}},
                             {1, {{"hash_phone_no", int32_t{10}}, {"first_name", std::string{"Emily"}}, {"last_name", std::string{"Johnson"}}}}, 
                             {2, {{"hash_phone_no", int32_t{20}}, {"first_name", std::string{"James"}}, {"last_name", std::string{"Wilson"}}}}, 
                             {3, {{"hash_phone_no", int32_t{30}}, {"first_name", std::string{"Olivia"}}, {"last_name", std::string{"Brown"}}}}, 
@@ -132,7 +134,7 @@ public:
                             {3, 5, {{"friend_score", int32_t{1}}, {"created_at", std::string{"2021-01-01"}}, {"tmp_", float{0.1}}}}, 
                             {4, 5, {{"friend_score", int32_t{1}}, {"created_at", std::string{"2021-01-01"}}, {"tmp_", float{0.1}}}}
                         },
-                        5
+                        6
                     )
                 }
             )

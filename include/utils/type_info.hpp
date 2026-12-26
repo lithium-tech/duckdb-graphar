@@ -33,16 +33,24 @@ inline const graphar::PropertyGroupVector& GetPropertyGroups(const TypeInfoPtr& 
 }
 
 // Counts belong to a read-only GraphAr snapshot, not to a process-wide path cache.
+// The lock protects publication of completed counts, never filesystem I/O.
 class GraphArCounts {
-    struct CountEntry {
-        std::once_flag once;
-        int64_t value = 0;
+    static constexpr int64_t sample_budget = 4;
+
+    struct Stratum {
+        int64_t end = 0;  // exclusive partition index
+        int64_t loaded_vertices = 0;
+        int64_t sample = -1;
+        int64_t next_probe = -1;  // continuation after a failed rejection sample
     };
+
     struct LayoutCounts {
         explicit LayoutCounts(std::pmr::memory_resource* memory) : edges(memory) {}
-        CountEntry vertices;
-        std::pmr::unordered_map<int64_t, CountEntry> edges;
+        std::optional<int64_t> vertices;
+        std::pmr::unordered_map<int64_t, int64_t> edges;
         int64_t partitions = 0;
+        int64_t width = 0;
+        Stratum strata[sample_budget];
         int64_t loaded = 0;
         int64_t rows = 0;
     };
@@ -78,16 +86,19 @@ public:
     static int64_t ReadVertexCount(ClientContext& context, const std::shared_ptr<graphar::VertexInfo>& vertex,
                                    std::string prefix);
     int64_t VertexCount(ClientContext& context);
-    std::optional<int64_t> KnownTotal();
-    // Total and whether it is exact (computed from a complete layout).
-    // At most one layout vertex count and one partition edge count during cold planning.
+    // Endpoint domain for a full edge relation, not its observed distinct count.
+    std::optional<int64_t> VertexCount(ClientContext& context, const graphar::GraphInfo& graph, bool source);
+    std::optional<int64_t> KnownTotal(bool verified_only = false);
+    // Planning estimate and whether it is exact (computed from a complete layout).
+    // Bounded count sampling reuses snapshot counts; estimates never replace the physical total.
     std::pair<std::optional<int64_t>, bool> EdgeTotal(ClientContext& context);
 
 private:
     TypeInfoPtr info;
     std::string prefix;
     std::mutex lock;
-    CountEntry vertices;
+    // Vertex relations and homogeneous edges use slot zero; heterogeneous edges use both.
+    std::optional<int64_t> vertices[2];
     std::optional<int64_t> total;
     bool total_verified = false;
     graphar_scan::ScanMemoryResource memory;

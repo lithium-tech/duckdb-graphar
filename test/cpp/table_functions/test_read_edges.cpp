@@ -13,10 +13,12 @@
 #include <duckdb/parallel/thread_context.hpp>
 #include <duckdb/storage/statistics/node_statistics.hpp>
 
+#include <array>
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
 #include <limits>
+#include <random>
 
 using namespace duckdb;
 using namespace graphar;
@@ -244,7 +246,19 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
             REQUIRE(NumericStats::Min(*attached).GetValue<int64_t>() == 0);
             REQUIRE(NumericStats::Max(*attached).GetValue<int64_t>() == max);
             if (is_vertex) {
-                REQUIRE_FALSE(NumericStats::HasMinMax(*entry->Cast<GraphArTableEntry>().GetStatistics(context, 0)));
+                const auto vid = entry->Cast<GraphArTableEntry>().GetStatistics(context, 0);
+                REQUIRE(NumericStats::HasMinMax(*vid));
+                REQUIRE(NumericStats::Min(*vid).GetValue<int64_t>() == 0);
+                REQUIRE(NumericStats::Max(*vid).GetValue<int64_t>() == 3);
+                REQUIRE(vid->GetDistinctCount() == 4);
+                REQUIRE_FALSE(vid->CanHaveNull());
+            } else {
+                REQUIRE(attached->GetDistinctCount() == 0);
+                const auto dst = entry->Cast<GraphArTableEntry>().GetStatistics(context, 1);
+                REQUIRE(NumericStats::HasMinMax(*dst));
+                REQUIRE(NumericStats::Min(*dst).GetValue<int64_t>() == 0);
+                REQUIRE(NumericStats::Max(*dst).GetValue<int64_t>() == 3);
+                REQUIRE(dst->GetDistinctCount() == 0);
             }
 
             vector<Value> inputs{Value(path)};
@@ -262,6 +276,12 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
             REQUIRE(NumericStats::HasMinMax(*direct));
             REQUIRE(NumericStats::Min(*direct).GetValue<int64_t>() == 0);
             REQUIRE(NumericStats::Max(*direct).GetValue<int64_t>() == max);
+            const auto vid = function.statistics(context, direct_bind.get(), is_vertex ? 0 : 1);
+            REQUIRE(NumericStats::HasMinMax(*vid));
+            REQUIRE(NumericStats::Min(*vid).GetValue<int64_t>() == 0);
+            REQUIRE(NumericStats::Max(*vid).GetValue<int64_t>() == 3);
+            REQUIRE(vid->GetDistinctCount() == (is_vertex ? 4 : 0));
+            REQUIRE_FALSE(vid->CanHaveNull());
         }
         ReadBindData bind(context);
         ReadEdges::SetBindData(graph, edge, bind);
@@ -341,8 +361,168 @@ TEST_CASE ("Statistics match their relations", "[read_edges][metadata]") {
     ReadBindData unique_bind(Allocator::DefaultAllocator());
     ReadEdges::SetBindData(unique_graph, edge, unique_bind);
     unique_bind.LoadStatistics();
-    const auto weight = unique_bind.GetStatistics(2);
+    DuckDB db(nullptr);
+    Connection conn(db);
+    const auto weight = unique_bind.GetStatistics(*conn.context, 2);
     REQUIRE(NumericStats::HasMinMax(*weight));
     REQUIRE(NumericStats::Min(*weight).GetValue<int64_t>() == 20);
     REQUIRE(NumericStats::Max(*weight).GetValue<int64_t>() == 20);
+}
+
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Edge estimates sample unread coverage within each stratum",
+                 "[read_edges][metadata]") {
+    constexpr auto adjacency = AdjListType::ordered_by_source;
+    constexpr int64_t n = 15;  // eight partitions, the last has one vertex
+    std::vector<VertexData> vertices;
+    for (int64_t vid = 0; vid < n; ++vid) {
+        vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
+    }
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    for (int scenario = 0; scenario < 3; ++scenario) {
+        CAPTURE(scenario);
+        std::vector<EdgeData> edges;
+        for (int64_t vid = 0; vid < n; ++vid) {
+            const auto partition = vid / 2;
+            const bool high = scenario == 0 ? partition < 2 : scenario == 1 ? partition >= 2 : partition == 0;
+            for (int64_t j = 0; j < (high ? 32 : 1); ++j) edges.emplace_back(vid, (vid + j) % n);
+        }
+        EdgesSchema schema("Person", "knows", "Person", 256, true, {}, edges, n);
+        schema.adjacency_types = {adjacency};
+        const auto folder =
+            CreateTestGraph("stratified", {{"Person", 2, {{"id", "int64", false, true}}, vertices}}, {schema});
+        const auto loaded = GraphInfo::Load(folder + "/stratified.graph.yaml");
+        REQUIRE_FALSE(loaded.has_error());
+        const auto graph = loaded.value();
+        const auto edge = graph->GetEdgeInfo("Person", "knows", "Person");
+        conn.context->RunFunctionInTransaction([&] {
+            auto& context = *conn.context;
+            ReadBindData bind(context);
+            ReadEdges::SetBindData(graph, edge, bind);
+            GraphArCounts::Reader reader(context, bind.GetCounts());
+            // The cached first stratum is either entirely known, with very
+            // different degree from the remainder, or only its high-degree
+            // partition is known. The unread sample must exclude that partition.
+            reader.EdgeCount(adjacency, 0);
+            if (scenario != 2) reader.EdgeCount(adjacency, 1);
+            const auto estimate = ReadEdges::Cardinality(context, &bind);
+            REQUIRE(estimate->has_estimated_cardinality);
+            REQUIRE(estimate->estimated_cardinality == static_cast<idx_t>(edges.size()));
+            REQUIRE_FALSE(estimate->has_max_cardinality);
+            REQUIRE_FALSE(bind.GetCounts().KnownTotal());
+            const auto exact = ReadEdges::Cardinality(context, &bind);
+            REQUIRE(exact->has_max_cardinality);
+            REQUIRE(exact->max_cardinality == static_cast<idx_t>(edges.size()));
+            REQUIRE(exact->estimated_cardinality == exact->max_cardinality);
+        });
+    }
+}
+
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Edge sampling progresses after a failed rejection draw",
+                 "[read_edges][metadata]") {
+    constexpr auto adjacency = AdjListType::ordered_by_source;
+    constexpr int64_t stratum_size = 40;
+    constexpr int64_t n = 4 * stratum_size;
+    std::vector<VertexData> vertices;
+    std::vector<EdgeData> edges;
+    for (int64_t vid = 0; vid < n; ++vid) {
+        vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
+        edges.emplace_back(vid, (vid + 1) % n);
+    }
+    EdgesSchema schema("Person", "knows", "Person", 8, true, {}, edges, n);
+    schema.adjacency_types = {adjacency};
+    const auto folder =
+        CreateTestGraph("sampling_progress", {{"Person", 1, {{"id", "int64", false, true}}, vertices}}, {schema});
+    const auto loaded = GraphInfo::Load(folder + "/sampling_progress.graph.yaml");
+    REQUIRE_FALSE(loaded.has_error());
+    const auto graph = loaded.value();
+    const auto edge = graph->GetEdgeInfo("Person", "knows", "Person");
+    // Construct an adversarial cache for the actual fixture path and RNG.
+    // Five unread partitions are beyond the first fallback window and outside
+    // all 16 rejection draws, regardless of the Boost/STL implementation.
+    auto seed = boost::hash<std::string>{}(graph->GetPrefix());
+    boost::hash_combine(seed, edge->GetSrcType());
+    boost::hash_combine(seed, edge->GetEdgeType());
+    boost::hash_combine(seed, edge->GetDstType());
+    boost::hash_combine(seed, static_cast<int>(adjacency));
+    std::minstd_rand rng(seed);
+    std::uniform_int_distribution<int64_t> draw(0, stratum_size - 1);
+    std::array<bool, stratum_size> probed{}, unread{};
+    for (int i = 0; i < 16; ++i) probed[draw(rng)] = true;
+    int missing = 0;
+    for (int64_t chunk = stratum_size - 1; chunk >= 16 && missing < 5; --chunk) {
+        if (probed[chunk]) continue;
+        unread[chunk] = true;
+        ++missing;
+    }
+    REQUIRE(missing == 5);
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    conn.context->RunFunctionInTransaction([&] {
+        auto& context = *conn.context;
+        ReadBindData bind(context);
+        ReadEdges::SetBindData(graph, edge, bind);
+        auto& counts = bind.GetCounts();
+        GraphArCounts::Reader reader(context, counts);
+        for (int64_t chunk = 0; chunk < n; ++chunk) {
+            if (chunk < stratum_size && unread[chunk]) continue;
+            REQUIRE(reader.EdgeCount(adjacency, chunk) == 1);
+        }
+        // First callback exhausts rejection and the first fallback window.
+        // The next two windows cover the rest of the incomplete stratum.
+        auto estimate = ReadEdges::Cardinality(context, &bind);
+        REQUIRE(estimate->has_estimated_cardinality);
+        REQUIRE_FALSE(estimate->has_max_cardinality);
+        REQUIRE(estimate->estimated_cardinality == static_cast<idx_t>(n - missing));
+        for (int i = 0; i < 2 && estimate->estimated_cardinality != static_cast<idx_t>(n); ++i) {
+            estimate = ReadEdges::Cardinality(context, &bind);
+            REQUIRE(estimate->has_estimated_cardinality);
+            REQUIRE_FALSE(estimate->has_max_cardinality);
+        }
+        REQUIRE(estimate->estimated_cardinality == static_cast<idx_t>(n));
+        REQUIRE_FALSE(counts.KnownTotal());
+        // One newly sampled partition leaves four unread counts; the next
+        // call can publish the verified total via the existing exact path.
+        const auto exact = ReadEdges::Cardinality(context, &bind);
+        REQUIRE(exact->has_max_cardinality);
+        REQUIRE(exact->max_cardinality == static_cast<idx_t>(n));
+        REQUIRE(exact->estimated_cardinality == static_cast<idx_t>(n));
+        REQUIRE(counts.KnownTotal(true) == n);
+    });
+}
+
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Generated endpoint statistics use heterogeneous vertex domains",
+                 "[read_edges][metadata]") {
+    constexpr auto adjacency = AdjListType::ordered_by_source;
+    const std::vector<VertexData> src = {
+        {0, {{"id", int64_t{10}}}}, {1, {{"id", int64_t{20}}}}, {2, {{"id", int64_t{30}}}}};
+    const std::vector<VertexData> dst = {{0, {{"id", int64_t{10}}}}};
+    EdgesSchema schema("A", "k", "B", 8, true, {}, {{0, 0}, {2, 0}, {2, 0}}, 3);
+    schema.adjacency_types = {adjacency};
+    const auto folder = CreateTestGraph(
+        "vid_domains", {{"A", 2, {{"id", "int64", false, true}}, src}, {"B", 2, {{"id", "int64", false, true}}, dst}},
+        {schema});
+    const auto loaded = GraphInfo::Load(folder + "/vid_domains.graph.yaml");
+    REQUIRE_FALSE(loaded.has_error());
+    const auto graph = loaded.value();
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    conn.context->RunFunctionInTransaction([&] {
+        auto& context = *conn.context;
+        ReadBindData bind(context);
+        ReadEdges::SetBindData(graph, graph->GetEdgeInfo("A", "k", "B"), bind);
+        for (column_t column = 0; column < 2; ++column) {
+            const auto stats = bind.GetStatistics(context, column);
+            REQUIRE_FALSE(stats->CanHaveNull());
+            REQUIRE(NumericStats::HasMinMax(*stats));
+            REQUIRE(NumericStats::Min(*stats).GetValue<int64_t>() == 0);
+            REQUIRE(NumericStats::Max(*stats).GetValue<int64_t>() == (column == 0 ? 2 : 0));
+            REQUIRE(stats->GetDistinctCount() == 0);
+        }
+        REQUIRE_FALSE(bind.GetCounts().KnownTotal());
+        ReadBindData vertex(context);
+        ReadVertices::SetBindData(graph, graph->GetVertexInfo("B"), vertex);
+        const auto stats = vertex.GetStatistics(context, 0);
+        REQUIRE(NumericStats::HasMinMax(*stats));
+        REQUIRE(NumericStats::Min(*stats).GetValue<int64_t>() == 0);
+        REQUIRE(NumericStats::Max(*stats).GetValue<int64_t>() == 0);
+        REQUIRE(stats->GetDistinctCount() == 1);
+    });
 }

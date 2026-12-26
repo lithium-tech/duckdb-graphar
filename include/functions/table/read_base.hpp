@@ -74,10 +74,7 @@ public:
     GraphArCounts& GetCounts() const { return *counts; }
     const TypeInfoPtr& GetTypeInfo() const { return type_info; }
 
-    unique_ptr<BaseStatistics> GetStatistics(column_t column_index) const {
-        if (column_index >= column_stats.size()) return nullptr;
-        return column_stats[column_index].ToStatistics(flatten_prop_types[column_index]);
-    }
+    unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, column_t column_index) const;
 
     void LoadStatistics();
     static void LoadStatistics(const std::string& yaml, const std::unordered_map<std::string, ReadBindData*>& bindings);
@@ -152,9 +149,9 @@ public:
         bind_data.graph_info = std::move(graph_info);
     }
 
-    static unique_ptr<BaseStatistics> GetStatistics(ClientContext&, const FunctionData* bind_data,
+    static unique_ptr<BaseStatistics> GetStatistics(ClientContext& context, const FunctionData* bind_data,
                                                     column_t column_index) {
-        return bind_data->Cast<ReadBindData>().GetStatistics(column_index);
+        return bind_data->Cast<ReadBindData>().GetStatistics(context, column_index);
     }
 
     static void EmitScanEvent(ClientContext& context, const ReadBindData& bind_data) noexcept {

@@ -51,12 +51,12 @@ unique_ptr<GlobalTableFunctionState> TwoHop::Init(ClientContext& context, TableF
     return make_uniq<graphar_scan::HopScanGlobal>(
         context, bind.edge_info, bind.GetGraphInfo()->GetPrefix(), bind.Adjacency(), bind.GetCounts(), bind.GetVids(),
         bind.GetExcludedVids(), vector<LogicalType>{LogicalType::BIGINT, LogicalType::BIGINT},
-        vector<std::string>{SRC_GID_COLUMN, DST_GID_COLUMN}, input.column_ids, vector<column_t>{}, nullptr, true);
+        vector<std::string>{SRC_GID_COLUMN, DST_GID_COLUMN}, input, vector<column_t>{}, nullptr, true);
 }
 
 unique_ptr<LocalTableFunctionState> TwoHop::InitLocal(ExecutionContext& context, TableFunctionInitInput&,
                                                       GlobalTableFunctionState* global) {
-    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>());
+    return make_uniq<graphar_scan::GraphScanLocal>(context, global->Cast<graphar_scan::HopScanGlobal>().Layout());
 }
 
 void TwoHop::Execute(ClientContext& context, TableFunctionInput& input, DataChunk& output) {

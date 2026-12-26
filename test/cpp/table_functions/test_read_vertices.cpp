@@ -65,7 +65,7 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadVertices Bind and Execute 
     }
 
     INFO("Checking results");
-    REQUIRE(res.size() == 5);
+    REQUIRE(res.size() == 6);
     REQUIRE(res.ColumnCount() == 2);
     lstate.reset();
     gstate.reset();

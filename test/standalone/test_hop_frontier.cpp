@@ -1,6 +1,7 @@
 #include "readers/adjacency_frontier.hpp"
 #include "readers/adjacency_parents.hpp"
 #include "readers/adjacency_ranges.hpp"
+#include "readers/vid_ranges.hpp"
 #include "tracking_memory.hpp"
 
 #include <barrier>
@@ -261,6 +262,47 @@ static void CheckRangeCompletion() {
     CHECK(sparse_cursor.Exhausted());
 }
 
+static void CheckIntersectionCancellation() {
+    // One dense producer range can yield many disjoint selections, none of
+    // which has an edge. A physical acquisition must remain interruptible.
+    constexpr int64_t count = 100000;
+    RowRanges intervals;
+    for (int64_t i = 0; i < count; ++i) intervals.emplace_back(2 * i, 2 * i + 1);
+    VidRanges domain(std::move(intervals));
+    VidRangeIntersection intersection;
+    PhysicalPartition partition(0, 1024, std::pmr::get_default_resource());
+    size_t pulls = 0, checks = 0, consumed = 0;
+    struct Cancelled {};
+    auto pull = [&]() -> std::optional<RowRange> {
+        if (++pulls == 1) return RowRange{0, 2 * count};
+        return std::nullopt;
+    };
+    bool interrupted = false;
+    try {
+        partition.NextFile([&](RowRange& physical) {
+            auto selected = intersection.Next(pull, 0, domain, [&] {
+                if (++checks == 2048) throw Cancelled{};
+            });
+            if (!selected) return false;
+            ++consumed;
+            physical = {0, 0};  // zero-degree CSR ranges
+            return true;
+        });
+    } catch (const Cancelled&) {
+        interrupted = true;
+    }
+    CHECK(interrupted && pulls == 1 && consumed < count);
+
+    // The full-domain path delegates interruption to the producer, without
+    // a second periodic-check loop on unfiltered traversal.
+    VidRangeIntersection unfiltered;
+    pulls = checks = 0;
+    auto full = VidRanges::Full();
+    CHECK(unfiltered.Next(pull, 0, full, [&] { ++checks; }) == RowRange(0, 2 * count));
+    CHECK(!unfiltered.Next(pull, 0, full, [&] { ++checks; }));
+    CHECK(pulls == 2 && checks == 0);
+}
+
 static void CheckDomainCoverage() {
     for (uint64_t width : {uint64_t{1}, uint64_t{63}, uint64_t{64}, uint64_t{65}, uint64_t{1024}}) {
         const auto domain = width * 2 + 1;
@@ -282,6 +324,7 @@ int main() {
     CheckConcurrentMerge();
     CheckPhaseBarrier();
     CheckDomainCoverage();
+    CheckIntersectionCancellation();
     CheckRangeCompletion();
     std::mt19937_64 rng(0x484f505343414eULL);
     for (int trial = 0; trial < 1000; ++trial) {
@@ -360,10 +403,40 @@ int main() {
                 if (!excluded.contains(v)) root_set.insert(v);
             }
         }
+        // Independently vary traversal and result VID constraints. This exercises
+        // phase elimination, including coverage by roots plus exclusions, and
+        // the production range intersection before CSR mapping.
+        auto make_domain = [&]() {
+            if (rng() % 3 == 0) return VidRanges::Full();
+            RowRanges ranges;
+            for (int64_t v = 0; v < n; ++v) {
+                if (rng() % 3 == 0) ranges.emplace_back(v, v + 1);
+            }
+            return VidRanges(std::move(ranges));
+        };
+        const auto root_domain = make_domain();
+        const auto output_domain = make_domain();
+        auto second_domain = root_domain.Copy(std::pmr::get_default_resource());
+        second_domain.Intersect(output_domain.Copy(std::pmr::get_default_resource()));
+        const auto required = second_domain.CountWithin(n);
+        const auto covered = roots.CountInRanges(second_domain.Ranges(), n, [] {}) +
+                             mask.CountInRanges(second_domain.Ranges(), n, [] {});
+        uint64_t expected_covered = 0;
+        for (int64_t v = 0; v < n; ++v) {
+            if (second_domain.Intersects(v, v + 1) && (root_set.contains(v) || excluded.contains(v)))
+                ++expected_covered;
+        }
+        CHECK(covered == expected_covered);
+        const bool single_phase = covered == required;
         const auto threshold = static_cast<int64_t>(rng() % 6);
+        const auto output_threshold = static_cast<int64_t>(rng() % 6);
         auto passes = [&](const Edge& e) { return std::get<2>(e) >= threshold && !mask.Contains(to(e)); };
+        auto output_passes = [&](const Edge& e) {
+            return output_domain.Intersects(from(e), from(e) + 1) && std::get<2>(e) >= output_threshold;
+        };
         auto eligible = [&](const Edge& e) {
-            return std::get<2>(e) >= threshold && !excluded.contains(from(e)) && !excluded.contains(to(e));
+            return std::get<2>(e) >= threshold && !excluded.contains(from(e)) && !excluded.contains(to(e)) &&
+                   root_domain.Intersects(from(e), from(e) + 1);
         };
         std::multiset<Edge> got, wanted;
         auto expand = [&](ChunkFrontier& f, bool first) {
@@ -371,10 +444,17 @@ int main() {
             // Use the production resumable cursors, including destructive frontier reservation.
             auto plan_chunk = [&](uint64_t chunk, ChunkVertices::RangeCursor vids) {
                 PhysicalPartition files(chunk, edge_size, std::pmr::get_default_resource());
+                VidRangeIntersection intersection;
+                const auto base = static_cast<int64_t>(chunk * vertex_size);
                 auto pull = [&](RowRange& physical) {
-                    auto range = vids.Next([] {});
+                    auto range = intersection.Next(
+                        [&]() -> std::optional<RowRange> {
+                            auto next = vids.Next([] {});
+                            if (!next) return std::nullopt;
+                            return RowRange{static_cast<int64_t>(next->first), static_cast<int64_t>(next->second)};
+                        },
+                        base, first && !single_phase ? root_domain : second_domain, [] {});
                     if (!range) return false;
-                    const auto base = chunk * vertex_size;
                     physical = {offsets.at(base + range->first).first, offsets.at(base + range->second - 1).second};
                     return true;
                 };
@@ -408,24 +488,26 @@ int main() {
                             for (auto r = lo; r < hi; ++r) {
                                 const auto& e = file.at(base + pos + r);
                                 if (!passes(e)) continue;
-                                got.insert(e);
-                                if (first) CHECK(insert.Insert(to(e)));
+                                if (first && !single_phase) CHECK(insert.Insert(to(e)));
+                                if (output_passes(e)) got.insert(e);
                             }
                         });
                         pos = end;
                     }
                 }
-                if (first) next.Merge(std::move(local), [] {});
+                if (first && !single_phase) next.Merge(std::move(local), [] {});
             }
         };
         expand(roots, true);
-        next.Exclude(roots, [] {});
-        expand(next, false);
+        if (!single_phase) {
+            next.Exclude(roots, [] {});
+            expand(next, false);
+        }
         auto expanded = root_set;
         for (const auto& e : all)
             if (root_set.contains(from(e)) && eligible(e)) expanded.insert(to(e));
         for (const auto& e : all)
-            if (expanded.contains(from(e)) && eligible(e)) wanted.insert(e);
+            if (expanded.contains(from(e)) && eligible(e) && output_passes(e)) wanted.insert(e);
         CHECK(got == wanted);
     }
     // Explicitly exercise all four sparse/dense combinations and complete exclusion.
@@ -505,6 +587,6 @@ int main() {
         }
     }
     CHECK(consumed == high_expected && high.Empty());
-    std::cout << "1000 frontier layouts, 2000 directed/reversed and masked two-hop graphs, "
+    std::cout << "1000 frontier layouts, 2000 directed/reversed predicate-aware two-hop graphs, "
                  "and sparse/dense range, set and consumption boundaries passed\n";
 }

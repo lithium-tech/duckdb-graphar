@@ -1,15 +1,22 @@
 #include "basic_graphar_fixture.hpp"
 #include "functions/table/read_edges.hpp"
+#include "readers/adjacency_scan.hpp"
+#include "readers/edge_table_scan.hpp"
 #include "readers/native_parquet_scan.hpp"
 #include "readers/offset_reader.hpp"
 
+#include <duckdb/common/vector_operations/vector_operations.hpp>
 #include <duckdb/common/vector_size.hpp>
+#include <duckdb/execution/execution_context.hpp>
 #include <duckdb/main/extension_helper.hpp>
 #include <duckdb/main/query_profiler.hpp>
+#include <duckdb/parallel/thread_context.hpp>
 #include <duckdb/parser/parsed_data/create_scalar_function_info.hpp>
 
 #include <graphar/filesystem.h>
 #include <graphar/writer_util.h>
+
+#include <boost/json/parse.hpp>
 
 #include <algorithm>
 #include <array>
@@ -18,7 +25,10 @@
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <map>
+#include <tuple>
 #include <type_traits>
 
 TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserves edge multisets",
@@ -190,6 +200,48 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Chunk-oriented hop scan preserve
             check("SELECT label FROM read_hop" + arguments, "label", "true");
             check("SELECT label FROM read_hop_filtered" + with_filter(predicate), "label", predicate);
             check("SELECT weight FROM read_hop_filtered" + with_filter("true"), "weight", "true");
+            // WHERE and JOIN must preserve neighbors reached through root rows
+            // that are rejected from the result. Check the edge multiset, not
+            // a particular optimizer plan or splitting heuristic.
+            const std::string neighborhood =
+                "SELECT * FROM reference_edges WHERE src IN (SELECT unnest([0,4]) UNION "
+                "SELECT dst FROM reference_edges WHERE src IN (0,4))";
+            check_edges(
+                "SELECT _graphArSrcIndex,_graphArDstIndex FROM two_hop" + arguments + " WHERE _graphArSrcIndex=1",
+                "SELECT src,dst FROM (" + neighborhood + ") WHERE src=1");
+            check_edges("SELECT label FROM read_hop" + arguments + " WHERE weight=5",
+                        "SELECT label FROM (" + neighborhood + ") WHERE weight=5");
+            check_edges("SELECT _graphArSrcIndex,_graphArDstIndex,label FROM read_hop_filtered" +
+                            with_filter("weight>=2") + " WHERE _graphArSrcIndex IN (0,1)",
+                        "WITH eligible AS (SELECT * FROM reference_edges WHERE weight>=2), "
+                        "neighborhood AS (SELECT * FROM eligible WHERE src IN (SELECT unnest([0,4]) UNION "
+                        "SELECT dst FROM eligible WHERE src IN (0,4))) SELECT src,dst,label FROM neighborhood "
+                        "WHERE src IN (0,1)");
+            check_edges(
+                "SELECT h._graphArSrcIndex,h.label FROM read_hop" + arguments +
+                    " h JOIN (VALUES (1::BIGINT),(1::BIGINT),(2::BIGINT),(NULL::BIGINT)) b(vid) "
+                    "ON h._graphArSrcIndex=b.vid",
+                "SELECT h.src,h.label FROM (" + neighborhood +
+                    ") h JOIN (VALUES (1::BIGINT),(1::BIGINT),(2::BIGINT),(NULL::BIGINT)) b(vid) ON h.src=b.vid");
+            check_edges(
+                "SELECT _graphArSrcIndex,_graphArDstIndex FROM read_hop" + arguments + " WHERE _graphArSrcIndex=4",
+                "SELECT src,dst FROM reference_edges WHERE src=4");
+            check_edges("SELECT count(*) FROM read_hop" + arguments + " WHERE _graphArSrcIndex IN (0,4)",
+                        "SELECT count(*) FROM reference_edges WHERE src IN (0,4)");
+            check_edges("SELECT _graphArSrcIndex,_graphArDstIndex,label FROM read_hop_filtered" +
+                            with_filter("_graphArSrcIndex=0 AND weight>=2"),
+                        "SELECT src,dst,label FROM reference_edges WHERE src=0 AND weight>=2");
+            check_edges("SELECT count(*) FROM read_hop_filtered" + with_filter("false"), "SELECT 0::BIGINT");
+            check_edges("SELECT count(*) FROM read_hop_filtered" + with_filter("NULL"), "SELECT 0::BIGINT");
+            check_edges("SELECT _graphArSrcIndex,_graphArDstIndex FROM two_hop('" + path +
+                            "',src='Person',type='knows',vids=[0,1,2,3,4,5,6,6],excluded_vids=[7,7,-1,999])",
+                        "SELECT src,dst FROM reference_edges WHERE src<>7 AND dst<>7");
+            check_edges("SELECT _graphArSrcIndex,_graphArDstIndex FROM read_hop_filtered" +
+                            with_filter("(_graphArSrcIndex=0 AND weight>=2) OR _graphArSrcIndex=1"),
+                        "WITH eligible AS (SELECT * FROM reference_edges WHERE (src=0 AND weight>=2) OR src=1) "
+                        "SELECT src,dst FROM eligible WHERE src IN (SELECT unnest([0,4]) UNION SELECT dst FROM "
+                        "eligible WHERE src IN (0,4))");
+
             // Independent conjuncts change first-hop reachability; the cross-group OR remains one expression.
             for (const auto* staged :
                  {"weight >= 2 AND rank_value <> 13", "weight >= 2 AND (rank_value <> 13 OR weight > 5)",
@@ -364,7 +416,7 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan phase barrier and early
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop scans skewed first-hop frontiers",
                  "[two_hop][read_hop_filtered]") {
     using namespace duckdb;
-    const int64_t second_degree = 2 * STANDARD_VECTOR_SIZE + 17;
+    const int64_t second_degree = 6 * STANDARD_VECTOR_SIZE + 17;
     const int64_t edge_chunk_size = STANDARD_VECTOR_SIZE;
     const int64_t root_count = 5;
     const int64_t vertex_count = 20;
@@ -425,6 +477,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop scans skewed first-h
         const std::string args = "('" + path + "',src='Person',type='knows',dst='Person',vid=0,direction='" +
                                  (incoming ? "in" : "out") + "')";
         auto with_arg = [&](const std::string& extra) { return args.substr(0, args.size() - 1) + "," + extra + ")"; };
+        const std::string anchor = incoming ? "_graphArDstIndex" : "_graphArSrcIndex";
+        const auto edge_scan = "read_edges('" + path + "',src='Person',type='knows',dst='Person')";
         for (auto threads : {1, 4}) {
             query("SET threads=" + std::to_string(threads));
             for (const auto* mode : {"auto", "arrow"}) {
@@ -435,13 +489,67 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop scans skewed first-h
                 scalar("SELECT count(*) FROM read_hop_filtered" + with_arg("edge_filter='weight>=2'"), total - 1);
                 scalar("SELECT count(*) FROM read_hop_filtered" + with_arg("edge_filter='true'"), total);
                 scalar("SELECT count(*) FROM read_hop_filtered" + with_arg("edge_filter='false'"), 0);
+                scalar("SELECT count(*) FROM read_hop_filtered" + with_arg("edge_filter='NULL'"), 0);
+                const auto disjoint = with_arg("edge_filter='" + anchor + "=1::BIGINT'");
+                scalar("SELECT count(*) FROM read_hop_filtered" + disjoint, 0);
+                auto disjoint_many = disjoint;
+                disjoint_many.replace(disjoint_many.find("vid=0"), 5, "vids=[0,4]");
+                scalar("SELECT count(*) FROM read_hop_filtered" + disjoint_many, 0);
+                auto invalid = with_arg("edge_filter='false'");
+                invalid.replace(invalid.find("vid=0"), 5, "vids=[0,20]");
+                REQUIRE(conn.Query("SELECT count(*) FROM read_hop_filtered" + invalid)->HasError());
+                invalid.insert(invalid.size() - 1, ",excluded_vids=[20]");
+                scalar("SELECT count(*) FROM read_hop_filtered" + invalid, 0);
                 evaluated->store(0, std::memory_order_relaxed);
                 scalar("SELECT count(*) FROM read_hop_filtered" + with_arg("edge_filter='hop_count_predicate()'"),
                        total);
                 REQUIRE(evaluated->load(std::memory_order_relaxed) == total);
+                evaluated->store(0, std::memory_order_relaxed);
+                scalar("SELECT count(*) FROM read_hop_filtered" + with_arg("edge_filter='hop_count_predicate()'") +
+                           " WHERE " + anchor + "=0",
+                       root_count);
+                REQUIRE(evaluated->load(std::memory_order_relaxed) == total);
+                scalar("SELECT count(*) FROM " + edge_scan + " WHERE " + anchor + "=4", second_degree);
+                scalar("SELECT sum(" + anchor + ")::BIGINT FROM " + edge_scan + " WHERE " + anchor + "=4",
+                       4 * second_degree);
+                scalar("SELECT count(*) FROM (SELECT " + anchor + " FROM " + edge_scan + " WHERE " + anchor +
+                           "=4 LIMIT 17)",
+                       17);
                 const auto axis = incoming ? "_graphArSrcIndex" : "_graphArDstIndex";
                 scalar("SELECT count(*) FROM two_hop" + args + " WHERE " + axis + "=5", second_degree);
+                // The opposite endpoint is an output predicate, not a CSR anchor.
+                scalar("SELECT count(*) FROM read_hop" + args + " WHERE " + axis + " IN (5,8,12,NULL)",
+                       second_degree + 2);
+                scalar("SELECT count(*) FROM read_hop_filtered" + with_arg("edge_filter='weight>=2'") + " WHERE " +
+                           anchor + "=4 AND " + axis + " IN (5,8,12,NULL)",
+                       second_degree);
                 scalar("SELECT count(*) FROM two_hop" + with_arg("excluded_vids=[5]"), total - second_degree);
+                // A covered singleton in a different root partition needs only
+                // its own CSR range. A non-root singleton still needs traversal.
+                auto many = args;
+                many.replace(many.find("vid=0"), 5, "vids=[0,4,8,12,16,4]");
+                scalar("SELECT count(*) FROM two_hop" + many + " WHERE " + anchor + "=4", second_degree);
+                scalar("SELECT sum(weight)::BIGINT FROM read_hop" + many + " WHERE " + anchor + "=4",
+                       second_degree * (2 * root_count + second_degree + 1) / 2);
+                auto masked = many;
+                masked.insert(masked.size() - 1, ",excluded_vids=[4]");
+                scalar("SELECT count(*) FROM two_hop" + masked + " WHERE " + anchor + "=4", 0);
+                scalar("SELECT count(*) FROM two_hop" + args + " WHERE " + anchor + "=4", second_degree);
+                auto invalid_many = many;
+                invalid_many.insert(invalid_many.find(']', invalid_many.find("vids=")), ",20");
+                REQUIRE(
+                    conn.Query("SELECT count(*) FROM two_hop" + invalid_many + " WHERE " + anchor + "=4")->HasError());
+                // An excluded output singleton must not bypass validation
+                // of unrelated roots, even when no membership is allocated.
+                invalid_many.insert(invalid_many.size() - 1, ",excluded_vids=[4]");
+                REQUIRE(
+                    conn.Query("SELECT count(*) FROM two_hop" + invalid_many + " WHERE " + anchor + "=4")->HasError());
+                auto volatile_many = many;
+                volatile_many.insert(volatile_many.size() - 1, ",edge_filter='hop_count_predicate()'");
+                evaluated->store(0, std::memory_order_relaxed);
+                scalar("SELECT count(*) FROM read_hop_filtered" + volatile_many + " WHERE " + anchor + "=4",
+                       second_degree);
+                REQUIRE(evaluated->load(std::memory_order_relaxed) == total);
             }
         }
     }
@@ -576,6 +684,49 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Hop scan aligns projected stream
     REQUIRE_FALSE(setup->HasError());
     setup = this->conn.Query("SET GLOBAL preserve_insertion_order=false");
     REQUIRE_FALSE(setup->HasError());
+    // Retain a root output while the same reader advances to the next batch.
+    // The generated singleton anchor must remain constant and own its value.
+    this->conn.Query("SET threads=1")->ThrowIfError();
+    this->conn.context->RunFunctionInTransaction([&] {
+        using namespace duckdb::graphar_scan;
+        auto& context = *this->conn.context;
+        ReadBindData bind(context);
+        ReadEdges::SetBindData(graph, edge, bind);
+        const std::array<graphar::IdType, 1> roots{0};
+        const vector<LogicalType> types{LogicalType::BIGINT, LogicalType::BIGINT};
+        const vector<std::string> names{SRC_GID_COLUMN, DST_GID_COLUMN};
+        TableFunctionInitInput init(&bind, vector<column_t>{0, 1}, {}, nullptr);
+        HopScanGlobal global(context, edge, graph->GetPrefix(), adjacency, bind.GetCounts(), roots, {}, types, names,
+                             init, {}, nullptr, true);
+        ThreadContext thread(context);
+        ExecutionContext execution(context, thread, nullptr);
+        GraphScanLocal local(execution, global.Layout());
+        TableFunctionInput input(&bind, &local, &global);
+        DataChunk first_output, next_output;
+        first_output.Initialize(BufferAllocator::Get(context), types);
+        next_output.Initialize(BufferAllocator::Get(context), types);
+        global.Execute(context, input, first_output);
+        REQUIRE(first_output.size() > 0);
+        REQUIRE(first_output.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR);
+        idx_t roots_seen = first_output.size();
+        REQUIRE(roots_seen < static_cast<idx_t>(n));
+        while (true) {
+            next_output.Reset();
+            global.Execute(context, input, next_output);
+            if (!next_output.size()) break;
+            if (next_output.GetValue(0, 0).GetValue<int64_t>() == 0) {
+                REQUIRE(next_output.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR);
+                roots_seen += next_output.size();
+            }
+        }
+        REQUIRE(roots_seen == static_cast<idx_t>(n));
+        REQUIRE(first_output.data[0].GetVectorType() == VectorType::CONSTANT_VECTOR);
+        for (idx_t row = 0; row < first_output.size(); ++row) {
+            REQUIRE(first_output.GetValue(0, row).GetValue<int64_t>() == 0);
+            REQUIRE(first_output.GetValue(1, row).GetValue<int64_t>() == 3);
+        }
+    });
+    this->conn.Query("SET threads=4")->ThrowIfError();
     const std::string args = "('" + path + "', src='Person', type='knows', dst='Person', vids=[0,2,0])";
     const std::string filtered =
         args.substr(0, args.size() - 1) + ", edge_filter='weight >= " + std::to_string(n) + "')";
@@ -729,6 +880,15 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
               "label = (repeat('x',512)||'z')", "narrow_value >= 20", "weight IS NULL OR weight > 10"}) {
             check("SELECT " + columns + " FROM " + edge_table + " WHERE " + predicate,
                   "SELECT * FROM pruning_reference WHERE " + std::string(predicate));
+        }
+        // A proven predicate can remove its data column while keeping a
+        // sibling projection in the same property file. NULL rows must not
+        // be treated as TRUE by the statistics proof.
+        for (const auto* predicate : {"weight > 10", "weight IS NULL", "weight IS NOT NULL", "weight <> 7"}) {
+            check("SELECT label FROM " + edge_table + " WHERE " + predicate,
+                  "SELECT label FROM pruning_reference WHERE " + std::string(predicate));
+            check("SELECT count(*) FROM " + edge_table + " WHERE " + predicate,
+                  "SELECT count(*) FROM pruning_reference WHERE " + std::string(predicate));
         }
         const std::string predicate = "weight IS NULL OR weight > 10";
         check("SELECT " + columns + " FROM read_hop_filtered" + edge_args.substr(0, edge_args.size() - 1) +
@@ -1034,6 +1194,13 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "CSR endpoints and degree
         suffix.ReadDegrees(2, 2, tail.data(), totals);
         REQUIRE(tail == (std::array<int64_t, 2>{1, 0}));
     });
+    // VID 2 straddles the two physical offset row groups. The metadata-only
+    // singleton scan must retain the same edge count without topology data.
+    conn.Query("SET graphar_internal_reader_type='auto'")->ThrowIfError();
+    auto count = conn.Query("SELECT count(*) FROM read_edges('" + path +
+                            "',src='Person',type='knows',dst='Person') WHERE _graphArSrcIndex=2");
+    count->ThrowIfError();
+    REQUIRE(count->Collection().GetValue(0, 0).GetValue<int64_t>() == 1);
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scans preserve requested partitions",
@@ -1049,7 +1216,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scans preserve
         if (vid == 5) edges.emplace_back(vid, 0);
     }
     EdgesSchema schema("Person", "knows", "Person", 2, true, {}, edges, 12);
-    schema.adjacency_types = {adjacency};
+    schema.adjacency_types = {adjacency, graphar::AdjListType::ordered_by_dest};
+    schema.dst_chunk_size = 12;
     const auto folder =
         CreateTestGraph("lazy_selective", {{"Person", 4, {{"id", "int64", false, true}}, vertices}}, {schema});
     const auto path = folder + "/lazy_selective.graph.yaml";
@@ -1104,7 +1272,10 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scans preserve
             ReadEdges::SetBindData(graph, edge, bind);
             GraphArCounts::Reader reader(context, bind.GetCounts());
             const auto cold = ReadEdges::Cardinality(context, &bind);
-            if (cold->has_max_cardinality) REQUIRE(cold->max_cardinality >= 13);
+            REQUIRE(cold->has_estimated_cardinality);
+            REQUIRE(cold->estimated_cardinality == 13);
+            REQUIRE(cold->has_max_cardinality);
+            REQUIRE(cold->max_cardinality == 13);
             REQUIRE(reader.EdgeCount(adjacency, 1) == 5);
             REQUIRE(reader.EdgeCount(adjacency, 0) == 4);
             REQUIRE(reader.EdgeCount(adjacency, 2) == 4);
@@ -1114,6 +1285,498 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Selective scans preserve
             REQUIRE(complete->has_max_cardinality);
             REQUIRE(complete->max_cardinality == 13);
         });
+    }
+}
+
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Runtime JOIN constraints preserve graph scan multisets",
+                 "[read_edges][read_vertices][join]") {
+    using namespace duckdb;
+    constexpr int64_t n = 12 * STANDARD_VECTOR_SIZE;
+    // Twelve partitions: four sampled counts leave more than one completion budget unread.
+    constexpr int64_t vertex_chunk = STANDARD_VECTOR_SIZE;
+    const auto vertex_count = std::to_string(n);
+    std::vector<VertexData> vertices;
+    std::vector<EdgeData> edges;
+    for (int64_t vid = 0; vid < n; ++vid) {
+        vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid * 7 % n + 100000}});
+        for (int64_t j = 0; j < 6; ++j) {
+            edges.emplace_back(vid, (vid * 5 + (j / 2) * 13) % n,
+                               std::unordered_map<std::string, PropertyValue>{{"weight", j / 2}});
+        }
+    }
+    EdgesSchema schema("Person", "knows", "Person", 4096, true, {{"weight", "int64", false, false}}, edges, n);
+    const auto folder =
+        CreateTestGraph("runtime_join", {{"Person", vertex_chunk, {{"id", "int64", false, true}}, vertices}}, {schema});
+    const auto path = folder + "/runtime_join.graph.yaml";
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    (void)ExtensionHelper::LoadExtension(db, "parquet");
+    auto query = [&](const std::string& sql) {
+        INFO(sql);
+        auto result = conn.Query(sql);
+        result->ThrowIfError();
+        return result;
+    };
+    query("CREATE TEMP TABLE ref_vertices AS SELECT i AS _graphArVertexIndex, (i*7)%" + vertex_count +
+          "+100000 AS id FROM range(" + vertex_count + ") t(i)");
+    query("CREATE TEMP TABLE ref_edges AS SELECT i AS _graphArSrcIndex, (i*5+(j//2)*13)%" + vertex_count +
+          " AS _graphArDstIndex, j//2 AS weight FROM range(" + vertex_count + ") t(i) CROSS JOIN range(6) u(j)");
+    const std::array<std::string, 3> basis_paths{folder + "/basis_sparse.parquet", folder + "/basis_dense.parquet",
+                                                 folder + "/basis_clustered.parquet"};
+    // The penultimate partition crosses a wrap of the application-key permutation.
+    constexpr int64_t cluster_begin = n - 2 * vertex_chunk;
+    constexpr int64_t cluster_end = n - vertex_chunk;
+    for (size_t i = 0; i < basis_paths.size(); ++i) {
+        const bool clustered = i == 2;
+        const auto selection = clustered
+                                   ? "i>=" + std::to_string(cluster_begin) + " AND i<" + std::to_string(cluster_end)
+                               : i == 0 ? "i%23=0"
+                                        : "i%3<>0";
+        const std::string key_expression = clustered ? "(i*7)%" + vertex_count + "+100000" : "i+100000";
+        // The clustered keys are still non-monotonic application IDs. Keep
+        // the duplicate key within the selected partition, not at VID zero.
+        const auto duplicate = clustered ? cluster_begin * 7 % n + 100000 : 100000;
+        const auto key = std::to_string(duplicate);
+        query("COPY (SELECT " + key_expression + " AS basis_key, DATE '2023-01-01' AS execution_date FROM range(" +
+              vertex_count + ") t(i) WHERE " + selection + " UNION ALL SELECT unnest([" + key + "::BIGINT," + key +
+              ",99999,NULL]), DATE '2023-01-02') TO '" + basis_paths[i] + "' (FORMAT PARQUET)");
+    }
+    auto workload = [](const std::string& vertices, const std::string& edges, const std::string& basis_path,
+                       bool source) {
+        const std::string anchor = source ? "_graphArSrcIndex" : "_graphArDstIndex";
+        const std::string filtered = source ? "s" : "d";
+        const std::string basis_filter = " WHERE id IN (SELECT basis_key FROM basis)";
+        return "WITH basis AS (SELECT basis_key,execution_date FROM read_parquet('" + basis_path +
+               "')), s AS (SELECT * FROM " + vertices + (source ? basis_filter : "") + "), d AS (SELECT * FROM " +
+               vertices + (source ? "" : basis_filter) + ") SELECT b.execution_date, " +
+               (source ? "b.basis_key AS src_id,x.dst_id" : "x.src_id,b.basis_key AS dst_id") +
+               ", x.weight FROM basis b LEFT JOIN (SELECT s.id AS src_id, d.id AS dst_id, e.weight FROM " +
+               "(SELECT * FROM " + edges + " WHERE " + anchor + " IN (SELECT _graphArVertexIndex FROM " + filtered +
+               ")) e " +
+               (source ? "JOIN s ON s._graphArVertexIndex=e._graphArSrcIndex JOIN d ON "
+                         "d._graphArVertexIndex=e._graphArDstIndex "
+                       : "JOIN d ON d._graphArVertexIndex=e._graphArDstIndex JOIN s ON "
+                         "s._graphArVertexIndex=e._graphArSrcIndex ") +
+               "WHERE e.weight<>1) x ON b.basis_key=x." + (source ? "src_id" : "dst_id");
+    };
+    query("SET profiling_coverage='ALL'");
+    query("SET enable_profiling='no_output'");
+    const auto result_path = folder + "/joined_result.parquet";
+    for (auto threads : {1, 4}) {
+        query("SET threads=" + std::to_string(threads));
+        for (const auto* mode : {"auto", "arrow"}) {
+            query(std::string("SET graphar_internal_reader_type='") + mode + "'");
+            for (bool source : {true, false}) {
+                // Dispersed and clustered sparse workloads both start with
+                // fresh snapshot counts. The dense chunk reuses the dispersed
+                // chunk's counts; this does not reset the filesystem cache.
+                for (size_t i = 0; i < basis_paths.size(); ++i) {
+                    if (i != 1) {
+                        if (i) query("DETACH runtime_graph");
+                        query("ATTACH '" + path + "' AS runtime_graph (TYPE duckdb_graphar)");
+                    }
+                    INFO("Basis: " << basis_paths[i]);
+                    const auto actual = workload("runtime_graph.main.Person", "runtime_graph.main.Person_knows_Person",
+                                                 basis_paths[i], source);
+                    const auto expected = workload("ref_vertices", "ref_edges", basis_paths[i], source);
+                    std::filesystem::remove(result_path);
+                    query("COPY (" + actual + ") TO '" + result_path + "' (FORMAT PARQUET)");
+                    // Separate edge (0) and vertex (1) scan metrics. Candidate
+                    // rows are not decoded rows or a measure of physical I/O.
+                    std::array<idx_t, 2> candidates{}, scans{}, groups{}, bytes{}, byte_reports{};
+                    std::string edge_layouts;
+                    QueryProfiler::Get(*conn.context)
+                        .GetFinalizedProfileUnderLock(
+                            [&](optional_ptr<const GatheredMetrics>, optional_ptr<const ProfilingNode> root) {
+                                REQUIRE(root);
+                                auto visit = [&](auto&& self, const ProfilingNode& node) -> void {
+                                    const auto& metrics = node.GetOperatorMetrics();
+                                    const auto& extra = metrics.GetExtraInfo();
+                                    const auto layout = extra.find("GraphAr layout");
+                                    if (metrics.operator_type == PhysicalOperatorType::TABLE_SCAN &&
+                                        layout != extra.end()) {
+                                        const auto kind = layout->second == "vertex" ? 1 : 0;
+                                        candidates[kind] += metrics.rows_scanned;
+                                        groups[kind] += metrics.row_groups_scanned;
+                                        bytes[kind] += metrics.bytes_scanned;
+                                        byte_reports[kind] += metrics.bytes_scanned_reported;
+                                        ++scans[kind];
+                                        if (kind == 0) {
+                                            if (!edge_layouts.empty()) edge_layouts += ", ";
+                                            edge_layouts += layout->second;
+                                        }
+                                    }
+                                    for (const auto& child : node.children) self(self, *child);
+                                };
+                                visit(visit, *root);
+                            });
+                    INFO("GraphAr edge candidates: " << candidates[0] << " / " << edges.size()
+                                                     << ", vertex candidates: " << candidates[1]
+                                                     << ", edge layouts: " << edge_layouts);
+                    INFO("GraphAr row groups (edge/vertex): "
+                         << groups[0] << "/" << groups[1] << ", reported bytes: " << bytes[0] << "/" << bytes[1]
+                         << ", byte-reporting scans: " << byte_reports[0] << "/" << byte_reports[1]);
+                    REQUIRE(scans[0] > 0);
+                    REQUIRE(candidates[0] > 0);
+                    // The sparse end-to-end workload must avoid a complete
+                    // edge scan. Do not prescribe a JOIN order or filter type.
+                    if (i != 1) REQUIRE(candidates[0] < edges.size());
+                    auto result = query("WITH got AS (SELECT * FROM read_parquet('" + result_path + "')), wanted AS (" +
+                                        expected +
+                                        ") SELECT count(*) FROM ((SELECT * FROM got EXCEPT ALL SELECT * FROM wanted) "
+                                        "UNION ALL (SELECT * FROM wanted EXCEPT ALL SELECT * FROM got))");
+                    REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == 0);
+                }
+                query("DETACH runtime_graph");
+            }
+        }
+    }
+    query("RESET enable_profiling");
+    query("RESET profiling_coverage");
+
+    // Exercise actual published native filters, independent of the optimizer's
+    // decision to publish a filter for the SQL queries above. Dense source
+    // and clustered destination constraints have different coarse coverage.
+    query("SET threads=1");
+    query("SET graphar_internal_reader_type='auto'");
+    const auto loaded = graphar::GraphInfo::Load(path);
+    REQUIRE_FALSE(loaded.has_error());
+    const auto graph = loaded.value();
+    const auto edge = graph->GetEdgeInfo("Person", "knows", "Person");
+    conn.context->RunFunctionInTransaction([&] {
+        using namespace duckdb::graphar_scan;
+        auto& context = *conn.context;
+        ReadBindData bind(context);
+        ReadEdges::SetBindData(graph, edge, bind);
+        const auto estimate = ReadEdges::Cardinality(context, &bind);
+        REQUIRE(estimate->has_estimated_cardinality);
+        REQUIRE(estimate->estimated_cardinality == static_cast<idx_t>(edges.size()));
+        REQUIRE_FALSE(estimate->has_max_cardinality);
+        REQUIRE_FALSE(bind.GetCounts().KnownTotal());
+        // Eight unread partitions remain: repeated planning must reuse the
+        // samples without turning the estimate into a physical total.
+        const auto repeated = ReadEdges::Cardinality(context, &bind);
+        REQUIRE(repeated->has_estimated_cardinality);
+        REQUIRE(repeated->estimated_cardinality == estimate->estimated_cardinality);
+        REQUIRE_FALSE(repeated->has_max_cardinality);
+        REQUIRE_FALSE(bind.GetCounts().KnownTotal());
+
+        auto make_prefix = [&](bool destination) {
+            auto filter = PrefixRangeFilter::CreatePrefixRangeFilter(LogicalType::BIGINT);
+            filter->Initialize(context, n, Value::BIGINT(destination ? 0 : 1),
+                               Value::BIGINT(destination ? n - 32 : n - 1), n * 8);
+            auto build = filter->InitializeBuildState(context);
+            Vector keys(LogicalType::BIGINT);
+            if (destination) {
+                keys.Sequence(0, 1, STANDARD_VECTOR_SIZE);
+                filter->InsertKeys(keys, *build);
+                keys.Sequence(STANDARD_VECTOR_SIZE, 32, (n - STANDARD_VECTOR_SIZE) / 32);
+                filter->InsertKeys(keys, *build);
+            } else {
+                for (int64_t start = 1; start < n; start += 64) {
+                    keys.Sequence(start, 1, 63);
+                    filter->InsertKeys(keys, *build);
+                }
+            }
+            filter->MergeBuildState(*build);
+            return filter;
+        };
+        auto source = make_prefix(false);
+        auto destination = make_prefix(true);
+        TableFilterSet filters;
+        auto push = [&](idx_t column, PrefixRangeFilter& payload) {
+            vector<unique_ptr<Expression>> children;
+            children.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0));
+            // The residual native executor may pause its optional predicate.
+            // Planning must still be able to probe sparse blocks after a dense one.
+            auto data = make_uniq<PrefixRangeFunctionData>(&payload, true, "vid", LogicalType::BIGINT, 0.5f, 1);
+            auto expression = make_uniq<BoundFunctionExpression>(
+                BoundScalarFunction(PrefixRangeScalarFun::GetFunction(LogicalType::BIGINT)), std::move(children),
+                std::move(data));
+            filters.PushFilter(ProjectionIndex(column), make_uniq<ExpressionFilter>(CreateOptionalFilterExpression(
+                                                            std::move(expression), LogicalType::BIGINT)));
+        };
+        push(0, *source);
+        push(1, *destination);
+        auto bloom = make_shared_ptr<BloomFilter>();
+        bloom->Initialize(context, n);
+        Vector keys(LogicalType::BIGINT), hashes(LogicalType::HASH);
+        keys.Sequence(0, 1, STANDARD_VECTOR_SIZE);
+        VectorOperations::Hash(keys, hashes, STANDARD_VECTOR_SIZE);
+        bloom->InsertHashes(hashes, SelectionVector(), STANDARD_VECTOR_SIZE);
+        const auto sparse_count = (n - STANDARD_VECTOR_SIZE) / 64;
+        keys.Sequence(STANDARD_VECTOR_SIZE, 64, sparse_count);
+        VectorOperations::Hash(keys, hashes, sparse_count);
+        bloom->InsertHashes(hashes, SelectionVector(), sparse_count);
+        bloom->Seal(context);
+        vector<unique_ptr<Expression>> bloom_children;
+        bloom_children.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0));
+        auto bloom_data = make_uniq<BloomFilterFunctionData>(bloom, true, "vid", LogicalType::BIGINT, 0.5f, 1);
+        auto bloom_expression = make_uniq<BoundFunctionExpression>(
+            BoundScalarFunction(BloomFilterScalarFun::GetFunction(LogicalType::BIGINT)), std::move(bloom_children),
+            std::move(bloom_data));
+        filters.PushFilter(ProjectionIndex(1), make_uniq<ExpressionFilter>(CreateOptionalFilterExpression(
+                                                   std::move(bloom_expression), LogicalType::BIGINT)));
+        const auto source_limit = n * 7 / 8;
+        filters.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
+                                                   ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(source_limit)));
+        TableFunctionInitInput init(&bind, vector<column_t>{0, 1, 2}, {}, &filters);
+        auto function = ReadEdges::GetFunction();
+        auto global_state = function.init_global(context, init);
+        ThreadContext thread(context);
+        ExecutionContext execution(context, thread, nullptr);
+        auto local = function.init_local(execution, init, global_state.get());
+        TableFunctionInput input(&bind, local.get(), global_state.get());
+        auto& global = global_state->Cast<EdgeTableScanGlobal>();
+        ScanTask task(global.memory.get());
+        idx_t id = 0;
+        uint64_t candidates = 0;
+        while (true) {
+            const auto result = global.Acquire(context, task, input, id);
+            if (result == PartitionAcquireResult::EXHAUSTED) break;
+            REQUIRE(result == PartitionAcquireResult::READY);
+            for (auto range : task.ranges) candidates += range.second - range.first;
+            global.CompleteTask();
+        }
+        auto matches = [&](int64_t src, int64_t dst) {
+            return src < source_limit && src % 64 != 0 && (dst < STANDARD_VECTOR_SIZE || dst % 64 == 0);
+        };
+        using EdgeKey = std::tuple<int64_t, int64_t, int64_t>;
+        std::map<EdgeKey, uint64_t> expected, actual;
+        uint64_t expected_count = 0;
+        for (const auto& row : edges) {
+            if (!matches(row.src, row.dst)) continue;
+            ++expected[{row.src, row.dst, std::get<int64_t>(row.properties.at("weight"))}];
+            ++expected_count;
+        }
+        // Check a conservative physical bound rather than hard-coding the
+        // exact adaptive probe sequence. Count bounds alone cannot prove
+        // that all required physical rows survived.
+        REQUIRE(candidates >= expected_count);
+        REQUIRE(candidates <= uint64_t(6 * (STANDARD_VECTOR_SIZE + (n - STANDARD_VECTOR_SIZE) / 32)));
+
+        // Exercise the actual reader from a fresh scan state. The optional
+        // filters may pass additional rows; apply the exact JOIN membership
+        // here and compare the complete edge multiset, including duplicates.
+        auto scan_global = function.init_global(context, init);
+        auto scan_local = function.init_local(execution, init, scan_global.get());
+        TableFunctionInput scan_input(&bind, scan_local.get(), scan_global.get());
+        DataChunk output;
+        output.Initialize(BufferAllocator::Get(context), bind.GetFlattenPropTypes());
+        while (true) {
+            output.Reset();
+            ReadEdges::ExecuteScan(context, scan_input, output);
+            if (!output.size()) break;
+            for (idx_t i = 0; i < output.size(); ++i) {
+                const auto src = output.GetValue(0, i).GetValue<int64_t>();
+                const auto dst = output.GetValue(1, i).GetValue<int64_t>();
+                REQUIRE(src < source_limit);
+                if (matches(src, dst)) ++actual[{src, dst, output.GetValue(2, i).GetValue<int64_t>()}];
+            }
+        }
+        REQUIRE(actual == expected);
+    });
+}
+
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Static heterogeneous edge domains use comparable coverage",
+                 "[read_edges][join]") {
+    using namespace duckdb;
+    using namespace duckdb::graphar_scan;
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    (void)ExtensionHelper::LoadExtension(db, "parquet");
+    std::vector<VertexData> src, dst;
+    std::vector<EdgeData> edges;
+    for (int64_t vid = 0; vid < 2; ++vid)
+        src.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
+    for (int64_t vid = 0; vid < 16; ++vid) {
+        dst.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
+        edges.emplace_back(vid % 2, vid);
+    }
+    const auto folder = CreateTestGraph(
+        "static_heterogeneous_layout",
+        {{"Person", 2, {{"id", "int64", false, true}}, src}, {"Company", 4, {{"id", "int64", false, true}}, dst}},
+        {{"Person", "worksAt", "Company", 4, true, {}, edges, 2}});
+    const auto path = folder + "/static_heterogeneous_layout.graph.yaml";
+    auto settings = conn.Query("SET threads=1");
+    settings->ThrowIfError();
+    const auto loaded = graphar::GraphInfo::Load(path);
+    REQUIRE_FALSE(loaded.has_error());
+    const auto graph = loaded.value();
+    const auto edge = graph->GetEdgeInfo("Person", "worksAt", "Company");
+    conn.context->RunFunctionInTransaction([&] {
+        auto& context = *conn.context;
+        ReadBindData bind(context);
+        ReadEdges::SetBindData(graph, edge, bind);
+        TableFilterSet filters;
+        filters.PushFilter(ProjectionIndex(0), ExpressionFilter::CreateComparisonFilter(
+                                                   ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(2)));
+        filters.PushFilter(ProjectionIndex(1), ExpressionFilter::CreateComparisonFilter(
+                                                   ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(3)));
+        TableFunctionInitInput init(&bind, vector<column_t>{0, 1}, {}, &filters);
+        auto function = ReadEdges::GetFunction();
+        auto global_state = function.init_global(context, init);
+        ThreadContext thread(context);
+        ExecutionContext execution(context, thread, nullptr);
+        auto local = function.init_local(execution, init, global_state.get());
+        TableFunctionInput input(&bind, local.get(), global_state.get());
+        auto& global = global_state->Cast<EdgeTableScanGlobal>();
+        ScanTask task(global.memory.get());
+        idx_t id = 0;
+        int64_t candidates = 0;
+        while (true) {
+            const auto result = global.Acquire(context, task, input, id);
+            if (result == PartitionAcquireResult::EXHAUSTED) break;
+            REQUIRE(result == PartitionAcquireResult::READY);
+            for (const auto& range : task.ranges) candidates += range.second - range.first;
+            global.CompleteTask();
+        }
+        // Source's two VID candidates cover its entire domain; destination's
+        // three candidates cover only three of sixteen vertices and edges.
+        REQUIRE(candidates == 3);
+    });
+    auto result =
+        conn.Query("SELECT _graphArSrcIndex, _graphArDstIndex FROM read_edges('" + path +
+                   "', src='Person', dst='Company', type='worksAt') WHERE _graphArSrcIndex<2 AND _graphArDstIndex<3 "
+                   "ORDER BY _graphArDstIndex");
+    result->ThrowIfError();
+    REQUIRE(result->Collection().Count() == 3);
+    for (idx_t i = 0; i < 3; ++i) {
+        REQUIRE(result->Collection().GetValue(0, i).GetValue<int64_t>() == static_cast<int64_t>(i % 2));
+        REQUIRE(result->Collection().GetValue(1, i).GetValue<int64_t>() == static_cast<int64_t>(i));
+    }
+}
+
+TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Static competing homogeneous domains use bounded coverage",
+                 "[read_edges][join]") {
+    using namespace duckdb;
+    using namespace duckdb::graphar_scan;
+    (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
+    (void)ExtensionHelper::LoadExtension(db, "parquet");
+    constexpr int64_t n = 2 * STANDARD_VECTOR_SIZE;
+    std::vector<VertexData> vertices;
+    std::vector<EdgeData> edges;
+    for (int64_t vid = 0; vid < n; ++vid) {
+        vertices.emplace_back(vid, std::unordered_map<std::string, PropertyValue>{{"id", vid}});
+        edges.emplace_back(vid, (vid + 1) % n);
+    }
+    const auto folder = CreateTestGraph("static_homogeneous_layout",
+                                        {{"Person", STANDARD_VECTOR_SIZE, {{"id", "int64", false, true}}, vertices}},
+                                        {{"Person", "knows", "Person", STANDARD_VECTOR_SIZE, true, {}, edges, n}});
+    const auto path = folder + "/static_homogeneous_layout.graph.yaml";
+    conn.Query("SET threads=1")->ThrowIfError();
+    // Use the compatibility reader so native Parquet pruning cannot hide a
+    // broad physical candidate selection caused by choosing the wrong layout.
+    conn.Query("SET graphar_internal_reader_type='arrow'")->ThrowIfError();
+    const auto loaded = graphar::GraphInfo::Load(path);
+    REQUIRE_FALSE(loaded.has_error());
+    const auto graph = loaded.value();
+    const auto edge = graph->GetEdgeInfo("Person", "knows", "Person");
+    conn.context->RunFunctionInTransaction([&] {
+        auto& context = *conn.context;
+        ReadBindData bind(context);
+        ReadEdges::SetBindData(graph, edge, bind);
+        auto function = ReadEdges::GetFunction();
+        for (bool source : {true, false}) {
+            TableFilterSet filters;
+            filters.PushFilter(ProjectionIndex(source ? 0 : 1),
+                               ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_GREATERTHANOREQUALTO,
+                                                                        Value::BIGINT(n - 1)));
+            filters.PushFilter(
+                ProjectionIndex(source ? 1 : 0),
+                ExpressionFilter::CreateComparisonFilter(ExpressionType::COMPARE_LESSTHAN, Value::BIGINT(n - 1)));
+            TableFunctionInitInput init(&bind, vector<column_t>{0, 1}, {}, &filters);
+            auto global_state = function.init_global(context, init);
+            ThreadContext thread(context);
+            ExecutionContext execution(context, thread, nullptr);
+            auto local = function.init_local(execution, init, global_state.get());
+            TableFunctionInput input(&bind, local.get(), global_state.get());
+            auto& global = global_state->Cast<EdgeTableScanGlobal>();
+            REQUIRE(std::string(global.LayoutName()) == (source ? "ordered_by_source" : "ordered_by_dest"));
+            ScanTask task(global.memory.get());
+            idx_t id = 0;
+            int64_t candidates = 0;
+            while (true) {
+                const auto result = global.Acquire(context, task, input, id);
+                if (result == PartitionAcquireResult::EXHAUSTED) break;
+                REQUIRE(result == PartitionAcquireResult::READY);
+                for (const auto& range : task.ranges) candidates += range.second - range.first;
+                global.CompleteTask();
+            }
+            REQUIRE(candidates == 1);
+        }
+        // A degree-one full partition declines fine probing. Verify that the
+        // scan still honors available Bloom rejection before creating tasks.
+        // Use the actual native proof, not an assumed false-positive rate.
+        auto bloom = make_shared_ptr<BloomFilter>();
+        bloom->Initialize(context, n);
+        Vector key(LogicalType::BIGINT), hash(LogicalType::HASH);
+        key.Sequence(n - 1, 1, 1);
+        VectorOperations::Hash(key, hash, 1);
+        bloom->InsertHashes(hash, SelectionVector(), 1);
+        bloom->Seal(context);
+        vector<unique_ptr<Expression>> children;
+        children.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0));
+        auto data = make_uniq<BloomFilterFunctionData>(bloom, true, "vid", LogicalType::BIGINT, 0.5f, 1);
+        auto expression = make_uniq<BoundFunctionExpression>(
+            BoundScalarFunction(BloomFilterScalarFun::GetFunction(LogicalType::BIGINT)), std::move(children),
+            std::move(data));
+        auto optional = CreateOptionalFilterExpression(std::move(expression), LogicalType::BIGINT);
+        std::vector<const Expression*> membership;
+        CollectVidMembership(*optional, membership);
+        REQUIRE(membership.size() == 1);
+        VidMembershipPruner pruner(membership);
+        const auto first = pruner.Classify(context, 0, STANDARD_VECTOR_SIZE);
+        REQUIRE(pruner.Classify(context, STANDARD_VECTOR_SIZE, n) != VidMembershipMatch::NONE);
+        TableFilterSet filters;
+        filters.PushFilter(ProjectionIndex(0), make_uniq<ExpressionFilter>(std::move(optional)));
+        TableFunctionInitInput init(&bind, vector<column_t>{0, 1}, {}, &filters);
+        auto global_state = function.init_global(context, init);
+        ThreadContext thread(context);
+        ExecutionContext execution(context, thread, nullptr);
+        auto local = function.init_local(execution, init, global_state.get());
+        TableFunctionInput input(&bind, local.get(), global_state.get());
+        auto& global = global_state->Cast<EdgeTableScanGlobal>();
+        REQUIRE(std::string(global.LayoutName()) == "ordered_by_source");
+        ScanTask task(global.memory.get());
+        idx_t id = 0;
+        int64_t candidates = 0;
+        while (true) {
+            const auto result = global.Acquire(context, task, input, id);
+            if (result == PartitionAcquireResult::EXHAUSTED) break;
+            REQUIRE(result == PartitionAcquireResult::READY);
+            for (const auto& range : task.ranges) candidates += range.second - range.first;
+            global.CompleteTask();
+        }
+        REQUIRE(candidates == (first == VidMembershipMatch::NONE ? STANDARD_VECTOR_SIZE : n));
+        // Even when the optional filter admits false positives, the mandatory
+        // build-side key must survive physical pruning and the actual reader.
+        auto scan_global = function.init_global(context, init);
+        auto scan_local = function.init_local(execution, init, scan_global.get());
+        TableFunctionInput scan_input(&bind, scan_local.get(), scan_global.get());
+        DataChunk output;
+        output.Initialize(BufferAllocator::Get(context), bind.GetFlattenPropTypes());
+        idx_t matching = 0;
+        while (true) {
+            output.Reset();
+            ReadEdges::ExecuteScan(context, scan_input, output);
+            if (!output.size()) break;
+            for (idx_t row = 0; row < output.size(); ++row) {
+                if (output.GetValue(0, row).GetValue<int64_t>() != n - 1) continue;
+                REQUIRE(output.GetValue(1, row).GetValue<int64_t>() == 0);
+                ++matching;
+            }
+        }
+        REQUIRE(matching == 1);
+    });
+    const auto from = "read_edges('" + path + "', src='Person', dst='Person', type='knows')";
+    const auto last = std::to_string(n - 1);
+    for (bool source : {true, false}) {
+        const std::string where = source ? "_graphArSrcIndex >= " + last + " AND _graphArDstIndex < " + last
+                                         : "_graphArDstIndex >= " + last + " AND _graphArSrcIndex < " + last;
+        auto result = conn.Query("SELECT _graphArSrcIndex, _graphArDstIndex FROM " + from + " WHERE " + where);
+        result->ThrowIfError();
+        REQUIRE(result->Collection().Count() == 1);
+        REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == (source ? n - 1 : n - 2));
+        REQUIRE(result->Collection().GetValue(1, 0).GetValue<int64_t>() == (source ? 0 : n - 1));
     }
 }
 
@@ -1233,6 +1896,10 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Degree spans different o
               "SELECT vid,out_degree FROM degree_reference WHERE vid" + boundary + " AND in_degree=1");
         check("SELECT _graphArVertexIndex,in_degree FROM " + from + " WHERE _graphArVertexIndex" + boundary,
               "SELECT vid,in_degree FROM degree_reference WHERE vid" + boundary);
+        check("SELECT count(*) FROM " + from + " WHERE _graphArVertexIndex" + boundary,
+              "SELECT count(*) FROM degree_reference WHERE vid" + boundary);
+        check("SELECT count(*) FROM " + from + " WHERE _graphArVertexIndex IN (0,1,1,NULL,7)",
+              "SELECT count(*) FROM degree_reference WHERE vid IN (0,1,1,NULL,7)");
     }
 }
 
@@ -1353,6 +2020,13 @@ TEMPLATE_TEST_CASE_METHOD(BasicGrapharFixture, "Nullable physical properties pre
                 const auto args = edge_args.substr(0, edge_args.size() - 1) + ",vid=" + root + ",direction='" +
                                   (incoming ? "in" : "out") + "'";
                 if (!edge->HasAdjacentListType(direction)) continue;
+                const std::string sql_axis = incoming ? "_graphArDstIndex" : "_graphArSrcIndex";
+                check("SELECT _graphArSrcIndex,_graphArDstIndex,label FROM read_hop" + args + ") WHERE " + sql_axis +
+                          "<>" + root + " AND weight IS NULL",
+                      "WITH neighborhood AS (SELECT * FROM nullable_edges WHERE " + axis + " IN (SELECT " + root +
+                          " UNION SELECT " + opposite + " FROM nullable_edges WHERE " + axis + "=" + root +
+                          ")) SELECT src,dst,label FROM neighborhood WHERE " + axis + "<>" + root +
+                          " AND weight IS NULL");
                 for (const auto* filter : {"weight IS NULL", "weight>0", "weight IS NULL OR weight>0", "NOT(weight>0)",
                                            "COALESCE(weight,0)=0"}) {
                     check("SELECT _graphArSrcIndex,_graphArDstIndex,weight,label FROM read_hop_filtered" + args +
@@ -1409,6 +2083,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
                        const char* mode, int threads) {
         con.Query("SET threads=" + std::to_string(threads))->ThrowIfError();
         con.Query(std::string("SET graphar_internal_reader_type='") + mode + "'")->ThrowIfError();
+        const auto spool = std::filesystem::path(path).parent_path() / "analytics";
+        con.Query("SET graphar_pua_sink_jsonl_file_path='" + spool.generic_string() + "'")->ThrowIfError();
         con.ForceParallelism();
         con.Query("ATTACH '" + path + "' AS shared_graph (TYPE duckdb_graphar)")->ThrowIfError();
         con.Query("CREATE TEMP TABLE reference_edges AS SELECT 0::BIGINT AS src," + std::to_string(neighbor) +
@@ -1445,6 +2121,31 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
                        "(SELECT count(*) FROM reference_edges WHERE dst=vid) FROM range(" +
                            std::to_string(vertex_count) + ") v(vid)")};
     };
+    auto telemetry_events = [](const std::string& path, const char* directory = "analytics",
+                               bool expect_attach = true) {
+        const auto spool =
+            std::filesystem::path(path).parent_path() / directory / "grapher-analytics" / "pua_jsonl_file";
+        REQUIRE(std::filesystem::is_directory(spool));
+        size_t events = 0;
+        bool attached = false;
+        for (const auto& entry : std::filesystem::directory_iterator(spool)) {
+            if (!entry.is_regular_file() || entry.path().extension() != ".jsonl") continue;
+            std::ifstream stream(entry.path());
+            REQUIRE(stream.good());
+            for (std::string line; std::getline(stream, line);) {
+                if (line.empty()) continue;
+                const auto event = boost::json::parse(line).as_object();
+                const auto& payload = event.at("payload").as_object();
+                if (const auto* graph = payload.if_contains("path")) {
+                    REQUIRE(std::string(graph->as_string()) == path);
+                    attached = true;
+                }
+                ++events;
+            }
+        }
+        REQUIRE(attached == expect_attach);
+        return events;
+    };
     (void)ExtensionHelper::LoadExtension(db, "duckdb_graphar");
     prepare(conn, first_path, 1, first_degree, "auto", 4);
     const std::array<int64_t, 4> expected{};
@@ -1453,15 +2154,44 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Concurrent graph scans p
         Connection second(other);
         (void)ExtensionHelper::LoadExtension(other, "duckdb_graphar");
         prepare(second, second_path, 3, second_degree, "duckdb", 2);
-        std::barrier gate(2);
+        // An independent connection in the first database also scans its
+        // snapshot while its count metadata may still be cold.
+        Connection observer(db);
+        observer.Query("SET graphar_internal_reader_type='arrow'")->ThrowIfError();
+        const auto observer_spool = std::filesystem::path(first_path).parent_path() / "observer_analytics";
+        observer.Query("SET graphar_pua_sink_jsonl_file_path='" + observer_spool.generic_string() + "'")
+            ->ThrowIfError();
+        std::barrier gate(3);
         auto first = std::async(std::launch::async, [&] {
             gate.arrive_and_wait();
             return verify(conn, first_path);
+        });
+        auto shared = std::async(std::launch::async, [&] {
+            gate.arrive_and_wait();
+            // Read a physical property, not merely metadata-only COUNT(*).
+            auto result = observer.Query("SELECT count(*),sum(weight) FROM shared_graph.main.Person_knows_Person");
+            result->ThrowIfError();
+            return std::pair{result->Collection().GetValue(0, 0).GetValue<int64_t>(),
+                             result->Collection().GetValue(1, 0).GetValue<int64_t>()};
         });
         gate.arrive_and_wait();
         const auto result = verify(second, second_path);
         REQUIRE(first.get() == expected);
         REQUIRE(result == expected);
+        const auto observer_result = shared.get();
+        REQUIRE(observer_result.first == first_degree + 2);
+        REQUIRE(observer_result.second == (first_degree + 2) * (first_degree + 3) / 2);
+        REQUIRE(telemetry_events(first_path, "observer_analytics", false) > 0);
+        auto size = conn.Query(
+            "SELECT estimated_size FROM duckdb_tables() WHERE database_name='shared_graph' "
+            "AND table_name='Person_knows_Person'");
+        size->ThrowIfError();
+        REQUIRE(size->Collection().GetValue(0, 0).GetValue<int64_t>() == first_degree + 2);
+        REQUIRE(telemetry_events(second_path) > 0);
     }
+    const auto first_events = telemetry_events(first_path);
+    const auto second_events = telemetry_events(second_path);
     REQUIRE(verify(conn, first_path) == expected);
+    REQUIRE(telemetry_events(first_path) > first_events);
+    REQUIRE(telemetry_events(second_path) == second_events);
 }
