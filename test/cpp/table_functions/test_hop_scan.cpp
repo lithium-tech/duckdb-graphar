@@ -1379,6 +1379,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Runtime JOIN constraints
                     if (i != 1) {
                         if (i) query("DETACH runtime_graph");
                         query("ATTACH '" + path + "' AS runtime_graph (TYPE duckdb_graphar)");
+                        query("USE memory.main");
                     }
                     INFO("Basis: " << basis_paths[i]);
                     const auto actual = workload("runtime_graph.main.Person", "runtime_graph.main.Person_knows_Person",
@@ -1433,8 +1434,8 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Runtime JOIN constraints
                     std::cout << diagnostics << '\n';
                     REQUIRE(scans[0] > 0);
                     REQUIRE(candidates[0] > 0);
-                    // The sparse end-to-end workload must avoid a complete
-                    // edge scan. Do not prescribe a JOIN order or filter type.
+                    // Sparse workloads must reduce edge candidates without
+                    // prescribing a JOIN order or filter type.
                     if (i != 1) REQUIRE(candidates[0] < edges.size());
                     auto result = query("WITH got AS (SELECT * FROM read_parquet('" + result_path + "')), wanted AS (" +
                                         expected +
