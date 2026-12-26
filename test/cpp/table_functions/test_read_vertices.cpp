@@ -118,6 +118,10 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadVertices GetStatistics tes
             REQUIRE(NumericStats::Min(*stats).GetValue<int64_t>() == 0);
             REQUIRE(NumericStats::Max(*stats).GetValue<int64_t>() == 5);
             REQUIRE(stats->GetDistinctCount() == 6);
+        } else if (column_name == "hash_phone_no") {
+            REQUIRE_FALSE(stats->CanHaveNull());
+            REQUIRE(stats->GetDistinctCount() == 6);
+            REQUIRE_FALSE(NumericStats::HasMinMax(*stats));
         }
     }
 }

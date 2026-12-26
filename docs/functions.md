@@ -155,17 +155,27 @@ of relation-to-column mappings. For example, the value can contain:
     age:
       min: 0
       max: 120
+      distinct_count: 110
 ```
 
 Integer min/max statistics must conservatively bound all non-NULL values.
-Floating-point YAML bounds are not exported. Generated vertex IDs have the
+Floating-point YAML bounds are not exported. Optional `distinct_count` is a
+positive signed 64-bit estimate of the number of distinct non-NULL SQL values
+in the full snapshot relation. It can be supplied without min/max. Missing,
+zero or malformed values provide no metadata estimate and do not affect
+nullability or bounds. Keep metadata consistent with the completed snapshot. Schema
+nullability is preserved; for a vertex relation with exactly one scalar
+primary key, its NDV is the vertex count, overriding any metadata estimate.
+Multiple primary flags, list-valued keys and edge primary flags do not imply
+individual column uniqueness. Generated vertex IDs have the
 exact domain `0..N-1` and distinct count `N` for a nonempty vertex relation.
 Generated edge endpoint IDs have conservative bounds from the corresponding
 vertex type; these do not imply that every VID occurs in the edge relation.
 Compatible, narrower YAML endpoint bounds are retained. No endpoint distinct
-count is inferred. Empty proven domains have no min/max. Only generated-ID
-statistics may initiate vertex-count reads; property statistics retain their
-YAML and schema semantics. Endpoint counts reuse the relation's snapshot count
+count is inferred without explicit metadata. Empty proven domains have no min/max.
+Generated IDs and a sole scalar vertex primary key may initiate vertex-count
+reads using the existing snapshot cache; other property statistics do not read
+count or property files. Endpoint counts reuse the relation's snapshot count
 cache, including ordered/unordered layouts of the same endpoint. For a
 heterogeneous edge with no layout on one side, its vertex-table count provides
 the opposite endpoint bound if that vertex type is present in GraphInfo.

@@ -220,18 +220,23 @@ TEST_CASE ("Declared edge totals supply estimates without count files", "[read_e
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
                  "Graph metadata preserves identity, statistics and scan semantics", "[read_edges][metadata]") {
     constexpr auto adjacency = AdjListType::ordered_by_source;
-    const std::vector<VertexData> vertices = {
-        {0, {{"id", int64_t{0}}}}, {1, {{"id", int64_t{1}}}}, {2, {{"id", int64_t{2}}}}, {3, {{"id", int64_t{3}}}}};
+    const std::vector<VertexData> vertices = {{0, {{"id", int64_t{0}}, {"bucket", int64_t{0}}}},
+                                              {1, {{"id", int64_t{1}}, {"bucket", int64_t{1}}}},
+                                              {2, {{"id", int64_t{2}}, {"bucket", int64_t{0}}}},
+                                              {3, {{"id", int64_t{3}}, {"bucket", int64_t{1}}}}};
     const std::vector<EdgeData> edges = {{0, 1}, {2, 0}, {2, 3}};
     EdgesSchema schema("A_A", "k", "A_A", 2, true, {}, edges, 4);
     schema.adjacency_types = {adjacency};
-    const auto folder = CreateTestGraph("edge_totals", {{"A_A", 2, {{"id", "int64", false, true}}, vertices}}, {schema},
-                                        {{"graphar_duck.edge_counts.v1", "[\n[\"A_A\",\"k\",\"A_A\",3]\n]"},
-                                         {"statistics",
-                                          "- A_A:\n"
-                                          "    id:\n      min: 0\n      max: 3\n"
-                                          "- A_A_k_A_A:\n    _graphArSrcIndex:\n"
-                                          "      min: 0\n      max: 2\n"}});
+    const auto folder = CreateTestGraph(
+        "edge_totals", {{"A_A", 2, {{"id", "int64", false, true}, {"bucket", "int64", true, false}}, vertices}},
+        {schema},
+        {{"graphar_duck.edge_counts.v1", "[\n[\"A_A\",\"k\",\"A_A\",3]\n]"},
+         {"statistics",
+          "- A_A:\n"
+          "    id:\n      min: 0\n      max: 3\n      distinct_count: 3\n"
+          "    bucket:\n      distinct_count: 2\n"
+          "- A_A_k_A_A:\n    _graphArSrcIndex:\n"
+          "      min: 0\n      max: 2\n      distinct_count: 2\n"}});
     const auto path = folder + "/edge_totals.graph.yaml";
     const auto loaded = GraphInfo::Load(path);
     REQUIRE_FALSE(loaded.has_error());
@@ -264,6 +269,12 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
             REQUIRE(NumericStats::Min(*attached).GetValue<int64_t>() == 0);
             REQUIRE(NumericStats::Max(*attached).GetValue<int64_t>() == max);
             if (is_vertex) {
+                REQUIRE(attached->GetDistinctCount() == 4);
+                REQUIRE_FALSE(attached->CanHaveNull());
+                const auto bucket = entry->Cast<GraphArTableEntry>().GetStatistics(context, 2);
+                REQUIRE(bucket->GetDistinctCount() == 2);
+                REQUIRE(bucket->CanHaveNull());
+                REQUIRE_FALSE(NumericStats::HasMinMax(*bucket));
                 const auto vid = entry->Cast<GraphArTableEntry>().GetStatistics(context, 0);
                 REQUIRE(NumericStats::HasMinMax(*vid));
                 REQUIRE(NumericStats::Min(*vid).GetValue<int64_t>() == 0);
@@ -271,7 +282,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
                 REQUIRE(vid->GetDistinctCount() == 4);
                 REQUIRE_FALSE(vid->CanHaveNull());
             } else {
-                REQUIRE(attached->GetDistinctCount() == 0);
+                REQUIRE(attached->GetDistinctCount() == 2);
                 const auto dst = entry->Cast<GraphArTableEntry>().GetStatistics(context, 1);
                 REQUIRE(NumericStats::HasMinMax(*dst));
                 REQUIRE(NumericStats::Min(*dst).GetValue<int64_t>() == 0);
@@ -294,6 +305,14 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>,
             REQUIRE(NumericStats::HasMinMax(*direct));
             REQUIRE(NumericStats::Min(*direct).GetValue<int64_t>() == 0);
             REQUIRE(NumericStats::Max(*direct).GetValue<int64_t>() == max);
+            REQUIRE(direct->GetDistinctCount() == (is_vertex ? 4 : 2));
+            REQUIRE_FALSE(direct->CanHaveNull());
+            if (is_vertex) {
+                const auto bucket = function.statistics(context, direct_bind.get(), 2);
+                REQUIRE(bucket->GetDistinctCount() == 2);
+                REQUIRE(bucket->CanHaveNull());
+                REQUIRE_FALSE(NumericStats::HasMinMax(*bucket));
+            }
             const auto vid = function.statistics(context, direct_bind.get(), is_vertex ? 0 : 1);
             REQUIRE(NumericStats::HasMinMax(*vid));
             REQUIRE(NumericStats::Min(*vid).GetValue<int64_t>() == 0);
@@ -363,8 +382,11 @@ TEST_CASE ("Declared edge totals match relation identities", "[read_edges][metad
 }
 
 TEST_CASE ("Statistics match their relations", "[read_edges][metadata]") {
-    const auto properties = CreatePropertyGroup(
-        {Property("weight", DataType::TypeNameToDataType("int64"), false, false)}, graphar::FileType::PARQUET);
+    const auto properties =
+        CreatePropertyGroup({Property("weight", DataType::TypeNameToDataType("int64"), true, false),
+                             Property("key2", DataType::TypeNameToDataType("int64"), true, false),
+                             Property("bucket", DataType::TypeNameToDataType("int64"), false, true)},
+                            graphar::FileType::PARQUET);
     REQUIRE(properties);
     const auto vertex = CreateVertexInfo("A_A", 2, {properties});
     const auto adjacency = CreateAdjacentList(AdjListType::ordered_by_source, graphar::FileType::PARQUET);
@@ -374,7 +396,8 @@ TEST_CASE ("Statistics match their relations", "[read_edges][metadata]") {
     const std::unordered_map<std::string, std::string> metadata = {
         {"statistics",
          "- A_A:\n    weight:\n      min: 2\n      max: 8\n"
-         "- A_A_k_A_A:\n    weight:\n      min: 20\n      max: 20\n"}};
+         "- A_A_k_A_A:\n    weight:\n      min: 20\n      max: 20\n      distinct_count: 1\n"
+         "    bucket:\n      min: 0\n      max: 4\n      distinct_count: 2oops\n"}};
     const auto unique_graph = CreateGraphInfo("metadata", {vertex}, {edge}, {}, "/unused/", nullptr, metadata);
     ReadBindData unique_bind(Allocator::DefaultAllocator());
     ReadEdges::SetBindData(unique_graph, edge, unique_bind);
@@ -385,6 +408,28 @@ TEST_CASE ("Statistics match their relations", "[read_edges][metadata]") {
     REQUIRE(NumericStats::HasMinMax(*weight));
     REQUIRE(NumericStats::Min(*weight).GetValue<int64_t>() == 20);
     REQUIRE(NumericStats::Max(*weight).GetValue<int64_t>() == 20);
+    REQUIRE(weight->GetDistinctCount() == 1);
+    REQUIRE_FALSE(weight->CanHaveNull());
+    const auto edge_key = unique_bind.GetStatistics(*conn.context, 3);
+    REQUIRE(edge_key->GetDistinctCount() == 0);
+    REQUIRE_FALSE(edge_key->CanHaveNull());
+    const auto bucket = unique_bind.GetStatistics(*conn.context, 4);
+    REQUIRE(bucket->GetDistinctCount() == 0);
+    REQUIRE(bucket->CanHaveNull());
+    REQUIRE(NumericStats::HasMinMax(*bucket));
+    REQUIRE(NumericStats::Max(*bucket).GetValue<int64_t>() == 4);
+
+    // Multiple primary flags do not prove any individual property's uniqueness.
+    // This graph deliberately has no physical count files.
+    ReadBindData vertex_bind(Allocator::DefaultAllocator());
+    ReadVertices::SetBindData(unique_graph, vertex, vertex_bind);
+    vertex_bind.LoadStatistics();
+    const auto vertex_key = vertex_bind.GetStatistics(*conn.context, 1);
+    REQUIRE(vertex_key->GetDistinctCount() == 0);
+    REQUIRE_FALSE(vertex_key->CanHaveNull());
+    REQUIRE(NumericStats::Min(*vertex_key).GetValue<int64_t>() == 2);
+    REQUIRE(NumericStats::Max(*vertex_key).GetValue<int64_t>() == 8);
+    REQUIRE(vertex_bind.GetStatistics(*conn.context, 2)->GetDistinctCount() == 0);
 }
 
 TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Edge estimates sample unread coverage within each stratum",
