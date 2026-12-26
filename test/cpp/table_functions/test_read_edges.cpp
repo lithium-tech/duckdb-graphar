@@ -13,6 +13,7 @@
 #include <duckdb/parallel/thread_context.hpp>
 #include <duckdb/storage/statistics/node_statistics.hpp>
 
+#include <algorithm>
 #include <array>
 #include <catch2/catch_template_test_macros.hpp>
 #include <catch2/catch_test_macros.hpp>
@@ -27,9 +28,10 @@ using namespace graphar;
 
 TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadEdges Bind and Execute functions edge without property",
                           "[read_edges]", FILE_TYPES_FOR_TEST) {
-    vector<Value> inputs({Value(TestFixture::path_trial_graph)});
+    const auto graph_path = this->CreateTrialGraph();
+    vector<Value> inputs({Value(graph_path)});
 
-    INFO("Path: " + TestFixture::path_trial_graph);
+    INFO("Path: " + graph_path);
 
     named_parameter_map_t named_parameters(
         {{"src", Value("Person")}, {"dst", Value("Person")}, {"type", Value("knows")}});
@@ -86,13 +88,25 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadEdges Bind and Execute fun
     INFO("Checking results");
     REQUIRE(res.size() == 7);
     REQUIRE(res.ColumnCount() == 2);
+    std::vector<std::pair<int64_t, int64_t>> actual;
+    for (idx_t row = 0; row < res.size(); ++row) {
+        const auto src = res.GetValue(0, row);
+        const auto dst = res.GetValue(1, row);
+        REQUIRE_FALSE(src.IsNull());
+        REQUIRE_FALSE(dst.IsNull());
+        actual.emplace_back(src.GetValue<int64_t>(), dst.GetValue<int64_t>());
+    }
+    std::sort(actual.begin(), actual.end());
+    const std::vector<std::pair<int64_t, int64_t>> expected{{1, 2}, {1, 3}, {2, 3}, {2, 4}, {3, 4}, {3, 5}, {4, 5}};
+    REQUIRE(actual == expected);
     lstate.reset();
     gstate.reset();
     TestFixture::conn.Commit();
 }
 
 TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadEdges GetStatistics test", "[read_edges]", FILE_TYPES_FOR_TEST) {
-    vector<Value> inputs({Value(TestFixture::path_trial_graph)});
+    const auto graph_path = this->CreateTrialGraph();
+    vector<Value> inputs({Value(graph_path)});
     named_parameter_map_t named_parameters(
         {{"src", Value("Person")}, {"dst", Value("Person")}, {"type", Value("knows")}});
     vector<LogicalType> input_table_types({});
@@ -119,6 +133,10 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ReadEdges GetStatistics test",
         const auto& column_name = read_bind_data.GetFlattenPropNames()[col_idx];
         if (column_name == SRC_GID_COLUMN || column_name == DST_GID_COLUMN) {
             REQUIRE_FALSE(stats->CanHaveNull());
+            REQUIRE(NumericStats::HasMinMax(*stats));
+            REQUIRE(NumericStats::Min(*stats).GetValue<int64_t>() == 0);
+            REQUIRE(NumericStats::Max(*stats).GetValue<int64_t>() == 5);
+            REQUIRE(stats->GetDistinctCount() == 0);
         }
     }
 }

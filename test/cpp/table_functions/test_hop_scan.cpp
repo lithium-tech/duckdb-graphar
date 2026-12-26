@@ -27,7 +27,9 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iostream>
 #include <map>
+#include <sstream>
 #include <tuple>
 #include <type_traits>
 
@@ -441,6 +443,12 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop scans skewed first-h
         auto result = query(sql);
         REQUIRE(result->Collection().GetValue(0, 0).GetValue<int64_t>() == expected);
     };
+    auto invalid_root = [&](const std::string& sql) {
+        INFO(sql);
+        auto result = conn.Query(sql);
+        REQUIRE(result->HasError());
+        REQUIRE(result->GetError().find("Invalid GraphAr vertex index 20") != std::string::npos);
+    };
     // No physical column is referenced, but every candidate must still be evaluated.
     auto evaluated = std::make_shared<std::atomic<int64_t>>(0);
     ScalarFunction probe(Identifier("hop_count_predicate"), vector<LogicalType>{}, LogicalType::BOOLEAN,
@@ -497,7 +505,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop scans skewed first-h
                 scalar("SELECT count(*) FROM read_hop_filtered" + disjoint_many, 0);
                 auto invalid = with_arg("edge_filter='false'");
                 invalid.replace(invalid.find("vid=0"), 5, "vids=[0,20]");
-                REQUIRE(conn.Query("SELECT count(*) FROM read_hop_filtered" + invalid)->HasError());
+                invalid_root("SELECT count(*) FROM read_hop_filtered" + invalid);
                 invalid.insert(invalid.size() - 1, ",excluded_vids=[20]");
                 scalar("SELECT count(*) FROM read_hop_filtered" + invalid, 0);
                 evaluated->store(0, std::memory_order_relaxed);
@@ -537,13 +545,11 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Hop scans skewed first-h
                 scalar("SELECT count(*) FROM two_hop" + args + " WHERE " + anchor + "=4", second_degree);
                 auto invalid_many = many;
                 invalid_many.insert(invalid_many.find(']', invalid_many.find("vids=")), ",20");
-                REQUIRE(
-                    conn.Query("SELECT count(*) FROM two_hop" + invalid_many + " WHERE " + anchor + "=4")->HasError());
+                invalid_root("SELECT count(*) FROM two_hop" + invalid_many + " WHERE " + anchor + "=4");
                 // An excluded output singleton must not bypass validation
                 // of unrelated roots, even when no membership is allocated.
                 invalid_many.insert(invalid_many.size() - 1, ",excluded_vids=[4]");
-                REQUIRE(
-                    conn.Query("SELECT count(*) FROM two_hop" + invalid_many + " WHERE " + anchor + "=4")->HasError());
+                invalid_root("SELECT count(*) FROM two_hop" + invalid_many + " WHERE " + anchor + "=4");
                 auto volatile_many = many;
                 volatile_many.insert(volatile_many.size() - 1, ",edge_filter='hop_count_predicate()'");
                 evaluated->store(0, std::memory_order_relaxed);
@@ -1409,12 +1415,22 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Runtime JOIN constraints
                                 };
                                 visit(visit, *root);
                             });
-                    INFO("GraphAr edge candidates: " << candidates[0] << " / " << edges.size()
-                                                     << ", vertex candidates: " << candidates[1]
-                                                     << ", edge layouts: " << edge_layouts);
-                    INFO("GraphAr row groups (edge/vertex): "
-                         << groups[0] << "/" << groups[1] << ", reported bytes: " << bytes[0] << "/" << bytes[1]
-                         << ", byte-reporting scans: " << byte_reports[0] << "/" << byte_reports[1]);
+                    // INFO is failure context, not a report of successful executions.
+                    // Emit one compact diagnostic per workload without extra scan work.
+                    std::ostringstream report;
+                    report << "GraphAr JOIN threads=" << threads << ", reader=" << mode
+                           << ", direction=" << (source ? "SRC" : "DST") << ", basis="
+                           << (i == 0   ? "dispersed"
+                               : i == 1 ? "dense"
+                                        : "clustered")
+                           << ", edge candidates=" << candidates[0] << "/" << edges.size()
+                           << ", vertex candidates=" << candidates[1] << ", edge layouts=" << edge_layouts
+                           << ", row groups (edge/vertex)=" << groups[0] << "/" << groups[1]
+                           << ", reported bytes=" << bytes[0] << "/" << bytes[1]
+                           << ", byte-reporting scans=" << byte_reports[0] << "/" << byte_reports[1];
+                    const auto diagnostics = report.str();
+                    INFO(diagnostics);
+                    std::cout << diagnostics << '\n';
                     REQUIRE(scans[0] > 0);
                     REQUIRE(candidates[0] > 0);
                     // The sparse end-to-end workload must avoid a complete
@@ -1484,7 +1500,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Runtime JOIN constraints
         auto destination = make_prefix(true);
         TableFilterSet filters;
         auto push = [&](idx_t column, PrefixRangeFilter& payload) {
-            vector<unique_ptr<Expression>> children;
+            vector<unique_ptr<duckdb::Expression>> children;
             children.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0));
             // The residual native executor may pause its optional predicate.
             // Planning must still be able to probe sparse blocks after a dense one.
@@ -1508,7 +1524,7 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Runtime JOIN constraints
         VectorOperations::Hash(keys, hashes, sparse_count);
         bloom->InsertHashes(hashes, SelectionVector(), sparse_count);
         bloom->Seal(context);
-        vector<unique_ptr<Expression>> bloom_children;
+        vector<unique_ptr<duckdb::Expression>> bloom_children;
         bloom_children.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0));
         auto bloom_data = make_uniq<BloomFilterFunctionData>(bloom, true, "vid", LogicalType::BIGINT, 0.5f, 1);
         auto bloom_expression = make_uniq<BoundFunctionExpression>(
@@ -1713,14 +1729,14 @@ TEST_CASE_METHOD(BasicGrapharFixture<FileTypeParquet>, "Static competing homogen
         VectorOperations::Hash(key, hash, 1);
         bloom->InsertHashes(hash, SelectionVector(), 1);
         bloom->Seal(context);
-        vector<unique_ptr<Expression>> children;
+        vector<unique_ptr<duckdb::Expression>> children;
         children.push_back(make_uniq<BoundReferenceExpression>(LogicalType::BIGINT, 0));
         auto data = make_uniq<BloomFilterFunctionData>(bloom, true, "vid", LogicalType::BIGINT, 0.5f, 1);
         auto expression = make_uniq<BoundFunctionExpression>(
             BoundScalarFunction(BloomFilterScalarFun::GetFunction(LogicalType::BIGINT)), std::move(children),
             std::move(data));
         auto optional = CreateOptionalFilterExpression(std::move(expression), LogicalType::BIGINT);
-        std::vector<const Expression*> membership;
+        std::vector<const duckdb::Expression*> membership;
         CollectVidMembership(*optional, membership);
         REQUIRE(membership.size() == 1);
         VidMembershipPruner pruner(membership);

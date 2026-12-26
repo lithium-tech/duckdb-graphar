@@ -31,10 +31,11 @@ using namespace graphar;
 
 TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute - 1 hop path", "[shortest_path]",
                           FILE_TYPES_FOR_TEST) {
+    const auto graph_path = this->CreateTrialGraph();
     // Path: 1 -> 2 exists in trial graph
-    vector<Value> inputs({Value::BIGINT(1), Value::BIGINT(2), Value(TestFixture::path_trial_graph)});
+    vector<Value> inputs({Value::BIGINT(1), Value::BIGINT(2), Value(graph_path)});
 
-    INFO("Path graph: " + TestFixture::path_trial_graph);
+    INFO("Path graph: " + graph_path);
 
     named_parameter_map_t named_parameters(
         {{"src", Value("Person")}, {"type", Value("knows")}, {"dst", Value("Person")}});
@@ -98,10 +99,11 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute 
 
 TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute - 2 hop path", "[shortest_path]",
                           FILE_TYPES_FOR_TEST) {
+    const auto graph_path = this->CreateTrialGraph();
     // Path: 1 -> 2 -> 4 exists in trial graph
-    vector<Value> inputs({Value::BIGINT(1), Value::BIGINT(4), Value(TestFixture::path_trial_graph)});
+    vector<Value> inputs({Value::BIGINT(1), Value::BIGINT(4), Value(graph_path)});
 
-    INFO("Path graph: " + TestFixture::path_trial_graph);
+    INFO("Path graph: " + graph_path);
 
     named_parameter_map_t named_parameters(
         {{"src", Value("Person")}, {"type", Value("knows")}, {"dst", Value("Person")}});
@@ -164,10 +166,11 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute 
 
 TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute - same vertex", "[shortest_path]",
                           FILE_TYPES_FOR_TEST) {
+    const auto graph_path = this->CreateTrialGraph();
     // Path: 1 -> 1 (same vertex)
-    vector<Value> inputs({Value::BIGINT(1), Value::BIGINT(1), Value(TestFixture::path_trial_graph)});
+    vector<Value> inputs({Value::BIGINT(1), Value::BIGINT(1), Value(graph_path)});
 
-    INFO("Path graph: " + TestFixture::path_trial_graph);
+    INFO("Path graph: " + graph_path);
 
     named_parameter_map_t named_parameters(
         {{"src", Value("Person")}, {"type", Value("knows")}, {"dst", Value("Person")}});
@@ -226,10 +229,11 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute 
 
 TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute - no path (reverse direction)",
                           "[shortest_path]", FILE_TYPES_FOR_TEST) {
+    const auto graph_path = this->CreateTrialGraph();
     // Path: 2 -> 1 does not exist (directed graph)
-    vector<Value> inputs({Value::BIGINT(2), Value::BIGINT(1), Value(TestFixture::path_trial_graph)});
+    vector<Value> inputs({Value::BIGINT(2), Value::BIGINT(1), Value(graph_path)});
 
-    INFO("Path graph: " + TestFixture::path_trial_graph);
+    INFO("Path graph: " + graph_path);
 
     named_parameter_map_t named_parameters(
         {{"src", Value("Person")}, {"type", Value("knows")}, {"dst", Value("Person")}});
@@ -281,11 +285,12 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute 
 
 TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute - no path (disconnected component)",
                           "[shortest_path]", FILE_TYPES_FOR_TEST) {
+    const auto graph_path = this->CreateMultiComponentGraph();
     // Path: 1 -> 7 does not exist (different components)
     // Component 1: 0-1-2-3-4, Component 2: 5-7-9, Component 3: 8-6
-    vector<Value> inputs({Value::BIGINT(1), Value::BIGINT(7), Value(TestFixture::path_multi_component_graph)});
+    vector<Value> inputs({Value::BIGINT(1), Value::BIGINT(7), Value(graph_path)});
 
-    INFO("Path graph: " + TestFixture::path_multi_component_graph);
+    INFO("Path graph: " + graph_path);
 
     named_parameter_map_t named_parameters(
         {{"src", Value("Person")}, {"type", Value("knows")}, {"dst", Value("Person")}});
@@ -337,10 +342,11 @@ TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute 
 
 TEMPLATE_TEST_CASE_METHOD(TableFunctionsFixture, "ShortestPath Bind and Execute - path in disconnected component",
                           "[shortest_path]", FILE_TYPES_FOR_TEST) {
+    const auto graph_path = this->CreateMultiComponentGraph();
     // Path: 0 -> 1 -> 2 exists in multi-component graph (component 1)
-    vector<Value> inputs({Value::BIGINT(0), Value::BIGINT(2), Value(TestFixture::path_multi_component_graph)});
+    vector<Value> inputs({Value::BIGINT(0), Value::BIGINT(2), Value(graph_path)});
 
-    INFO("Path graph: " + TestFixture::path_multi_component_graph);
+    INFO("Path graph: " + graph_path);
 
     named_parameter_map_t named_parameters(
         {{"src", Value("Person")}, {"type", Value("knows")}, {"dst", Value("Person")}});
