@@ -198,7 +198,7 @@ private:
                                      batch.size() > static_cast<uint64_t>(active_group.second - first_row)))) {
                 throw IOException("Invalid GraphAr physical offset batch");
             }
-            batch.Flatten();
+            batch.data[0].Flatten();
             if (row - first_row < static_cast<int64_t>(batch.size())) return;
         }
     }

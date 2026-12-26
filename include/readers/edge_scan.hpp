@@ -966,9 +966,6 @@ private:
             SelectionVector native_selection;
             SelectionVector stage_physical;
             bool unaligned = false;
-            auto row_at = [](const SelectionVector* rows, idx_t i) -> idx_t {
-                return rows && rows->IsSet() ? rows->get_index(i) : i;
-            };
             auto remember = [&](LoadedRows& loaded) {
                 loaded.physical = SelectionVector();
                 if (physical) loaded.physical.Initialize(*physical);
@@ -983,7 +980,10 @@ private:
                 // The native executor may return OR matches in a different
                 // order. Subsequent physical reads must stay monotone.
                 SelectionVector next(selected);
-                for (idx_t i = 0; i < selected; ++i) next.set_index(i, row_at(physical, logical.get_index(i)));
+                for (idx_t i = 0; i < selected; ++i) {
+                    const auto row = logical.get_index(i);
+                    next.set_index(i, physical ? physical->get_index(row) : row);
+                }
                 for (idx_t i = 1; i < selected; ++i) {
                     if (next.get_index(i - 1) <= next.get_index(i)) continue;
                     next.Sort(selected);
@@ -1000,12 +1000,17 @@ private:
             // for the final output, not after every independent predicate.
             auto align = [&](LoadedRows& loaded, const auto& visit_columns) {
                 if (!loaded.size || loaded.size == candidates) return;
-                SelectionVector relative(candidates);
-                idx_t source = 0;
-                for (idx_t i = 0; i < candidates; ++i) {
-                    const auto row = row_at(physical, i);
-                    while (row_at(&loaded.physical, source) < row) ++source;
-                    relative.set_index(i, source);
+                // Complete windows already use physical indices. Only an earlier
+                // sparse selection needs a new vector of relative indices.
+                SelectionVector relative(*physical);
+                if (loaded.physical.IsSet()) {
+                    relative.Initialize(candidates);
+                    idx_t source = 0;
+                    for (idx_t i = 0; i < candidates; ++i) {
+                        const auto row = physical->get_index(i);
+                        while (loaded.physical.get_index(source) < row) ++source;
+                        relative.set_index(i, source);
+                    }
                 }
                 visit_columns([&](idx_t col) { scan.data[col].Slice(relative, candidates); });
                 remember(loaded);
